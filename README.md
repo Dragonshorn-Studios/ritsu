@@ -182,6 +182,12 @@ that it registers itself, then reopen the popup. If it still fails, this
 copy of the extension has an id the app does not know: its id is shown in
 the message, and belongs in Settings → Browser extension.
 
+## License
+
+Ritsu is released under the MIT license; the text is in [LICENSE](LICENSE).
+The engine it downloads at run time is not part of Ritsu, and keeps the
+licenses named below.
+
 ## Third-party software
 
 Ritsu is built with [Tauri](https://tauri.app) and
