@@ -16,6 +16,11 @@
 # Without -Manifest, only the release of the tag is published: that is an
 # extension release without a signed build in it.
 #
+# Reading the published manifest and then replacing it is not one step. That
+# is safe only because no two releases of a kind run at once: both workflows
+# hold a concurrency group of their own. Run it from anywhere else, and two
+# releases could each decide the other is the older one.
+#
 # gh is read by its exit code, never by whether it printed anything. In a
 # PowerShell condition a command that prints nothing reads as false even when
 # it succeeded, which is how a guard written that way quietly stops guarding.
@@ -79,18 +84,26 @@ $sharedTag = ([string](& node $manifestScript tag)).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $sharedTag) {
     throw "Could not learn which release holds the shared manifest."
 }
+$sharedExists = $false
 if ($Manifest) {
+    $sharedExists = Test-Release $sharedTag
+}
+if ($Manifest -and $sharedExists) {
+    # "There is no published manifest yet" and "it could not be fetched" are
+    # not the same thing. The first lets this release say what is newest; the
+    # second has to stop it, or a failed download would let an older release
+    # through as though it were the first.
     $published = Join-Path ([IO.Path]::GetTempPath()) "ritsu-published-$Kind.json"
     Remove-Item -LiteralPath $published -ErrorAction SilentlyContinue
     & gh release download $sharedTag --pattern (Split-Path -Leaf $Manifest) --output $published *> $null
-    $hasPublished = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $published)
-    if ($hasPublished) {
-        & node $manifestScript compare --published $published --candidate $Manifest
-        if ($LASTEXITCODE -eq 3) {
-            $older = $true
-        } elseif ($LASTEXITCODE -ne 0) {
-            throw "The new manifest could not be compared with the published one."
-        }
+    if (-not ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $published))) {
+        throw "The release $sharedTag exists, but its manifest could not be fetched. Nothing is published until that is seen to."
+    }
+    & node $manifestScript compare --published $published --candidate $Manifest
+    if ($LASTEXITCODE -eq 3) {
+        $older = $true
+    } elseif ($LASTEXITCODE -ne 0) {
+        throw "The new manifest could not be compared with the published one."
     }
 }
 
@@ -120,7 +133,7 @@ if ($older) {
 if ($Kind -eq 'app') {
     Invoke-Gh @('release', 'edit', $Tag, '--latest')
 }
-if (Test-Release $sharedTag) {
+if ($sharedExists) {
     Invoke-Gh @('release', 'upload', $sharedTag, $Manifest, '--clobber')
 } else {
     $shared = @{
