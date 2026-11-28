@@ -217,7 +217,9 @@ next release would bring it back.
 
 Only a newer release moves it. Running the workflow again for an older release
 replaces that release's own files and stops there, so repairing an old release
-never turns the shared manifest back.
+never turns the shared manifest back. A pre-release, such as `1.0.0-beta.1`,
+is published as a pre-release and offered to nobody: installed copies are
+shown plain releases only, so a pre-release is for those who get it by hand.
 
 Each installer is signed with a key of Ritsu's own. The private key and its
 password are the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
