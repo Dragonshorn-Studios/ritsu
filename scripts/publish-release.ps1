@@ -142,4 +142,7 @@ if ($sharedExists) {
     }[$Kind]
     Invoke-Gh (@('release', 'create', $sharedTag, $Manifest, '--title', $shared[0], '--notes', $shared[1], '--prerelease', '--latest=false'))
 }
-Remove-Item -LiteralPath $published -ErrorAction SilentlyContinue
+# Only when there was a published manifest to fetch.
+if ($published) {
+    Remove-Item -LiteralPath $published -ErrorAction SilentlyContinue
+}

@@ -124,6 +124,17 @@ function publish(release: Release) {
   return { status: result.status, stderr: result.stderr, dir, calls };
 }
 
+/** A scenario that must succeed. Any error output, or an exit code other than zero, fails the test. */
+function publishOk(release: Release) {
+  const run = publish(release);
+  expect(run.status, 'the script did not end well').toBe(0);
+  // The comparison says on its error stream when a release is the older one:
+  // that is news for the log, not an error.
+  const reported = run.stderr.split(/\r?\n/).filter((line) => line && !/is older than the published/.test(line));
+  expect(reported, 'the script reported an error').toEqual([]);
+  return run;
+}
+
 /** Each call as "release what which-tag", which is what tells the steps apart. */
 const steps = (calls: string[][]) => calls.map((call) => call.slice(0, 3).join(' '));
 
@@ -138,7 +149,7 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
   const installer = { assets: ['Ritsu_0.1.1_x64-setup.exe', 'Ritsu_0.1.1_x64-setup.exe.sig'], withManifest: true };
 
   it('makes a first app release, and gives the shared manifest a release of its own', () => {
-    const { calls, dir } = publish({ kind: 'app', version: '0.1.1', existing: [], ...installer });
+    const { calls, dir } = publishOk({ kind: 'app', version: '0.1.1', existing: [], ...installer });
 
     expect(steps(calls)).toEqual([
       `release view ${MANIFEST_TAG}`, // no release for the shared manifest yet: there is nothing to compare with
@@ -176,7 +187,7 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
   });
 
   it('moves the shared manifest on for a newer release', () => {
-    const { calls, dir } = publish({
+    const { calls, dir } = publishOk({
       kind: 'app',
       version: '0.1.2',
       existing: [MANIFEST_TAG],
@@ -197,7 +208,7 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
   });
 
   it('replaces the files when the release of the tag exists already', () => {
-    const { calls, dir } = publish({
+    const { calls, dir } = publishOk({
       kind: 'app',
       version: '0.1.2',
       existing: ['app-v0.1.2', MANIFEST_TAG],
@@ -218,7 +229,7 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
   });
 
   it('leaves the shared manifest and the Latest mark alone for a release older than the published one', () => {
-    const { calls, dir } = publish({
+    const { calls, dir } = publishOk({
       kind: 'app',
       version: '0.1.0',
       existing: [MANIFEST_TAG],
@@ -270,7 +281,7 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
   });
 
   it('publishes an extension release without a manifest, as one without a signed build is', () => {
-    const { calls, dir } = publish({
+    const { calls, dir } = publishOk({
       kind: 'extension',
       version: '0.1.1',
       existing: [],
@@ -293,7 +304,7 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
   });
 
   it('gives an extension release with a signed build its update manifest, the same way as the app', () => {
-    const { calls, dir } = publish({
+    const { calls, dir } = publishOk({
       kind: 'extension',
       version: '0.1.1',
       existing: [],

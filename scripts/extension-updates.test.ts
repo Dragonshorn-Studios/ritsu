@@ -166,3 +166,19 @@ describe('replacing the published manifest', () => {
     expect(run('compare', '--published', join(root, 'missing.json'), '--candidate', published).code).toBe(1);
   });
 });
+
+describe('written down once', () => {
+  const workflow = readFileSync(resolve(root, '.github/workflows/release-extension.yml'), 'utf8');
+
+  it('the release workflow writes the manifest for the signed file, and only then', () => {
+    expect(workflow).toContain(
+      'node scripts/extension-updates.mjs write --xpi $xpi --tag $env:TAG --repo $env:REPOSITORY --out apps/extension/dist/updates.json',
+    );
+    expect(workflow).toMatch(/name: Write the update manifest\n\s+if: steps\.decide\.outputs\.sign == 'true'/);
+  });
+
+  it('and hands it to the script that publishes, without keeping a copy of the name', () => {
+    expect(workflow).toContain('-Manifest $manifest');
+    expect(workflow).not.toMatch(/\bext-latest\b/);
+  });
+});
