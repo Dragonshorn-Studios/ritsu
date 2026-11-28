@@ -2,14 +2,17 @@
 //! updater accepts one only if the public key in the Tauri config verifies the
 //! signature and the signature carries the version the manifest announces. So
 //! a tampered manifest can push nothing that was not built here, and nothing
-//! older either.
+//! older either. A test below pins that the updater plugin this is built with
+//! reads that setting: one that silently dropped it would fail it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
+use time::OffsetDateTime;
 
 use ritsu_core::error::{Error, Result};
 
@@ -35,8 +38,8 @@ pub struct UpdateInfo {
 pub struct DownloadProgress {
     /// The bytes received so far.
     pub received: u64,
-    /// The size of the download, once the server has told it. The event that
-    /// reports a complete download always has it.
+    /// The size of the download, once the server has told it. The report that
+    /// says the download is complete always has it.
     pub total: Option<u64>,
 }
 
@@ -48,6 +51,77 @@ fn last_progress(progress: &Mutex<DownloadProgress>) -> DownloadProgress {
     *progress
         .lock()
         .expect("the progress is only ever held for a copy or an assignment")
+}
+
+/// The day of a release as the window shows it.
+pub(crate) fn format_date(date: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+/// Passes the download through to the window a few times a second at most.
+#[derive(Debug)]
+struct Throttle {
+    interval: Duration,
+    last_sent: Option<Instant>,
+}
+
+impl Throttle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_sent: None,
+        }
+    }
+
+    /// Whether `now` is the moment to report. A yes counts as a report.
+    fn admit(&mut self, now: Instant) -> bool {
+        match self.last_sent {
+            Some(last) if now.duration_since(last) < self.interval => false,
+            _ => {
+                self.last_sent = Some(now);
+                true
+            }
+        }
+    }
+}
+
+/// The report that says the download is complete. The window leaves the
+/// download only for a report with the size in it, so the size is filled in
+/// even when the server never told it: then what was received is the size.
+fn completed(seen: DownloadProgress) -> DownloadProgress {
+    let size = seen.total.unwrap_or(seen.received);
+    DownloadProgress {
+        received: size,
+        total: Some(size),
+    }
+}
+
+/// Admits one install at a time, whichever side asks. Dropping it lets the
+/// next one in.
+struct Installing;
+
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+impl Installing {
+    fn enter() -> Result<Self> {
+        if INSTALLING.swap(true, Ordering::SeqCst) {
+            return Err(Error::internal(
+                "An update is already being downloaded and installed.",
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for Installing {
+    fn drop(&mut self) {
+        INSTALLING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The newest release, when one is newer than this app.
@@ -65,14 +139,7 @@ async fn newest(app: &AppHandle) -> Result<Option<tauri_plugin_updater::Update>>
 pub async fn update_check(app: AppHandle) -> Result<Option<UpdateInfo>> {
     Ok(newest(&app).await?.map(|update| UpdateInfo {
         version: update.version,
-        date: update.date.map(|date| {
-            format!(
-                "{:04}-{:02}-{:02}",
-                date.year(),
-                date.month() as u8,
-                date.day()
-            )
-        }),
+        date: update.date.map(format_date),
         notes: update.body,
     }))
 }
@@ -82,6 +149,7 @@ pub async fn update_check(app: AppHandle) -> Result<Option<UpdateInfo>> {
 /// process and starts the new version, so this does not return on success.
 #[tauri::command]
 pub async fn update_install(app: AppHandle) -> Result<()> {
+    let _installing = Installing::enter()?;
     let update = newest(&app)
         .await?
         .ok_or_else(|| Error::internal("There is no newer release to install."))?;
@@ -92,7 +160,7 @@ pub async fn update_install(app: AppHandle) -> Result<()> {
     }));
     let seen = Arc::clone(&progress);
     let emitter = app.clone();
-    let mut last_sent = Instant::now();
+    let mut throttle = Throttle::new(PROGRESS_INTERVAL);
 
     update
         .download_and_install(
@@ -104,25 +172,126 @@ pub async fn update_install(app: AppHandle) -> Result<()> {
                 *seen
                     .lock()
                     .expect("the progress is only ever held for a copy or an assignment") = current;
-                if last_sent.elapsed() >= PROGRESS_INTERVAL {
-                    last_sent = Instant::now();
+                if throttle.admit(Instant::now()) {
                     let _ = emitter.emit(PROGRESS_EVENT, current);
                 }
             },
             move || {
                 // Runs when the download is complete; the signature is
                 // checked and the installer started right after.
-                let seen = last_progress(&progress);
-                let size = seen.total.unwrap_or(seen.received);
-                let _ = app.emit(
-                    PROGRESS_EVENT,
-                    DownloadProgress {
-                        received: size,
-                        total: Some(size),
-                    },
-                );
+                let _ = app.emit(PROGRESS_EVENT, completed(last_progress(&progress)));
             },
         )
         .await
         .map_err(update_failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_download_is_reported_a_few_times_a_second_at_most() {
+        let start = Instant::now();
+        let mut throttle = Throttle::new(Duration::from_millis(120));
+
+        assert!(
+            throttle.admit(start),
+            "the first report always goes through"
+        );
+        assert!(!throttle.admit(start + Duration::from_millis(100)));
+        assert!(throttle.admit(start + Duration::from_millis(120)));
+        assert!(!throttle.admit(start + Duration::from_millis(200)));
+        assert!(throttle.admit(start + Duration::from_millis(240)));
+    }
+
+    #[test]
+    fn the_report_that_ends_the_download_carries_the_size() {
+        // The server told the size: what was announced is what was received.
+        assert_eq!(
+            completed(DownloadProgress {
+                received: 3_400_000,
+                total: Some(3_500_000)
+            }),
+            DownloadProgress {
+                received: 3_500_000,
+                total: Some(3_500_000)
+            }
+        );
+        // The server never told it: what was received is the size.
+        assert_eq!(
+            completed(DownloadProgress {
+                received: 3_500_000,
+                total: None
+            }),
+            DownloadProgress {
+                received: 3_500_000,
+                total: Some(3_500_000)
+            }
+        );
+    }
+
+    #[test]
+    fn the_reports_read_as_the_window_expects() {
+        // `withProgress` in updateState.ts leaves the download only for a
+        // report whose size is there and reached.
+        let complete = serde_json::to_value(completed(DownloadProgress {
+            received: 10,
+            total: None,
+        }))
+        .unwrap();
+        assert_eq!(complete["received"], 10);
+        assert_eq!(complete["total"], 10);
+
+        let info = serde_json::to_value(UpdateInfo {
+            version: "0.1.1".into(),
+            date: Some("2026-11-28".into()),
+            notes: None,
+        })
+        .unwrap();
+        assert_eq!(info["version"], "0.1.1");
+        assert_eq!(info["date"], "2026-11-28");
+        assert!(info["notes"].is_null());
+    }
+
+    #[test]
+    fn one_install_at_a_time() {
+        let first = Installing::enter().expect("nothing else is being installed in a test");
+        assert!(
+            Installing::enter().is_err(),
+            "a second install is refused while the first is under way"
+        );
+        drop(first);
+        assert!(
+            Installing::enter().is_ok(),
+            "once the first has ended, the next may start"
+        );
+    }
+
+    #[test]
+    fn dates_read_as_the_day_the_release_came_out() {
+        let released = OffsetDateTime::from_unix_timestamp(1_795_824_000).unwrap();
+        assert_eq!(format_date(released), "2026-11-28");
+        // Early days of an era are padded, not shifted.
+        assert_eq!(
+            format_date(OffsetDateTime::from_unix_timestamp(4 * 86_400).unwrap()),
+            "1970-01-05"
+        );
+    }
+
+    #[test]
+    fn the_updater_insists_on_what_the_readme_promises() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let updater: tauri_plugin_updater::Config =
+            serde_json::from_value(config["plugins"]["updater"].clone()).unwrap();
+
+        // Read through the plugin's own config type, of the version in
+        // Cargo.lock: this would be false with a plugin that dropped the field.
+        assert!(updater.require_signed_version);
+        assert!(!updater.allow_downgrades);
+        assert!(!updater.dangerous_insecure_transport_protocol);
+        assert_eq!(updater.endpoints.len(), 1);
+        assert_eq!(updater.endpoints[0].scheme(), "https");
+    }
 }

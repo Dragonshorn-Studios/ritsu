@@ -22,6 +22,17 @@ import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import { api, messageOf } from './api';
 import type { EngineProgress, Settings, Snapshot, UpdateInfo, UpdateProgress } from './types';
 import { DEFAULT_TEMPLATE } from './layout';
+import {
+  AUTOMATIC_CHECK_DELAY,
+  PROGRESS_EVENT,
+  checksOnItsOwn,
+  isBusy,
+  mayCheck,
+  withProgress,
+  type UpdateState,
+} from './updateState';
+
+export type { UpdateState };
 
 export type View = 'queue' | 'library' | 'settings';
 
@@ -30,20 +41,6 @@ export interface ToastItem {
   text: string;
   intent: 'info' | 'success' | 'error';
 }
-
-/** Where looking for and installing a newer version of Ritsu stands. */
-export type UpdateState =
-  | { status: 'idle' }
-  | { status: 'checking' }
-  | { status: 'current' }
-  | { status: 'available'; info: UpdateInfo }
-  | { status: 'downloading'; received: number; total: number | null }
-  | { status: 'installing' }
-  /** Only a check the user asked for reports that it failed. */
-  | { status: 'failed'; message: string };
-
-/** How long after start-up the automatic look for a newer version begins. */
-const AUTOMATIC_CHECK_DELAY = 4000;
 
 /** What a fresh install starts with; the same defaults as the Rust side. */
 export const DEFAULT_SETTINGS: Settings = {
@@ -120,6 +117,9 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
   const [view, setView] = useState<View>('queue');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [update, setUpdate] = useState<UpdateState>({ status: 'idle' });
+  // What the callbacks below see when they run later, outside any render.
+  const updateNow = useRef(update);
+  updateNow.current = update;
   const toastCounter = useRef(0);
   const settingsCounter = useRef(0);
   const shown = useRef(false);
@@ -160,6 +160,11 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
   }, [report]);
 
   const checkForUpdate = useCallback(async (automatic = false): Promise<UpdateInfo | null> => {
+    // The automatic look fires on a timer, and may find the user halfway
+    // through a download; a look must never get in the way of one.
+    if (!mayCheck(updateNow.current, automatic)) {
+      return null;
+    }
     setUpdate({ status: 'checking' });
     try {
       const info = await api.updateCheck();
@@ -174,6 +179,9 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const installUpdate = useCallback(async () => {
+    if (isBusy(updateNow.current)) {
+      return;
+    }
     setUpdate({ status: 'downloading', received: 0, total: null });
     try {
       // On Windows the app is replaced and started again before this returns.
@@ -206,10 +214,13 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
         // Keep the window material in step with a theme choice saved earlier.
         await api.setThemeMode(initial.settings.themeMode);
         // A quiet look for a newer version, once start-up is out of the way.
-        // It is not for a development build, which must not be replaced by a
-        // release, nor for a first run that is still being set up.
-        const settlingIn = !initial.settings.libraryDir || !initial.engine.ready;
-        if (initial.settings.checkForUpdates && !initial.app.dev && !settlingIn && !disposed) {
+        const firstRun = !initial.settings.libraryDir || !initial.engine.ready;
+        const onItsOwn = checksOnItsOwn({
+          checkForUpdates: initial.settings.checkForUpdates,
+          development: initial.app.dev,
+          firstRun,
+        });
+        if (onItsOwn && !disposed) {
           automaticCheck = window.setTimeout(() => {
             void checkForUpdate(true).then((found) => {
               if (found) {
@@ -257,17 +268,8 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       listen<Settings>('settings://changed', (event) => {
         setSnapshot((current) => (current ? { ...current, settings: event.payload } : current));
       }),
-      listen<UpdateProgress>('update://progress', (event) => {
-        const { received, total } = event.payload;
-        setUpdate((current) => {
-          if (current.status !== 'downloading' && current.status !== 'installing') {
-            return current;
-          }
-          // The event for a complete download always carries the size.
-          return total !== null && received >= total
-            ? { status: 'installing' }
-            : { status: 'downloading', received, total };
-        });
+      listen<UpdateProgress>(PROGRESS_EVENT, (event) => {
+        setUpdate((current) => withProgress(current, event.payload));
       }),
     ];
     for (const subscription of subscriptions) {
