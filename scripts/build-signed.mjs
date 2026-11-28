@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 import { newestInstaller } from './installers.mjs';
+import { signerArguments, signerEnvironment } from './signing.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const key = resolve(root, '.secrets/updater.key');
@@ -57,10 +58,8 @@ if (!installer) {
 const installerPath = resolve(bundles, installer.name);
 
 console.log(`Signing ${installer.name}, bound to version ${installer.version}.`);
-// The password goes to the signer through the environment, not the command
-// line, where other processes could read it.
 tauri(
-  ['signer', 'sign', '--private-key-path', key, '--app-version', installer.version, installerPath],
-  { ...process.env, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: readFileSync(password, 'utf8').trim() },
+  signerArguments({ keyPath: key, version: installer.version, installerPath }),
+  signerEnvironment(readFileSync(password, 'utf8').trim()),
 );
 console.log(`The signature is next to the installer: ${installer.name}.sig`);

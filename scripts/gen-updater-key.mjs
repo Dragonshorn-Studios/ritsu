@@ -36,6 +36,12 @@ mkdirSync(secretsDir, { recursive: true });
 const password = randomBytes(24).toString('base64url');
 writeFileSync(passwordPath, `${password}\n`, { mode: 0o600 });
 
+// The password goes on the command line here, and only here. The generator
+// has no environment variable for it and, without --ci, waits on the console
+// rather than reading standard input (both tried). That is for the second the
+// generation takes, on the machine where the password lies in a file next to
+// the key anyway. Signing, which runs on CI too, takes it from the
+// environment (scripts/signing.mjs).
 const generated = spawnSync(
   process.execPath,
   [cliPath, 'signer', 'generate', '--write-keys', keyPath, '--password', password, '--ci'],
