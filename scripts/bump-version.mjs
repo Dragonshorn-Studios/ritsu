@@ -1,24 +1,25 @@
 // Sets a new version in every file that holds it, so that a release can be
 // tagged for it:
 //
-//   npm run version -- app 0.1.1        the Tauri config, Cargo.toml, Cargo.lock and package.json
-//   npm run version -- extension 0.1.1  the extension's package.json
+//   npm run bump -- app 0.1.1        the Tauri config, Cargo.toml, Cargo.lock and package.json
+//   npm run bump -- extension 0.1.1  the extension's package.json
 //
 // package-lock.json follows in both cases. Each value is replaced where it is
 // found exactly once; when a file does not match, nothing is written at all,
 // and the file is left for a human to look at.
+//
+// The script is called "bump" and not "version" on purpose: a script called
+// "version" is one of npm's own hooks, which `npm version` and `npm publish`
+// run on their own.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { isVersion } from './semver.mjs';
+import { tagFor } from './semver.mjs';
 
 const PACKAGE_JSON = /("version":\s*")([^"]+)(")/g;
 const NPM_LOCK = (workspace, name) =>
   new RegExp(`("${workspace}":\\s*\\{\\s*"name":\\s*"${name}",\\s*"version":\\s*")([^"]+)(")`, 'g');
-
-/** How a release tag names each part: `app-v0.1.1`, `ext-v0.1.1`. */
-const TAG_PREFIX = { app: 'app', extension: 'ext' };
 
 /** Each file with a pattern whose second group is the version. */
 const APP = [
@@ -60,16 +61,9 @@ function withVersion(text, pattern, version, file) {
  * file does not match.
  */
 export function bump(root, part, version) {
+  // Says so when the part or the version is not one.
+  const tag = tagFor(part, version);
   const files = { app: APP, extension: EXTENSION }[part];
-  if (!files) {
-    throw new Error(`Say what to version: "app" or "extension", not "${part}".`);
-  }
-  if (!isVersion(version)) {
-    throw new Error(
-      `"${version}" is not a version such as 0.1.1 or 1.2.0-beta.1. Build metadata after a plus is not accepted: a release tag cannot carry it.`,
-    );
-  }
-  const tag = `${TAG_PREFIX[part]}-v${version}`;
 
   const changed = files.map(([file, pattern]) => {
     const path = resolve(root, file);

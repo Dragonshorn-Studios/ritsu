@@ -156,7 +156,7 @@ their own. Both releases are made the same way: set the version, get it onto
 1. Set the version. One command changes every file that holds it:
 
    ```sh
-   npm run version -- app 0.1.1
+   npm run bump -- app 0.1.1
    ```
 
    It prints the tag that belongs to the version. A version is three numbers
@@ -181,7 +181,7 @@ run: a way to try a release without publishing one.
 
 ### The extension
 
-1. Set the version: `npm run version -- extension 0.1.1`
+1. Set the version: `npm run bump -- extension 0.1.1`
 2. Commit, open a pull request, and wait until it is merged.
 3. Tag and push: `git tag ext-v0.1.1 && git push origin ext-v0.1.1`
 

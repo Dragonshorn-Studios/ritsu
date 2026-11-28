@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { bump } from './bump-version.mjs';
@@ -125,5 +126,23 @@ describe('bumping the app version', () => {
     expect(() => bump(dir, 'extension', '1.0.0-beta.1')).not.toThrow();
     const set = read(dir, 'apps/extension/package.json').match(/"version": "([^"]+)"/)?.[1];
     expect(isVersion(set)).toBe(true);
+  });
+});
+
+describe('the name of the script', () => {
+  it('is not one that npm runs on its own', () => {
+    // npm runs a script called "version" when `npm version` or `npm publish`
+    // is used, with no arguments for it. None of these names may be taken.
+    const hooks = [
+      'preinstall', 'install', 'postinstall', 'dependencies',
+      'prepublish', 'prepare', 'prepublishOnly', 'prepack', 'postpack',
+      'preversion', 'version', 'postversion',
+    ];
+    const { scripts } = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../package.json'), 'utf8'));
+
+    for (const hook of hooks) {
+      expect(scripts, `the script "${hook}" would be run by npm itself`).not.toHaveProperty(hook);
+    }
+    expect(scripts.bump).toBe('node scripts/bump-version.mjs');
   });
 });
