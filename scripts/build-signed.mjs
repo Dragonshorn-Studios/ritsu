@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 import { newestInstaller } from './installers.mjs';
-import { signerArguments, signerEnvironment } from './signing.mjs';
+import { signerEnvironment } from './signing.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const key = resolve(root, '.secrets/updater.key');
@@ -58,8 +58,12 @@ if (!installer) {
 const installerPath = resolve(bundles, installer.name);
 
 console.log(`Signing ${installer.name}, bound to version ${installer.version}.`);
-tauri(
-  signerArguments({ keyPath: key, version: installer.version, installerPath }),
-  signerEnvironment(readFileSync(password, 'utf8').trim()),
+// scripts/sign-installer.mjs is the one place that signs: the release
+// workflow's "Sign the installer" step comes here too.
+const signed = spawnSync(
+  process.execPath,
+  [resolve(root, 'scripts/sign-installer.mjs'), '--key-file', key, '--version', installer.version, '--installer', installerPath],
+  // The password goes to the signer through the environment, not the command line.
+  { cwd: root, stdio: 'inherit', env: signerEnvironment(readFileSync(password, 'utf8').trim()) },
 );
-console.log(`The signature is next to the installer: ${installer.name}.sig`);
+process.exit(signed.status ?? 1);

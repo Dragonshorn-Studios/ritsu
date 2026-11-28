@@ -216,7 +216,7 @@ describe('written down once', () => {
     const names = (step: string) => (step.match(/^\s+- name: (.+)$|^\s+- uses: (.+)$/m) ?? []).slice(1, 3).filter(Boolean).join(' ');
     const sign = steps.find((step) => names(step) === 'Sign the installer');
 
-    expect(sign).toMatch(/signer sign --private-key-path \$keyFile --app-version \$env:VERSION \$installer/);
+    expect(sign).toMatch(/node scripts\/sign-installer\.mjs --key-file \$keyFile --version \$env:VERSION --installer \$installer/);
     // The signer reads TAURI_SIGNING_PRIVATE_KEY as its --private-key argument,
     // which cannot go together with --private-key-path: the first rehearsal on
     // GitHub failed on exactly that.

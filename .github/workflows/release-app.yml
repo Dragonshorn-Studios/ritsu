@@ -115,7 +115,8 @@ jobs:
           $keyFile = Join-Path $env:RUNNER_TEMP "ritsu-updater.key"
           [IO.File]::WriteAllText($keyFile, $env:UPDATER_KEY)
           try {
-            npm run tauri -w @ritsu/desktop -- signer sign --private-key-path $keyFile --app-version $env:VERSION $installer
+            # The one place that signs; `npm run build:signed` comes here too.
+            node scripts/sign-installer.mjs --key-file $keyFile --version $env:VERSION --installer $installer
             if ($LASTEXITCODE -ne 0) { throw "The installer could not be signed." }
           } finally {
             Remove-Item $keyFile -ErrorAction SilentlyContinue
