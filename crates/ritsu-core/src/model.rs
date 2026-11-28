@@ -1,0 +1,555 @@
+//! Data types that cross a boundary as JSON.
+//!
+//! Every struct here mirrors a schema in `packages/protocol/src/index.ts` and
+//! serializes to camelCase. The fixtures in `packages/protocol/fixtures` are
+//! decoded by tests in both languages to keep the two in step.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, ErrorCode, Result};
+use crate::util::{collapse_ws, now_secs};
+
+const MAX_TEXT: usize = 500;
+
+// ---------------------------------------------------------------------------
+// Tracks
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackMeta {
+    pub title: String,
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub album_artist: String,
+    #[serde(default)]
+    pub track_number: Option<u32>,
+    #[serde(default)]
+    pub year: Option<u32>,
+    #[serde(default)]
+    pub genre: String,
+}
+
+impl TrackMeta {
+    pub const UNKNOWN_ARTIST: &'static str = "Unknown Artist";
+
+    /// What a job looks like before its video has been looked up.
+    pub fn pending() -> Self {
+        Self {
+            title: "Looking up title…".into(),
+            artist: Self::UNKNOWN_ARTIST.into(),
+            album: String::new(),
+            album_artist: String::new(),
+            track_number: None,
+            year: None,
+            genre: String::new(),
+        }
+    }
+
+    /// Trims and tidies every field. Empty optional fields become empty
+    /// strings rather than stray whitespace.
+    pub fn normalized(&self) -> Self {
+        Self {
+            title: collapse_ws(&self.title),
+            artist: collapse_ws(&self.artist),
+            album: collapse_ws(&self.album),
+            album_artist: collapse_ws(&self.album_artist),
+            track_number: self.track_number,
+            year: self.year,
+            genre: collapse_ws(&self.genre),
+        }
+    }
+
+    /// A copy with text prepared for file names and ID3 tags.
+    pub fn for_disk(&self) -> Self {
+        Self {
+            title: crate::library::clean_tag_value(&self.title),
+            artist: crate::library::clean_tag_value(&self.artist),
+            album: crate::library::clean_tag_value(&self.album),
+            album_artist: crate::library::clean_tag_value(&self.album_artist),
+            track_number: self.track_number,
+            year: self.year,
+            genre: crate::library::clean_tag_value(&self.genre),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.title.trim().is_empty() {
+            return Err(Error::invalid_request("The track needs a title."));
+        }
+        if self.artist.trim().is_empty() {
+            return Err(Error::invalid_request("The track needs an artist."));
+        }
+        for (name, value) in [
+            ("title", &self.title),
+            ("artist", &self.artist),
+            ("album", &self.album),
+            ("album artist", &self.album_artist),
+        ] {
+            if value.chars().count() > MAX_TEXT {
+                return Err(Error::invalid_request(format!(
+                    "The {name} is too long (500 characters at most)."
+                )));
+            }
+        }
+        if self.genre.chars().count() > 200 {
+            return Err(Error::invalid_request("The genre is too long."));
+        }
+        if self.track_number.is_some_and(|n| n > 9999) {
+            return Err(Error::invalid_request("The track number is too large."));
+        }
+        if self.year.is_some_and(|y| y > 9999) {
+            return Err(Error::invalid_request("The year is too large."));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobStatus {
+    Queued,
+    Probing,
+    Downloading,
+    Tagging,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Probing => "probing",
+            Self::Downloading => "downloading",
+            Self::Tagging => "tagging",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "queued" => Self::Queued,
+            "probing" => Self::Probing,
+            "downloading" => Self::Downloading,
+            "tagging" => Self::Tagging,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => return None,
+        })
+    }
+
+    /// Queued or being worked on right now.
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Probing | Self::Downloading | Self::Tagging
+        )
+    }
+
+    pub fn is_finished(self) -> bool {
+        !self.is_active()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobSource {
+    App,
+    Extension,
+}
+
+impl JobSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Extension => "extension",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "app" => Self::App,
+            "extension" => Self::Extension,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: i64,
+    pub url: String,
+    pub video_id: String,
+    /// The video's own title, kept for display.
+    pub title: String,
+    pub track: TrackMeta,
+    pub status: JobStatus,
+    /// Fraction of the download finished, 0..1.
+    pub progress: f64,
+    pub speed_bps: Option<u64>,
+    pub eta_sec: Option<u64>,
+    pub error: Option<String>,
+    /// Path of the finished file, relative to the library folder.
+    pub file_path: Option<String>,
+    pub source: JobSource,
+    pub batch_id: Option<String>,
+    pub batch_title: Option<String>,
+    pub thumbnail: Option<String>,
+    pub duration_sec: Option<u64>,
+    /// Unix timestamps, in seconds.
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub finished_at: Option<i64>,
+    /// The tags are still guesses and must be looked up before downloading.
+    #[serde(skip)]
+    pub probe_pending: bool,
+}
+
+impl Job {
+    pub fn new(url: impl Into<String>, source: JobSource) -> Self {
+        let now = now_secs();
+        Self {
+            id: 0,
+            url: url.into(),
+            video_id: String::new(),
+            title: String::new(),
+            track: TrackMeta::pending(),
+            status: JobStatus::Queued,
+            progress: 0.0,
+            speed_bps: None,
+            eta_sec: None,
+            error: None,
+            file_path: None,
+            source,
+            batch_id: None,
+            batch_title: None,
+            thumbnail: None,
+            duration_sec: None,
+            created_at: now,
+            updated_at: now,
+            finished_at: None,
+            probe_pending: true,
+        }
+    }
+
+    /// Moves the job into `status`, stamping the time and clearing progress
+    /// detail that no longer applies.
+    pub fn set_status(&mut self, status: JobStatus) {
+        self.status = status;
+        self.updated_at = now_secs();
+        if status.is_finished() {
+            self.finished_at = Some(self.updated_at);
+            self.speed_bps = None;
+            self.eta_sec = None;
+            if status != JobStatus::Done {
+                self.progress = 0.0;
+            }
+        }
+        if status != JobStatus::Failed {
+            self.error = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistEntry {
+    pub url: String,
+    pub title: String,
+    pub channel: Option<String>,
+    pub duration_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ProbeResult {
+    #[serde(rename_all = "camelCase")]
+    Track {
+        url: String,
+        video_id: String,
+        title: String,
+        track: TrackMeta,
+        duration_sec: Option<u64>,
+        thumbnail: Option<String>,
+        channel: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Playlist {
+        url: String,
+        title: String,
+        count: u32,
+        /// True when `entries` was capped and holds fewer items than `count`.
+        truncated: bool,
+        entries: Vec<PlaylistEntry>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnqueueItem {
+    pub url: String,
+    /// `None` lets the app derive the tags from the video's metadata.
+    pub track: Option<TrackMeta>,
+    /// What the caller already knows about the video, for display.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub duration_sec: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Native messaging
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum NativeRequest {
+    Ping {
+        id: u64,
+    },
+    Probe {
+        id: u64,
+        url: String,
+    },
+    Enqueue {
+        id: u64,
+        items: Vec<EnqueueItem>,
+    },
+    Jobs {
+        id: u64,
+        ids: Vec<i64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Cancel {
+        id: u64,
+        job_id: i64,
+    },
+    Show {
+        id: u64,
+    },
+}
+
+impl NativeRequest {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Ping { id }
+            | Self::Probe { id, .. }
+            | Self::Enqueue { id, .. }
+            | Self::Jobs { id, .. }
+            | Self::Cancel { id, .. }
+            | Self::Show { id } => *id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pong {
+    pub version: String,
+    /// The Windows accent color as `#rrggbb`, when one can be read.
+    pub accent: Option<String>,
+    pub dev: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl From<&Error> for ErrorBody {
+    fn from(value: &Error) -> Self {
+        Self {
+            code: value.code,
+            message: value.message.clone(),
+        }
+    }
+}
+
+/// One answer per request. On success `data` is always present, even when it
+/// is `null`; on failure only `error` is.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeResponse {
+    pub id: Option<u64>,
+    pub ok: bool,
+    #[serde(default)]
+    pub data: serde_json::Value,
+    #[serde(default)]
+    pub error: Option<ErrorBody>,
+}
+
+impl Serialize for NativeResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("ok", &self.ok)?;
+        if self.ok {
+            map.serialize_entry("data", &self.data)?;
+        } else if let Some(error) = &self.error {
+            map.serialize_entry("error", error)?;
+        }
+        map.end()
+    }
+}
+
+impl NativeResponse {
+    pub fn success(id: Option<u64>, data: impl Into<serde_json::Value>) -> Self {
+        Self {
+            id,
+            ok: true,
+            data: data.into(),
+            error: None,
+        }
+    }
+
+    pub fn failure(id: Option<u64>, error: &Error) -> Self {
+        Self {
+            id,
+            ok: false,
+            data: serde_json::Value::Null,
+            error: Some(ErrorBody::from(error)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeEvent {
+    pub event: String,
+    pub data: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> serde_json::Value {
+        let path = format!(
+            "{}/../../packages/protocol/fixtures/{}",
+            env!("CARGO_MANIFEST_DIR"),
+            name
+        );
+        serde_json::from_str(&std::fs::read_to_string(path).expect("fixture exists"))
+            .expect("fixture is valid JSON")
+    }
+
+    #[test]
+    fn protocol_request_fixtures_decode() {
+        for raw in fixture("native-requests.json").as_array().unwrap() {
+            let text = serde_json::to_string(raw).unwrap();
+            let request: NativeRequest = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("request {text} should decode: {e}"));
+            match &request {
+                NativeRequest::Enqueue { items, .. } => {
+                    assert_eq!(items.len(), 2);
+                    assert!(items[0].track.is_some());
+                    assert!(items[1].track.is_none());
+                }
+                NativeRequest::Cancel { job_id, .. } => assert_eq!(*job_id, 7),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_response_fixtures_round_trip() {
+        for raw in fixture("native-responses.json").as_array().unwrap() {
+            let response: NativeResponse = serde_json::from_value(raw.clone()).unwrap();
+            // A successful response always carries `data`, even when null.
+            let encoded = serde_json::to_value(&response).unwrap();
+            assert_eq!(encoded, *raw);
+        }
+    }
+
+    #[test]
+    fn response_shapes_match_the_typescript_union() {
+        let ok = serde_json::to_value(NativeResponse::success(Some(6), serde_json::Value::Null))
+            .unwrap();
+        assert_eq!(ok, serde_json::json!({ "id": 6, "ok": true, "data": null }));
+
+        let error = Error::engine_missing("yt-dlp is not installed yet.");
+        let failed = serde_json::to_value(NativeResponse::failure(Some(2), &error)).unwrap();
+        assert_eq!(
+            failed,
+            serde_json::json!({
+                "id": 2,
+                "ok": false,
+                "error": { "code": "engine_missing", "message": "yt-dlp is not installed yet." }
+            })
+        );
+    }
+
+    #[test]
+    fn probe_fixtures_decode() {
+        let track: ProbeResult = serde_json::from_value(fixture("probe-track.json")).unwrap();
+        assert!(matches!(track, ProbeResult::Track { .. }));
+
+        let playlist: ProbeResult = serde_json::from_value(fixture("probe-playlist.json")).unwrap();
+        match playlist {
+            ProbeResult::Playlist {
+                entries, truncated, ..
+            } => {
+                assert_eq!(entries.len(), 2);
+                assert!(!truncated);
+                assert_eq!(entries[1].channel, None);
+            }
+            _ => panic!("expected a playlist"),
+        }
+    }
+
+    #[test]
+    fn job_fixture_round_trips() {
+        let raw = fixture("native-responses.json");
+        let job: Job = serde_json::from_value(raw[2]["data"][0].clone()).unwrap();
+        assert_eq!(job.status, JobStatus::Queued);
+        assert_eq!(job.track.track_number, Some(1));
+        let encoded = serde_json::to_value(&job).unwrap();
+        assert_eq!(encoded, raw[2]["data"][0]);
+    }
+
+    #[test]
+    fn unknown_request_fields_are_rejected() {
+        let err = serde_json::from_str::<NativeRequest>(r#"{"id": 1, "type": "ping", "x": 1}"#);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn setting_a_finished_status_stamps_the_time() {
+        let mut job = Job::new("https://youtu.be/abc", JobSource::App);
+        job.progress = 0.5;
+        job.speed_bps = Some(10);
+        job.set_status(JobStatus::Failed);
+        assert!(job.finished_at.is_some());
+        assert_eq!(job.progress, 0.0);
+        assert_eq!(job.speed_bps, None);
+    }
+
+    #[test]
+    fn track_validation_rejects_blank_titles() {
+        let mut meta = TrackMeta::pending();
+        meta.title = "  ".into();
+        assert!(meta.validate().is_err());
+        meta.title = "Song".into();
+        assert!(meta.validate().is_ok());
+    }
+}

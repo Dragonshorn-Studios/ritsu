@@ -1,0 +1,330 @@
+//! The background worker that turns queued jobs into files, one at a time.
+//!
+//! One job at a time keeps the order predictable and avoids tripping
+//! YouTube's rate limits. Each job is: look up the video (unless its tags are
+//! already known), download and convert to MP3 with yt-dlp, then tag the file
+//! and move it into place.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::config::ConfigStore;
+use crate::db::Db;
+use crate::engine::EngineManager;
+use crate::error::{Error, ErrorCode, Result};
+use crate::events::{EventSink, JOBS_UPDATED};
+use crate::library::Library;
+use crate::metadata;
+use crate::model::{Job, JobStatus, ProbeResult};
+use crate::ytdlp::{CancelToken, DownloadProgress, Stage};
+
+/// How often progress is written to the database and broadcast.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
+
+struct Worker {
+    db: Arc<Db>,
+    settings: Arc<ConfigStore>,
+    engine: Arc<EngineManager>,
+    sink: OnceLock<EventSink>,
+    /// Cancellation flags for the job being worked on.
+    running: Mutex<HashMap<i64, CancelToken>>,
+    current: AtomicI64,
+}
+
+/// Copies a progress report into the job.
+fn apply_progress(job: &mut Job, progress: DownloadProgress) {
+    if let Some(fraction) = progress.fraction {
+        job.progress = fraction;
+    }
+    job.speed_bps = progress.speed_bps;
+    job.eta_sec = progress.eta_sec;
+    if progress.stage == Stage::Converting {
+        job.speed_bps = None;
+        job.eta_sec = None;
+    }
+}
+
+impl Worker {
+    fn emit(&self, topic: &str, payload: &str) {
+        if let Some(sink) = self.sink.get() {
+            sink(topic, payload);
+        }
+    }
+
+    /// Persists a job and tells everyone about it.
+    fn save(&self, job: &Job) -> Result<()> {
+        self.db.update(job)?;
+        self.emit(
+            JOBS_UPDATED,
+            &serde_json::to_string(job).unwrap_or_default(),
+        );
+        Ok(())
+    }
+
+    fn run_job(&self, job: &mut Job, cancel: &CancelToken) -> Result<()> {
+        job.set_status(JobStatus::Probing);
+        self.save(job)?;
+
+        let ytdlp = self.engine.resolve()?;
+        if job.probe_pending {
+            let info = ytdlp.probe(&job.url)?;
+            match metadata::track_probe(&info, &job.url) {
+                ProbeResult::Track {
+                    video_id,
+                    title,
+                    track,
+                    duration_sec,
+                    thumbnail,
+                    ..
+                } => {
+                    job.video_id = video_id;
+                    job.title = title;
+                    job.duration_sec = duration_sec;
+                    job.thumbnail = thumbnail;
+                    // Tags the user confirmed in the app or the extension
+                    // win over what the video says.
+                    if job.probe_pending {
+                        job.track = track;
+                    }
+                    job.probe_pending = false;
+                }
+                ProbeResult::Playlist { .. } => {
+                    return Err(Error::invalid_request(
+                        "That link is a playlist rather than a single video.",
+                    ));
+                }
+            }
+        }
+
+        let settings = self.settings.get();
+        let library = Library::new(
+            settings
+                .library_dir
+                .clone()
+                .ok_or_else(|| Error::unavailable("Choose a music folder in Settings first."))?,
+        );
+        let track = job.track.clone();
+        let url = job.url.clone();
+
+        job.set_status(JobStatus::Downloading);
+        self.save(job)?;
+        let staging = library.staging_dir(job.id);
+        let mut last_save = Instant::now() - PROGRESS_INTERVAL;
+        let output = ytdlp.download(
+            &url,
+            &staging,
+            settings.audio_quality,
+            cancel,
+            &mut |progress| {
+                apply_progress(job, progress);
+                let stage_changed = progress.stage == Stage::Converting;
+                if stage_changed || last_save.elapsed() >= PROGRESS_INTERVAL {
+                    last_save = Instant::now();
+                    if let Err(error) = self.save(job) {
+                        log::warn!("could not save progress for job {}: {error}", job.id);
+                    }
+                }
+            },
+        )?;
+
+        job.progress = 1.0;
+        job.speed_bps = None;
+        job.eta_sec = None;
+        job.set_status(JobStatus::Tagging);
+        self.save(job)?;
+        let cover = output.cover.as_deref().map(fs::read).transpose()?;
+        let file_path = library.finalize(
+            job.id,
+            &output.file,
+            cover.as_deref(),
+            &track,
+            &settings.layout_template,
+        )?;
+        job.file_path = Some(file_path);
+        job.progress = 1.0;
+        job.set_status(JobStatus::Done);
+        self.save(job)
+    }
+
+    fn process(&self, mut job: Job) {
+        let cancel = CancelToken::new();
+        self.running
+            .lock()
+            .expect("lock")
+            .insert(job.id, cancel.clone());
+        self.current.store(job.id, Ordering::SeqCst);
+        let staging = self.staging_dir(&job);
+        let outcome = self.run_job(&mut job, &cancel);
+        self.running.lock().expect("lock").remove(&job.id);
+        self.current.store(0, Ordering::SeqCst);
+
+        if let Err(error) = outcome {
+            // Half-written files never reach the library.
+            let _ = fs::remove_dir_all(staging);
+            if error.code == ErrorCode::Cancelled {
+                job.error = None;
+                job.set_status(JobStatus::Cancelled);
+            } else {
+                log::error!("job {} failed: {}", job.id, error.message);
+                job.error = Some(error.message);
+                job.set_status(JobStatus::Failed);
+            }
+            if let Err(save_error) = self.save(&job) {
+                log::error!(
+                    "could not record the outcome of job {}: {save_error}",
+                    job.id
+                );
+            }
+        }
+    }
+
+    fn staging_dir(&self, job: &Job) -> PathBuf {
+        self.settings
+            .get()
+            .library_dir
+            .map(Library::new)
+            .map(|library| library.staging_dir(job.id))
+            .unwrap_or_default()
+    }
+
+    fn work(self: Arc<Self>, wakeups: Receiver<()>) {
+        loop {
+            let next = match self.db.next_queued() {
+                Ok(next) => next,
+                Err(error) => {
+                    log::error!("could not read the queue: {error}");
+                    thread::sleep(Duration::from_secs(1));
+                    None
+                }
+            };
+            if let Some(job) = next {
+                self.process(job);
+                continue;
+            }
+            // Idle. A wake-up arrives when a job is queued; the timeout makes
+            // sure a lost wake-up cannot leave the worker asleep for good.
+            let _ = wakeups.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+/// The running worker, seen from the threads that submit and cancel work.
+pub struct Queue {
+    worker: Arc<Worker>,
+    wakeups: Sender<()>,
+}
+
+impl Queue {
+    /// Starts the worker thread.
+    pub fn start(db: Arc<Db>, settings: Arc<ConfigStore>, engine: Arc<EngineManager>) -> Self {
+        Self::build(db, settings, engine, true)
+    }
+
+    /// The same queue with no worker thread, so nothing is ever processed.
+    /// Only tests want that, but the constructor is compiled everywhere.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn dormant(
+        db: Arc<Db>,
+        settings: Arc<ConfigStore>,
+        engine: Arc<EngineManager>,
+    ) -> Self {
+        Self::build(db, settings, engine, false)
+    }
+
+    fn build(
+        db: Arc<Db>,
+        settings: Arc<ConfigStore>,
+        engine: Arc<EngineManager>,
+        run: bool,
+    ) -> Self {
+        let worker = Arc::new(Worker {
+            db,
+            settings,
+            engine,
+            sink: OnceLock::new(),
+            running: Mutex::new(HashMap::new()),
+            current: AtomicI64::new(0),
+        });
+        let (wakeups, receiver) = mpsc::channel();
+        if run {
+            let owner = Arc::clone(&worker);
+            // The worker is a daemon in practice: it only touches the
+            // database and child processes, and the process is a GUI app
+            // that exits as a whole.
+            thread::Builder::new()
+                .name("ritsu-queue".into())
+                .spawn(move || owner.work(receiver))
+                .expect("the queue worker thread could not be started");
+        }
+        Self { worker, wakeups }
+    }
+
+    pub fn set_sink(&self, sink: EventSink) {
+        let _ = self.worker.sink.set(sink);
+    }
+
+    pub fn wake(&self) {
+        let _ = self.wakeups.send(());
+    }
+
+    /// Asks the worker to abort a job that is running right now. Returns
+    /// `false` when the job is not the one being worked on.
+    pub fn cancel_running(&self, id: i64) -> bool {
+        match self.worker.running.lock().expect("lock").get(&id) {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The job being worked on, if any.
+    pub fn current(&self) -> Option<i64> {
+        match self.worker.current.load(Ordering::SeqCst) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_updates_the_job_without_leaving_the_download_stage() {
+        let mut job = Job::new("https://youtu.be/x", crate::model::JobSource::App);
+        apply_progress(
+            &mut job,
+            DownloadProgress {
+                fraction: Some(0.5),
+                speed_bps: Some(1000),
+                eta_sec: Some(9),
+                stage: Stage::Downloading,
+            },
+        );
+        assert_eq!(job.progress, 0.5);
+        assert_eq!(job.speed_bps, Some(1000));
+
+        apply_progress(
+            &mut job,
+            DownloadProgress {
+                stage: Stage::Converting,
+                ..DownloadProgress::default()
+            },
+        );
+        // The fraction stays where it was; speed and ETA no longer mean
+        // anything while ffmpeg is encoding.
+        assert_eq!(job.progress, 0.5);
+        assert_eq!(job.speed_bps, None);
+        assert_eq!(job.eta_sec, None);
+        assert_eq!(job.status, JobStatus::Queued);
+    }
+}

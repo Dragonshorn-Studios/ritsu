@@ -1,0 +1,472 @@
+//! Turning yt-dlp's metadata into tidy track tags.
+//!
+//! YouTube Music uploads carry real `track` / `artist` / `album` fields. Plain
+//! videos do not, so their titles ("Artist - Song (Official Video)") and
+//! channel names have to be interpreted. Everything here is pure and tested.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::Value;
+
+use crate::model::{PlaylistEntry, ProbeResult, TrackMeta};
+use crate::util::collapse_ws;
+
+/// Bracketed groups made only of these words say nothing about the song and
+/// are stripped from titles: "(Official Video)", "[4K]", "(Lyrics)", "(Audio)".
+const JUNK_WORDS: &[&str] = &[
+    "official",
+    "music",
+    "video",
+    "videos",
+    "lyric",
+    "lyrics",
+    "audio",
+    "visualizer",
+    "visualiser",
+    "hd",
+    "hq",
+    "4k",
+    "8k",
+    "mv",
+    "videoclip",
+    "oficial",
+    "videooclip",
+    "only",
+    "lyrical",
+];
+
+/// A group is junk only if it contains at least one of these; "(Music)" alone
+/// stays.
+const JUNK_MARKERS: &[&str] = &[
+    "official",
+    "video",
+    "videos",
+    "lyric",
+    "lyrics",
+    "audio",
+    "visualizer",
+    "visualiser",
+    "hd",
+    "hq",
+    "4k",
+    "8k",
+    "mv",
+    "videoclip",
+    "oficial",
+    "videooclip",
+    "lyrical",
+];
+
+static BRACKET_GROUP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\(\[\{][^\)\]\}]{0,80}[\)\]\}]").expect("valid regex"));
+
+static EDGE_SEPARATORS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\s*[-–—|/]\s*)|(?:\s*[-–—|/]\s*)$").expect("valid regex"));
+
+/// Removes "[Official Video]"-style decorations from a video title.
+pub fn clean_title(title: &str) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    for group in BRACKET_GROUP.find_iter(title) {
+        if is_junk(&group.as_str()[1..group.as_str().len() - 1]) {
+            out.push_str(&title[last..group.start()]);
+            last = group.end();
+        }
+    }
+    out.push_str(&title[last..]);
+    let out = EDGE_SEPARATORS.replace_all(&out, "");
+    collapse_ws(&out)
+}
+
+fn is_junk(inner: &str) -> bool {
+    let words: Vec<String> = inner
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    words.iter().all(|w| JUNK_WORDS.contains(&w.as_str()))
+        && words.iter().any(|w| JUNK_MARKERS.contains(&w.as_str()))
+}
+
+/// Lower-cases and keeps only letters and digits, so "AC/DC" and "ACDC"
+/// compare equal.
+fn squish(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn mentions(channel: &str, candidate: &str) -> bool {
+    let (channel, candidate) = (squish(channel), squish(candidate));
+    if candidate.is_empty() || channel.is_empty() {
+        return false;
+    }
+    if channel == candidate {
+        return true;
+    }
+    // Short strings such as "u2" are contained in too much to trust as a
+    // substring match; an exact match above already handled that case.
+    candidate.len() >= 4 && (channel.contains(&candidate) || candidate.contains(&channel))
+}
+
+/// Splits "Artist - Song" when the left part plausibly names the channel.
+pub fn split_artist_title(title: &str, channel: &str) -> Option<(String, String)> {
+    let (left, right) = title.split_once(" - ")?;
+    let (left, right) = (left.trim(), right.trim());
+    if left.is_empty() || right.is_empty() || !mentions(channel, left) {
+        return None;
+    }
+    let title = clean_title(right);
+    if title.is_empty() {
+        return None;
+    }
+    Some((collapse_ws(left), title))
+}
+
+fn text<'a>(info: &'a Value, key: &str) -> Option<&'a str> {
+    info.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn number(info: &Value, key: &str) -> Option<f64> {
+    match info.get(key) {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s
+            .trim()
+            .split(['/', ':'])
+            .next()
+            .and_then(|s| s.trim().parse().ok()),
+        _ => None,
+    }
+}
+
+/// The release year, falling back to the upload date.
+fn year(info: &Value) -> Option<u32> {
+    if let Some(y) = number(info, "release_year").filter(|y| *y >= 0.0) {
+        return Some(y as u32);
+    }
+    for key in ["release_date", "upload_date"] {
+        let Some(value) = text(info, key) else {
+            continue;
+        };
+        let digits: String = value.chars().filter(char::is_ascii_digit).take(4).collect();
+        if digits.len() == 4 {
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+/// Derives tags from a single video's yt-dlp info dict.
+pub fn track_from_info(info: &Value) -> TrackMeta {
+    let title = text(info, "title").unwrap_or_default();
+    let channel = ["uploader", "channel", "creator"]
+        .iter()
+        .find_map(|key| text(info, key))
+        .unwrap_or_default();
+
+    let split = split_artist_title(title, channel);
+    let track_title = text(info, "track")
+        .map(str::to_string)
+        .or_else(|| split.as_ref().map(|(_, t)| t.clone()))
+        .unwrap_or_else(|| clean_title(title));
+    let artist = text(info, "artist")
+        .map(str::to_string)
+        .or_else(|| split.as_ref().map(|(a, _)| a.clone()))
+        .unwrap_or_else(|| collapse_ws(channel));
+
+    TrackMeta {
+        title: track_title,
+        artist: if artist.is_empty() {
+            TrackMeta::UNKNOWN_ARTIST.to_string()
+        } else {
+            artist
+        },
+        album: text(info, "album").unwrap_or_default().to_string(),
+        album_artist: text(info, "album_artist").unwrap_or_default().to_string(),
+        track_number: number(info, "track_number")
+            .filter(|n| *n >= 0.0)
+            .map(|n| n as u32),
+        year: year(info),
+        genre: text(info, "genre").unwrap_or_default().to_string(),
+    }
+    .normalized()
+}
+
+/// Builds the probe answer for a single video.
+pub fn track_probe(info: &Value, url: &str) -> ProbeResult {
+    ProbeResult::Track {
+        url: url.to_string(),
+        video_id: text(info, "id").unwrap_or_default().to_string(),
+        title: text(info, "title").unwrap_or_default().to_string(),
+        track: track_from_info(info),
+        duration_sec: number(info, "duration").map(|d| d.round().max(0.0) as u64),
+        thumbnail: text(info, "thumbnail").map(str::to_string),
+        channel: ["uploader", "channel", "creator"]
+            .iter()
+            .find_map(|key| text(info, key))
+            .map(str::to_string),
+    }
+}
+
+/// Builds the probe answer for a playlist from `--flat-playlist` output.
+///
+/// yt-dlp leaves private and deleted entries in the list; they are kept so the
+/// count matches what YouTube shows, and fail individually when downloaded.
+pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> ProbeResult {
+    let entries: Vec<PlaylistEntry> = info
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| {
+                    let id = entry.get("id").and_then(Value::as_str)?;
+                    let url = entry
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|u| u.starts_with("http"))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={id}"));
+                    Some(PlaylistEntry {
+                        url,
+                        title: text(entry, "title").unwrap_or("Untitled").to_string(),
+                        channel: ["channel", "uploader", "creator"]
+                            .iter()
+                            .find_map(|key| text(entry, key))
+                            .map(str::to_string),
+                        duration_sec: number(entry, "duration").map(|d| d.round().max(0.0) as u64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let count = number(info, "playlist_count")
+        .map(|c| c as u32)
+        .unwrap_or(entries.len() as u32);
+    let truncated = entries.len() > max_entries;
+
+    ProbeResult::Playlist {
+        url: url.to_string(),
+        title: text(info, "title").unwrap_or("Playlist").to_string(),
+        count,
+        truncated,
+        entries: entries.into_iter().take(max_entries).collect(),
+    }
+}
+
+/// Placeholder tags for an item the worker will look up before downloading.
+pub fn provisional(entry: &PlaylistEntry) -> TrackMeta {
+    let channel = entry.channel.as_deref().unwrap_or_default();
+    TrackMeta {
+        title: entry.title.clone(),
+        artist: if channel.is_empty() {
+            TrackMeta::UNKNOWN_ARTIST.to_string()
+        } else {
+            channel.to_string()
+        },
+        album: String::new(),
+        album_artist: String::new(),
+        track_number: None,
+        year: None,
+        genre: String::new(),
+    }
+    .normalized()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn strips_promotional_brackets() {
+        assert_eq!(clean_title("Song (Official Video)"), "Song");
+        assert_eq!(clean_title("Song [Official Music Video] [4K]"), "Song");
+        assert_eq!(clean_title("Song (Lyrics)"), "Song");
+        assert_eq!(clean_title("Song (Official Lyric Video)"), "Song");
+        assert_eq!(clean_title("Song [Audio]"), "Song");
+        assert_eq!(clean_title("Song (HD)"), "Song");
+        assert_eq!(clean_title("Song (Official Video) - ",), "Song");
+        assert_eq!(clean_title(" Song   (HQ)   "), "Song");
+    }
+
+    #[test]
+    fn keeps_meaningful_brackets() {
+        assert_eq!(
+            clean_title("Song (Live at Wembley)"),
+            "Song (Live at Wembley)"
+        );
+        assert_eq!(
+            clean_title("Song (Remastered 2009)"),
+            "Song (Remastered 2009)"
+        );
+        assert_eq!(clean_title("Song (feat. Someone)"), "Song (feat. Someone)");
+        assert_eq!(clean_title("Song (Acoustic)"), "Song (Acoustic)");
+        assert_eq!(
+            clean_title("Song (Slowed + Reverb)"),
+            "Song (Slowed + Reverb)"
+        );
+        assert_eq!(clean_title("Bohemian Rhapsody"), "Bohemian Rhapsody");
+    }
+
+    #[test]
+    fn splits_artist_and_title_when_the_channel_agrees() {
+        let split = split_artist_title("Rick Astley - Never Gonna Give You Up", "Rick Astley");
+        assert_eq!(
+            split,
+            Some(("Rick Astley".into(), "Never Gonna Give You Up".into()))
+        );
+
+        let split = split_artist_title("AC/DC - Thunderstruck (Live)", "AC/DC Official");
+        assert_eq!(split, Some(("AC/DC".into(), "Thunderstruck (Live)".into())));
+
+        let split = split_artist_title("Artist - Song (Official Video)", "artist");
+        assert_eq!(split, Some(("Artist".into(), "Song".into())));
+    }
+
+    #[test]
+    fn does_not_split_unrelated_titles() {
+        assert_eq!(
+            split_artist_title("Top 10 Songs - Number 4", "Some Channel"),
+            None
+        );
+        assert_eq!(split_artist_title("Mix - NCS", "NoCopyrightSounds"), None);
+        assert_eq!(split_artist_title("Song without dashes", "Channel"), None);
+        assert_eq!(
+            split_artist_title("Ab - Song", "Abbreviation Channel"),
+            None
+        );
+    }
+
+    #[test]
+    fn prefers_explicit_metadata_from_youtube_music() {
+        let info = json!({
+            "title": "Queen - Bohemian Rhapsody (Official Video Remastered)",
+            "uploader": "Queen Official",
+            "track": "Bohemian Rhapsody",
+            "artist": "Queen",
+            "album": "A Night At The Opera",
+            "album_artist": "Queen",
+            "track_number": "11/12",
+            "release_year": 1975,
+            "genre": "Rock"
+        });
+        let track = track_from_info(&info);
+        assert_eq!(track.title, "Bohemian Rhapsody");
+        assert_eq!(track.artist, "Queen");
+        assert_eq!(track.album, "A Night At The Opera");
+        assert_eq!(track.album_artist, "Queen");
+        assert_eq!(track.track_number, Some(11));
+        assert_eq!(track.year, Some(1975));
+        assert_eq!(track.genre, "Rock");
+    }
+
+    #[test]
+    fn falls_back_to_title_parsing_and_channel_for_plain_videos() {
+        let info = json!({
+            "title": "Small Artist - Demo Song (Official Audio)",
+            "uploader": "Small Artist",
+            "upload_date": "20210315"
+        });
+        let track = track_from_info(&info);
+        assert_eq!(track.title, "Demo Song");
+        assert_eq!(track.artist, "Small Artist");
+        assert_eq!(track.album, "");
+        assert_eq!(track.track_number, None);
+        assert_eq!(track.year, Some(2021));
+    }
+
+    #[test]
+    fn uses_the_channel_when_the_title_does_not_name_it() {
+        let info = json!({ "title": "Some cover", "channel": "Cover Channel" });
+        let track = track_from_info(&info);
+        assert_eq!(track.title, "Some cover");
+        assert_eq!(track.artist, "Cover Channel");
+
+        let info = json!({ "title": "Untitled" });
+        assert_eq!(track_from_info(&info).artist, TrackMeta::UNKNOWN_ARTIST);
+    }
+
+    #[test]
+    fn release_date_takes_four_digits() {
+        let info = json!({ "release_date": "1987-11-26" });
+        assert_eq!(year(&info), Some(1987));
+        let info = json!({});
+        assert_eq!(year(&info), None);
+    }
+
+    #[test]
+    fn track_probe_collects_display_fields() {
+        let info = json!({
+            "id": "dQw4w9WgXcQ",
+            "title": "Rick Astley - Never Gonna Give You Up (Official Video)",
+            "uploader": "Rick Astley",
+            "duration": 212.6,
+            "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
+        });
+        let probe = track_probe(&info, "https://youtu.be/dQw4w9WgXcQ");
+        let ProbeResult::Track {
+            video_id,
+            duration_sec,
+            thumbnail,
+            track,
+            ..
+        } = probe
+        else {
+            panic!("expected a track");
+        };
+        assert_eq!(video_id, "dQw4w9WgXcQ");
+        assert_eq!(duration_sec, Some(213));
+        assert!(thumbnail.unwrap().starts_with("https://i.ytimg.com/"));
+        assert_eq!(track.title, "Never Gonna Give You Up");
+    }
+
+    #[test]
+    fn playlist_probe_reads_flat_entries_and_caps_them() {
+        let info = json!({
+            "title": "My playlist",
+            "playlist_count": 3,
+            "entries": [
+                { "id": "aaa", "title": "First", "uploader": "A", "duration": 100 },
+                { "id": "bbb", "url": "https://www.youtube.com/watch?v=bbb", "title": "Second", "duration": null },
+                null,
+                { "title": "no id" }
+            ]
+        });
+        let probe = playlist_from_info(&info, "https://www.youtube.com/playlist?list=X", 1);
+        let ProbeResult::Playlist {
+            count,
+            truncated,
+            entries,
+            ..
+        } = probe
+        else {
+            panic!("expected a playlist");
+        };
+        assert_eq!(count, 3);
+        assert!(truncated);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, "https://www.youtube.com/watch?v=aaa");
+        assert_eq!(entries[0].duration_sec, Some(100));
+    }
+
+    #[test]
+    fn provisional_tags_use_the_playlist_entry() {
+        let entry = PlaylistEntry {
+            url: "https://youtu.be/x".into(),
+            title: "Song".into(),
+            channel: None,
+            duration_sec: None,
+        };
+        assert_eq!(provisional(&entry).artist, TrackMeta::UNKNOWN_ARTIST);
+    }
+}

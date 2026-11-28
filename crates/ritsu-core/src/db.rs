@@ -1,0 +1,475 @@
+//! The queue and history of downloads, kept in SQLite.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use crate::error::Result;
+use crate::model::{Job, JobStatus, TrackMeta};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS jobs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    url           TEXT NOT NULL,
+    video_id      TEXT NOT NULL DEFAULT '',
+    title         TEXT NOT NULL DEFAULT '',
+    track_title   TEXT NOT NULL,
+    artist        TEXT NOT NULL,
+    album         TEXT NOT NULL DEFAULT '',
+    album_artist  TEXT NOT NULL DEFAULT '',
+    track_number  INTEGER,
+    year          INTEGER,
+    genre         TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL,
+    progress      REAL NOT NULL DEFAULT 0,
+    speed_bps     INTEGER,
+    eta_sec       INTEGER,
+    error         TEXT,
+    file_path     TEXT,
+    source        TEXT NOT NULL,
+    batch_id      TEXT,
+    batch_title   TEXT,
+    thumbnail     TEXT,
+    duration_sec  INTEGER,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    finished_at   INTEGER,
+    probe_pending INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS jobs_batch ON jobs(batch_id);
+";
+
+const COLUMNS: &str = "id, url, video_id, title, track_title, artist, album, album_artist, \
+     track_number, year, genre, status, progress, speed_bps, eta_sec, error, file_path, \
+     source, batch_id, batch_title, thumbnail, duration_sec, created_at, updated_at, \
+     finished_at, probe_pending";
+
+/// Which jobs a listing wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobFilter {
+    /// Queued or in progress, oldest first.
+    Active,
+    /// Done, failed or cancelled, newest first.
+    Finished,
+}
+
+/// SQLite has no unsigned integers; the few `u64` fields are stored as i64.
+fn to_i64(value: Option<u64>) -> Option<i64> {
+    value.map(|v| v.min(i64::MAX as u64) as i64)
+}
+
+fn to_u64(value: Option<i64>) -> Option<u64> {
+    value.map(|v| v.max(0) as u64)
+}
+
+fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
+    let status: String = row.get("status")?;
+    let source: String = row.get("source")?;
+    Ok(Job {
+        id: row.get("id")?,
+        url: row.get("url")?,
+        video_id: row.get("video_id")?,
+        title: row.get("title")?,
+        track: TrackMeta {
+            title: row.get("track_title")?,
+            artist: row.get("artist")?,
+            album: row.get("album")?,
+            album_artist: row.get("album_artist")?,
+            track_number: row.get("track_number")?,
+            year: row.get("year")?,
+            genre: row.get("genre")?,
+        },
+        status: JobStatus::parse(&status).unwrap_or(JobStatus::Failed),
+        progress: row.get("progress")?,
+        speed_bps: to_u64(row.get("speed_bps")?),
+        eta_sec: to_u64(row.get("eta_sec")?),
+        error: row.get("error")?,
+        file_path: row.get("file_path")?,
+        source: crate::model::JobSource::parse(&source).unwrap_or(crate::model::JobSource::App),
+        batch_id: row.get("batch_id")?,
+        batch_title: row.get("batch_title")?,
+        thumbnail: row.get("thumbnail")?,
+        duration_sec: to_u64(row.get("duration_sec")?),
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        finished_at: row.get("finished_at")?,
+        probe_pending: row.get::<_, i64>("probe_pending")? != 0,
+    })
+}
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        crate::paths::ensure_parent(path)?;
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Stores a new job and gives it its id.
+    pub fn insert(&self, job: &Job) -> Result<Job> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "INSERT INTO jobs (url, video_id, title, track_title, artist, album, album_artist, \
+             track_number, year, genre, status, progress, speed_bps, eta_sec, error, file_path, \
+             source, batch_id, batch_title, thumbnail, duration_sec, created_at, updated_at, \
+             finished_at, probe_pending) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+            params![
+                job.url,
+                job.video_id,
+                job.title,
+                job.track.title,
+                job.track.artist,
+                job.track.album,
+                job.track.album_artist,
+                job.track.track_number,
+                job.track.year,
+                job.track.genre,
+                job.status.as_str(),
+                job.progress,
+                to_i64(job.speed_bps),
+                to_i64(job.eta_sec),
+                job.error,
+                job.file_path,
+                job.source.as_str(),
+                job.batch_id,
+                job.batch_title,
+                job.thumbnail,
+                to_i64(job.duration_sec),
+                job.created_at,
+                job.updated_at,
+                job.finished_at,
+                job.probe_pending as i64,
+            ],
+        )?;
+        Ok(Job {
+            id: conn.last_insert_rowid(),
+            ..job.clone()
+        })
+    }
+
+    /// Writes back every mutable field of a job.
+    pub fn update(&self, job: &Job) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "UPDATE jobs SET video_id = ?2, title = ?3, track_title = ?4, artist = ?5, album = ?6, \
+             album_artist = ?7, track_number = ?8, year = ?9, genre = ?10, status = ?11, \
+             progress = ?12, speed_bps = ?13, eta_sec = ?14, error = ?15, file_path = ?16, \
+             finished_at = ?17, updated_at = ?18, probe_pending = ?19 WHERE id = ?1",
+            params![
+                job.id,
+                job.video_id,
+                job.title,
+                job.track.title,
+                job.track.artist,
+                job.track.album,
+                job.track.album_artist,
+                job.track.track_number,
+                job.track.year,
+                job.track.genre,
+                job.status.as_str(),
+                job.progress,
+                to_i64(job.speed_bps),
+                to_i64(job.eta_sec),
+                job.error,
+                job.file_path,
+                job.finished_at,
+                job.updated_at,
+                job.probe_pending as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get(&self, id: i64) -> Result<Option<Job>> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM jobs WHERE id = ?1"),
+                params![id],
+                row_to_job,
+            )
+            .optional()?)
+    }
+
+    pub fn list(&self, filter: JobFilter, limit: usize) -> Result<Vec<Job>> {
+        let (condition, order) = match filter {
+            JobFilter::Active => (
+                "status IN ('queued', 'probing', 'downloading', 'tagging')",
+                "id ASC",
+            ),
+            JobFilter::Finished => (
+                "status IN ('done', 'failed', 'cancelled')",
+                "COALESCE(finished_at, updated_at) DESC, id DESC",
+            ),
+        };
+        let conn = self.conn.lock().expect("db lock");
+        let mut statement = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM jobs WHERE {condition} ORDER BY {order} LIMIT ?1"
+        ))?;
+        let jobs = statement
+            .query_map(params![limit as i64], row_to_job)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(jobs)
+    }
+
+    pub fn get_many(&self, ids: &[i64]) -> Result<Vec<Job>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut jobs = Vec::new();
+        for id in ids {
+            if let Some(job) = conn
+                .query_row(
+                    &format!("SELECT {COLUMNS} FROM jobs WHERE id = ?1"),
+                    params![id],
+                    row_to_job,
+                )
+                .optional()?
+            {
+                jobs.push(job);
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// The oldest queued job.
+    pub fn next_queued(&self) -> Result<Option<Job>> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM jobs WHERE status = 'queued' ORDER BY id ASC LIMIT 1"
+                ),
+                [],
+                row_to_job,
+            )
+            .optional()?)
+    }
+
+    /// 1-based position among queued jobs, or `None` when the job is not
+    /// queued.
+    pub fn queue_position(&self, id: i64) -> Result<Option<usize>> {
+        let conn = self.conn.lock().expect("db lock");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND id < ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        let queued: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM jobs WHERE status = 'queued' AND id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(queued.then_some(count as usize + 1))
+    }
+
+    pub fn active_count(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("db lock");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'probing', 'downloading', 'tagging')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    /// A queued or running job for the same video, if there is one.
+    pub fn find_active_by_url(&self, url: &str) -> Result<Option<Job>> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM jobs WHERE url = ?1 \
+                     AND status IN ('queued', 'probing', 'downloading', 'tagging') ORDER BY id DESC LIMIT 1"
+                ),
+                params![url],
+                row_to_job,
+            )
+            .optional()?)
+    }
+
+    /// Puts jobs that were mid-flight when the app last closed back in the
+    /// queue.
+    pub fn requeue_interrupted(&self) -> Result<Vec<Job>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut statement = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM jobs WHERE status IN ('probing', 'downloading', 'tagging')"
+        ))?;
+        let interrupted = statement
+            .query_map([], row_to_job)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        for job in &interrupted {
+            conn.execute(
+                "UPDATE jobs SET status = 'queued', progress = 0, speed_bps = NULL, eta_sec = NULL \
+                 WHERE id = ?1",
+                params![job.id],
+            )?;
+        }
+        drop(conn);
+        let mut restored = Vec::new();
+        for job in interrupted {
+            let mut job = job;
+            job.status = JobStatus::Queued;
+            job.progress = 0.0;
+            job.speed_bps = None;
+            job.eta_sec = None;
+            restored.push(job);
+        }
+        Ok(restored)
+    }
+
+    pub fn delete(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn.execute("DELETE FROM jobs WHERE id = ?1", params![id])? > 0)
+    }
+
+    pub fn clear_finished(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn.execute(
+            "DELETE FROM jobs WHERE status IN ('done', 'failed', 'cancelled')",
+            [],
+        )?)
+    }
+
+    /// Points jobs at a file that was renamed by retagging.
+    pub fn retarget(&self, old_path: &str, new_path: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("db lock");
+        Ok(conn.execute(
+            "UPDATE jobs SET file_path = ?2 WHERE file_path = ?1",
+            params![old_path, new_path],
+        )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::model::{JobSource, TrackMeta};
+
+    fn job(url: &str) -> Job {
+        let mut job = Job::new(url, JobSource::Extension);
+        job.title = "Some Video".into();
+        job.track = TrackMeta {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            album_artist: String::new(),
+            track_number: Some(2),
+            year: Some(2000),
+            genre: String::new(),
+        };
+        job.probe_pending = false;
+        job
+    }
+
+    #[test]
+    fn jobs_round_trip_through_the_database() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("nested/ritsu.sqlite")).unwrap();
+        let stored = db.insert(&job("https://youtu.be/abc")).unwrap();
+        assert_eq!(stored.id, 1);
+        assert_eq!(db.insert(&job("https://youtu.be/def")).unwrap().id, 2);
+
+        let loaded = db.get(1).unwrap().unwrap();
+        assert_eq!(loaded, stored);
+        assert_eq!(loaded.track.track_number, Some(2));
+        assert!(!loaded.probe_pending);
+        assert_eq!(loaded.source, JobSource::Extension);
+        assert!(db.get(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn listings_split_active_from_finished() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let first = db.insert(&job("https://youtu.be/1")).unwrap();
+        let second = db.insert(&job("https://youtu.be/2")).unwrap();
+        let third = db.insert(&job("https://youtu.be/3")).unwrap();
+
+        assert_eq!(db.active_count().unwrap(), 3);
+        assert_eq!(db.queue_position(first.id).unwrap(), Some(1));
+        assert_eq!(db.queue_position(third.id).unwrap(), Some(3));
+        assert_eq!(db.next_queued().unwrap().unwrap().id, first.id);
+
+        let mut finished = second.clone();
+        finished.set_status(JobStatus::Done);
+        db.update(&finished).unwrap();
+        let mut working = first.clone();
+        working.set_status(JobStatus::Downloading);
+        db.update(&working).unwrap();
+
+        let active: Vec<i64> = db
+            .list(JobFilter::Active, 50)
+            .unwrap()
+            .iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(active, vec![first.id, third.id]);
+        let finished: Vec<i64> = db
+            .list(JobFilter::Finished, 50)
+            .unwrap()
+            .iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(finished, vec![second.id]);
+        assert_eq!(db.queue_position(first.id).unwrap(), None);
+        assert_eq!(db.get_many(&[third.id, 999]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_jobs_go_back_in_the_queue() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let mut job = db.insert(&job("https://youtu.be/1")).unwrap();
+        job.set_status(JobStatus::Tagging);
+        db.update(&job).unwrap();
+
+        let restored = db.requeue_interrupted().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].status, JobStatus::Queued);
+        assert_eq!(db.next_queued().unwrap().unwrap().status, JobStatus::Queued);
+        assert!(db.requeue_interrupted().unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicates_deletion_and_retargeting() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        db.insert(&job("https://youtu.be/same")).unwrap();
+        assert!(db
+            .find_active_by_url("https://youtu.be/same")
+            .unwrap()
+            .is_some());
+        assert!(db
+            .find_active_by_url("https://youtu.be/other")
+            .unwrap()
+            .is_none());
+
+        let mut done = db.insert(&job("https://youtu.be/x")).unwrap();
+        done.file_path = Some("A/B.mp3".into());
+        done.set_status(JobStatus::Done);
+        db.update(&done).unwrap();
+        assert_eq!(db.retarget("A/B.mp3", "C/D.mp3").unwrap(), 1);
+        assert_eq!(
+            db.get(done.id).unwrap().unwrap().file_path.as_deref(),
+            Some("C/D.mp3")
+        );
+
+        assert!(db.delete(done.id).unwrap());
+        assert!(!db.delete(done.id).unwrap());
+        db.insert(&job("https://youtu.be/y")).unwrap();
+        assert_eq!(db.clear_finished().unwrap(), 0);
+    }
+}

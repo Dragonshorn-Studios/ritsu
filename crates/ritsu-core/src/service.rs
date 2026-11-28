@@ -1,0 +1,755 @@
+//! The use-cases both frontends share.
+//!
+//! The Tauri commands (desktop window) and the native messaging server
+//! (browser extension) are thin adapters over this one type, so a download
+//! started from the browser behaves exactly like one started in the app.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use serde::Serialize;
+use tokio::sync::broadcast;
+use url::Url;
+
+use crate::accent;
+use crate::config::{ConfigStore, Settings};
+use crate::covers::{CoverSource, CoverTarget};
+use crate::db::{Db, JobFilter};
+use crate::engine::{EngineKind, EngineManager, EngineStatus};
+use crate::error::{Error, Result};
+use crate::events::{EventSink, ENGINE_PROGRESS, JOBS_CHANGED, JOBS_UPDATED, SETTINGS_CHANGED};
+use crate::ids::{IDS, VERSION};
+use crate::library::{AlbumDetail, AlbumPatch, Library, LibraryTree, Rewritten};
+use crate::metadata;
+use crate::model::{
+    EnqueueItem, Job, JobSource, JobStatus, NativeRequest, PlaylistEntry, ProbeResult, TrackMeta,
+};
+use crate::paths::{is_dev_build, AppPaths};
+use crate::queue::Queue;
+use crate::registration::{self, RegistrationStatus};
+use crate::shell;
+use crate::util::{classify_url, validate_http_url, youtube_video_id, UrlKind};
+
+/// Cap on how many videos one playlist enqueue submits.
+pub const MAX_PLAYLIST_ENTRIES: usize = 500;
+
+/// Brings the main window to the front.
+pub type WindowHook = Arc<dyn Fn() + Send + Sync>;
+/// Receives a job that just finished.
+pub type JobHook = Arc<dyn Fn(&Job) + Send + Sync>;
+
+/// Callbacks the host app provides; the core never touches a window itself.
+#[derive(Default, Clone)]
+pub struct Hooks {
+    /// Bring the main window to the front.
+    pub show_window: Option<WindowHook>,
+    /// A job just finished (successfully or not), for toast notifications.
+    pub job_finished: Option<JobHook>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Backdrop {
+    /// Windows 11's translucent desktop material.
+    Mica,
+    /// The blur Windows 10 has instead.
+    Acrylic,
+    /// Neither is available; the window paints its own solid background.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub version: String,
+    pub dev: bool,
+    pub data_dir: String,
+    pub config_dir: String,
+    /// The Windows accent color as `#rrggbb`, when one can be read.
+    pub accent: Option<String>,
+    pub backdrop: Backdrop,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub app: AppInfo,
+    pub settings: Settings,
+    pub engine: EngineStatus,
+    pub registration: RegistrationStatus,
+    pub active_jobs: usize,
+}
+
+pub struct Service {
+    paths: AppPaths,
+    settings: Arc<ConfigStore>,
+    db: Arc<Db>,
+    engine: Arc<EngineManager>,
+    queue: Queue,
+    /// Fan-out of every event to connected native messaging clients.
+    events: broadcast::Sender<(String, String)>,
+    /// The window's own event channel, registered by the Tauri crate.
+    adapter: Mutex<Option<EventSink>>,
+    hooks: Mutex<Hooks>,
+    version: Mutex<String>,
+}
+
+fn display(path: &Path) -> String {
+    path.to_string_lossy().to_string()
+}
+
+fn current_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ritsu.exe"))
+}
+
+impl Service {
+    pub fn init(paths: AppPaths) -> Result<Arc<Self>> {
+        Self::build(paths, true)
+    }
+
+    /// The same service without its background worker, for tests that need
+    /// the queue to stay still.
+    #[cfg(test)]
+    pub(crate) fn idle(paths: AppPaths) -> Result<Arc<Self>> {
+        Self::build(paths, false)
+    }
+
+    fn build(paths: AppPaths, start_worker: bool) -> Result<Arc<Self>> {
+        paths.ensure_dirs()?;
+        let settings = Arc::new(ConfigStore::load(&paths)?);
+        let db = Arc::new(Db::open(&paths.db_file())?);
+        let engine = Arc::new(EngineManager::new(paths.clone()));
+        let queue = if start_worker {
+            Queue::start(Arc::clone(&db), Arc::clone(&settings), Arc::clone(&engine))
+        } else {
+            Queue::dormant(Arc::clone(&db), Arc::clone(&settings), Arc::clone(&engine))
+        };
+        let (events, _) = broadcast::channel(512);
+        let service = Arc::new(Self {
+            paths,
+            settings,
+            db,
+            engine,
+            queue,
+            events,
+            adapter: Mutex::new(None),
+            hooks: Mutex::new(Hooks::default()),
+            version: Mutex::new(VERSION.clone()),
+        });
+        if !start_worker {
+            return Ok(service);
+        }
+        // The worker reports through a weak reference so that service and
+        // queue do not keep each other alive.
+        let weak = Arc::downgrade(&service);
+        service.queue.set_sink(Arc::new(move |topic, payload| {
+            if let Some(service) = weak.upgrade() {
+                service.handle_event(topic, payload);
+            }
+        }));
+        let interrupted = service.db.requeue_interrupted()?;
+        if !interrupted.is_empty() {
+            log::info!("re-queued {} interrupted download(s)", interrupted.len());
+            for job in &interrupted {
+                service.emit(
+                    JOBS_UPDATED,
+                    &serde_json::to_string(job).unwrap_or_default(),
+                );
+            }
+            service.queue.wake();
+        }
+        Ok(service)
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    /// Where to deliver events for the window.
+    pub fn set_adapter(&self, sink: EventSink) {
+        *self.adapter.lock().expect("lock") = Some(sink);
+    }
+
+    pub fn set_hooks(&self, hooks: Hooks) {
+        *self.hooks.lock().expect("lock") = hooks;
+    }
+
+    /// The Tauri package version overrides the core crate's.
+    pub fn set_version(&self, version: String) {
+        *self.version.lock().expect("lock") = version;
+    }
+
+    /// A stream of `(topic, JSON payload)` events for native messaging.
+    pub fn subscribe(&self) -> broadcast::Receiver<(String, String)> {
+        self.events.subscribe()
+    }
+
+    /// A sink that hands events to the browsers and the window, for threads
+    /// that must not keep the service alive.
+    fn event_relay(&self) -> impl Fn(&str, &str) + Send + 'static {
+        let events = self.events.clone();
+        let adapter = self.adapter.lock().expect("lock").clone();
+        move |topic: &str, payload: &str| {
+            let _ = events.send((topic.to_string(), payload.to_string()));
+            if let Some(adapter) = &adapter {
+                adapter(topic, payload);
+            }
+        }
+    }
+
+    /// Fans one event out to everyone listening.
+    pub fn handle_event(&self, topic: &str, payload: &str) {
+        self.event_relay()(topic, payload);
+        if topic == JOBS_UPDATED {
+            if let Ok(job) = serde_json::from_str::<Job>(payload) {
+                if matches!(job.status, JobStatus::Done | JobStatus::Failed) {
+                    let notify = self.hooks.lock().expect("lock").job_finished.clone();
+                    if let (Some(notify), true) = (notify, self.settings.get().notifications) {
+                        notify(&job);
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit(&self, topic: &str, payload: &str) {
+        self.handle_event(topic, payload);
+    }
+
+    fn emit_job(&self, job: &Job) -> Result<()> {
+        self.emit(JOBS_UPDATED, &serde_json::to_string(job)?);
+        Ok(())
+    }
+
+    // -- Overview ----------------------------------------------------------
+
+    pub fn app_info(&self) -> AppInfo {
+        let backdrop = if accent::supports_mica() {
+            Backdrop::Mica
+        } else if accent::supports_acrylic() {
+            Backdrop::Acrylic
+        } else {
+            Backdrop::None
+        };
+        AppInfo {
+            version: self.version.lock().expect("lock").clone(),
+            dev: is_dev_build(),
+            data_dir: display(&self.paths.local),
+            config_dir: display(&self.paths.roaming),
+            accent: accent::system_accent(),
+            backdrop,
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        Ok(Snapshot {
+            app: self.app_info(),
+            settings: self.settings.get(),
+            engine: self.engine.status(),
+            registration: self.registration_status(),
+            active_jobs: self.db.active_count()?,
+        })
+    }
+
+    // -- Starting downloads --------------------------------------------------
+
+    pub fn probe(&self, url: &str) -> Result<ProbeResult> {
+        let url = validate_http_url(url)?;
+        let ytdlp = self.engine.resolve()?;
+        let parsed =
+            Url::parse(&url).map_err(|_| Error::invalid_url("That is not a valid link."))?;
+        if classify_url(&parsed) == UrlKind::Playlist {
+            let info = ytdlp.list_playlist(&url, MAX_PLAYLIST_ENTRIES)?;
+            return Ok(metadata::playlist_from_info(
+                &info,
+                &url,
+                MAX_PLAYLIST_ENTRIES,
+            ));
+        }
+        let info = ytdlp.probe(&url)?;
+        // Other sites may answer with a playlist even for a single URL.
+        if info.get("entries").is_some_and(serde_json::Value::is_array) {
+            return Ok(metadata::playlist_from_info(
+                &info,
+                &url,
+                MAX_PLAYLIST_ENTRIES,
+            ));
+        }
+        Ok(metadata::track_probe(&info, &url))
+    }
+
+    fn library(&self) -> Result<Library> {
+        let dir = self
+            .settings
+            .get()
+            .library_dir
+            .ok_or_else(|| Error::unavailable("Choose a music folder in Settings first."))?;
+        Ok(Library::new(dir))
+    }
+
+    /// Queues single videos. Tags the caller confirmed are used as they are;
+    /// without tags, the worker works them out from the video's metadata.
+    pub fn enqueue(&self, items: &[EnqueueItem], source: JobSource) -> Result<Vec<Job>> {
+        let drafts = items
+            .iter()
+            .take(MAX_PLAYLIST_ENTRIES)
+            .map(|item| {
+                let mut job = self.draft(&item.url, item.track.as_ref(), source)?;
+                // What the caller already knows about the video is kept for
+                // display, and spares the worker a lookup of its own.
+                job.title = item.title.clone().unwrap_or_default();
+                job.thumbnail = item.thumbnail.clone();
+                job.duration_sec = item.duration_sec;
+                Ok(job)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.enqueue_drafts(drafts, None)
+    }
+
+    /// Queues the videos of a playlist as individual jobs that share a batch.
+    pub fn enqueue_playlist(
+        &self,
+        title: &str,
+        entries: &[PlaylistEntry],
+        source: JobSource,
+    ) -> Result<Vec<Job>> {
+        let drafts = entries
+            .iter()
+            .take(MAX_PLAYLIST_ENTRIES)
+            .map(|entry| {
+                let mut job = self.draft(&entry.url, None, source)?;
+                // Flat playlist entries already know their title and channel;
+                // the worker looks up the full tags before downloading.
+                job.track = metadata::provisional(entry);
+                job.title = entry.title.clone();
+                Ok(job)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.enqueue_drafts(drafts, Some(title))
+    }
+
+    /// A job for one video, with its address and tags checked. Not saved yet.
+    fn draft(&self, raw_url: &str, track: Option<&TrackMeta>, source: JobSource) -> Result<Job> {
+        let url = validate_http_url(raw_url)?;
+        let mut job = Job::new(url.clone(), source);
+        job.video_id = Url::parse(&url)
+            .ok()
+            .and_then(|parsed| youtube_video_id(&parsed))
+            .unwrap_or_default();
+        if let Some(track) = track {
+            let track = track.normalized();
+            track.validate()?;
+            job.track = track;
+            job.probe_pending = false;
+        }
+        Ok(job)
+    }
+
+    /// Saves new jobs, skipping videos that are already waiting.
+    fn enqueue_drafts(&self, drafts: Vec<Job>, batch: Option<&str>) -> Result<Vec<Job>> {
+        self.library()?;
+        self.engine.resolve()?;
+
+        let batch_id = batch.map(|_| uuid::Uuid::new_v4().to_string());
+        let mut jobs = Vec::new();
+        let mut added = false;
+        for mut draft in drafts {
+            // A video already waiting is not queued twice.
+            if let Some(existing) = self.db.find_active_by_url(&draft.url)? {
+                jobs.push(existing);
+                continue;
+            }
+            if let (Some(id), Some(title)) = (&batch_id, batch) {
+                draft.batch_id = Some(id.clone());
+                draft.batch_title = Some(title.to_string());
+            }
+            jobs.push(self.db.insert(&draft)?);
+            added = true;
+        }
+        if added {
+            self.queue.wake();
+            self.emit(JOBS_CHANGED, "");
+        }
+        Ok(jobs)
+    }
+
+    // -- Following downloads -------------------------------------------------
+
+    pub fn jobs(&self, filter: JobFilter, limit: usize) -> Result<Vec<Job>> {
+        self.db.list(filter, limit.clamp(1, 500))
+    }
+
+    pub fn jobs_by_ids(&self, ids: &[i64]) -> Result<Vec<Job>> {
+        self.db
+            .get_many(&ids.iter().copied().take(500).collect::<Vec<_>>())
+    }
+
+    pub fn job(&self, id: i64) -> Result<Job> {
+        self.db
+            .get(id)?
+            .ok_or_else(|| Error::not_found("That download is no longer in the list."))
+    }
+
+    pub fn cancel(&self, id: i64) -> Result<Job> {
+        let mut job = self.job(id)?;
+        match job.status {
+            JobStatus::Queued => {
+                job.set_status(JobStatus::Cancelled);
+                self.db.update(&job)?;
+                self.emit_job(&job)?;
+            }
+            status if status.is_active() => {
+                self.queue.cancel_running(id);
+            }
+            _ => {}
+        }
+        Ok(job)
+    }
+
+    pub fn retry(&self, id: i64) -> Result<Job> {
+        let mut job = self.job(id)?;
+        if job.status.is_active() {
+            return Err(Error::invalid_request(
+                "That download is still in the queue.",
+            ));
+        }
+        job.set_status(JobStatus::Queued);
+        job.finished_at = None;
+        job.progress = 0.0;
+        job.file_path = None;
+        self.db.update(&job)?;
+        self.queue.wake();
+        self.emit_job(&job)?;
+        self.emit(JOBS_CHANGED, "");
+        Ok(job)
+    }
+
+    pub fn remove(&self, id: i64, delete_file: bool) -> Result<()> {
+        let job = self.job(id)?;
+        if job.status.is_active() {
+            return Err(Error::invalid_request(
+                "Cancel the download before removing it.",
+            ));
+        }
+        if delete_file {
+            if let (Some(file), Ok(library)) = (job.file_path.as_deref(), self.library()) {
+                if let Ok(path) = library.resolve(file) {
+                    if fs::remove_file(&path).is_ok() {
+                        crate::library::prune_empty_folders(
+                            &library.root,
+                            path.parent().unwrap_or(&path),
+                        );
+                    }
+                }
+            }
+        }
+        self.db.delete(id)?;
+        self.emit(JOBS_CHANGED, "");
+        Ok(())
+    }
+
+    pub fn clear_history(&self) -> Result<usize> {
+        let removed = self.db.clear_finished()?;
+        if removed > 0 {
+            self.emit(JOBS_CHANGED, "");
+        }
+        Ok(removed)
+    }
+
+    // -- Settings -------------------------------------------------------------
+
+    pub fn settings(&self) -> Settings {
+        self.settings.get()
+    }
+
+    pub fn save_settings(&self, next: Settings) -> Result<Settings> {
+        let previous = self.settings.get();
+        let saved = self.settings.update(next)?;
+        self.emit(
+            SETTINGS_CHANGED,
+            &serde_json::to_string(&saved).unwrap_or_default(),
+        );
+        if saved.auto_register_host && saved.chrome_extension_ids != previous.chrome_extension_ids {
+            let _ = self.register_browser_integration();
+        }
+        Ok(saved)
+    }
+
+    // -- Engine ----------------------------------------------------------------
+
+    pub fn engine_status(&self) -> EngineStatus {
+        self.engine.status()
+    }
+
+    /// Starts installing a component in the background; progress arrives as
+    /// `engine://progress` events.
+    pub fn engine_install(&self, kind: EngineKind) -> Result<()> {
+        if self.engine.status().busy.is_some() {
+            return Err(Error::unavailable(
+                "Another engine download is already running.",
+            ));
+        }
+        let engine = Arc::clone(&self.engine);
+        let relay = self.event_relay();
+        thread::Builder::new()
+            .name(format!("ritsu-install-{kind:?}").to_ascii_lowercase())
+            .spawn(move || {
+                let outcome = engine.install(kind, &|progress| {
+                    if let Ok(json) = serde_json::to_string(&progress) {
+                        relay(ENGINE_PROGRESS, &json);
+                    }
+                });
+                if let Err(error) = outcome {
+                    log::error!("installing {} failed: {}", kind.label(), error.message);
+                }
+            })
+            .map_err(|error| Error::internal(format!("Could not start the download: {error}")))?;
+        Ok(())
+    }
+
+    pub fn engine_check_updates(&self) -> Result<Option<String>> {
+        self.engine.check_update()
+    }
+
+    // -- Library ----------------------------------------------------------------
+
+    pub fn library_scan(&self) -> Result<LibraryTree> {
+        self.library()?.scan()
+    }
+
+    pub fn library_album(&self, folder: &str) -> Result<AlbumDetail> {
+        self.library()?.album(folder)
+    }
+
+    pub fn library_cover(&self, file: &str) -> Result<Option<String>> {
+        self.library()?.cover(file)
+    }
+
+    /// Gives a track, or a whole album, a new cover.
+    pub fn library_set_cover(&self, target: &CoverTarget, source: &CoverSource) -> Result<usize> {
+        let also_save_file = self.settings.get().save_album_art_file;
+        self.library()?.set_cover(target, source, also_save_file)
+    }
+
+    /// Changes an album's tags for all of its tracks.
+    pub fn library_edit_album(&self, folder: &str, patch: &AlbumPatch) -> Result<AlbumEdit> {
+        let template = self.settings.get().layout_template;
+        let rewritten = self.library()?.edit_album(folder, patch, &template)?;
+        for entry in &rewritten {
+            self.db.retarget(&entry.old_path, &entry.new_path)?;
+        }
+        let album_path = rewritten
+            .first()
+            .and_then(|entry| entry.new_path.rsplit_once('/'))
+            .map(|(dir, _)| dir.to_string())
+            .unwrap_or_default();
+        Ok(AlbumEdit {
+            files: rewritten.len(),
+            album_path,
+        })
+    }
+
+    pub fn library_write_tags(&self, file: &str, meta: &TrackMeta) -> Result<Rewritten> {
+        let template = self.settings.get().layout_template;
+        let rewritten = self
+            .library()?
+            .write_tags(file, &meta.normalized(), &template)?;
+        if rewritten.old_path != rewritten.new_path {
+            self.db.retarget(&rewritten.old_path, &rewritten.new_path)?;
+        }
+        Ok(rewritten)
+    }
+
+    pub fn open_file(&self, file: &str) -> Result<()> {
+        let path = self.library()?.resolve(file)?;
+        shell::open_in_default_app(&path)
+    }
+
+    pub fn reveal_file(&self, file: &str) -> Result<()> {
+        let path = self.library()?.resolve(file)?;
+        shell::reveal_in_explorer(&path)
+    }
+
+    pub fn open_library_folder(&self) -> Result<()> {
+        let root = self.library()?.root;
+        if !root.is_dir() {
+            return Err(Error::not_found(
+                "The music folder does not exist any more.",
+            ));
+        }
+        shell::open_in_default_app(&root)
+    }
+
+    // -- Browser integration ------------------------------------------------------
+
+    /// Chrome extension ids allowed to talk to the app: the development id
+    /// pinned in the repo plus any the user added.
+    fn chrome_ids(&self) -> Vec<String> {
+        let mut ids = vec![IDS.chrome_dev_extension_id.clone()];
+        ids.extend(self.settings.get().chrome_extension_ids);
+        ids
+    }
+
+    pub fn registration_status(&self) -> RegistrationStatus {
+        registration::status(
+            &self.paths.host_manifest_dir(),
+            &current_exe(),
+            &self.chrome_ids(),
+        )
+    }
+
+    pub fn register_browser_integration(&self) -> Result<RegistrationStatus> {
+        registration::register(
+            &self.paths.host_manifest_dir(),
+            &current_exe(),
+            &self.chrome_ids(),
+        )
+    }
+
+    pub fn unregister_browser_integration(&self) -> Result<()> {
+        registration::unregister(&self.paths.host_manifest_dir())
+    }
+
+    pub fn request_show_window(&self) {
+        let show = self.hooks.lock().expect("lock").show_window.clone();
+        if let Some(show) = show {
+            show();
+        }
+    }
+
+    // -- Native messaging ---------------------------------------------------------
+
+    /// Runs one request from the browser extension. The result is the
+    /// response's `data`.
+    pub fn handle_native(&self, request: NativeRequest) -> Result<serde_json::Value> {
+        match request {
+            NativeRequest::Ping { .. } => Ok(serde_json::json!({
+                "version": *self.version.lock().expect("lock"),
+                "accent": accent::system_accent(),
+                "dev": is_dev_build(),
+            })),
+            NativeRequest::Probe { url, .. } => Ok(serde_json::to_value(self.probe(&url)?)?),
+            NativeRequest::Enqueue { items, .. } => Ok(serde_json::to_value(
+                self.enqueue(&items, JobSource::Extension)?,
+            )?),
+            NativeRequest::Jobs { ids, .. } => Ok(serde_json::to_value(self.jobs_by_ids(&ids)?)?),
+            NativeRequest::Cancel { job_id, .. } => Ok(serde_json::to_value(self.cancel(job_id)?)?),
+            NativeRequest::Show { .. } => {
+                self.request_show_window();
+                Ok(serde_json::Value::Null)
+            }
+        }
+    }
+}
+
+/// What came of editing an album.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumEdit {
+    /// How many tracks were updated.
+    pub files: usize,
+    /// The album's folder afterwards, relative to the library, in case the
+    /// tracks were re-filed under another name.
+    pub album_path: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// A service on throw-away folders, with its worker left stopped so the
+    /// queue stays exactly as a test arranges it.
+    fn service() -> Arc<Service> {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        };
+        // The folders outlive `dir` for the life of the test process.
+        std::mem::forget(dir);
+        Service::idle(paths).unwrap()
+    }
+
+    fn item(url: &str) -> EnqueueItem {
+        EnqueueItem {
+            url: url.into(),
+            track: None,
+            title: None,
+            thumbnail: None,
+            duration_sec: None,
+        }
+    }
+
+    #[test]
+    fn enqueue_needs_a_music_folder_and_valid_links() {
+        let service = service();
+        let error = service
+            .enqueue(&[item("https://youtu.be/abc")], JobSource::App)
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::Unavailable);
+
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let error = service
+            .enqueue(&[item("file:///C:/Windows/notepad.exe")], JobSource::App)
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidUrl);
+    }
+
+    #[test]
+    fn unknown_jobs_are_reported_as_not_found() {
+        let service = service();
+        let error = service.job(42).unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+        assert!(service.remove(42, false).is_err());
+        assert_eq!(service.clear_history().unwrap(), 0);
+    }
+
+    #[test]
+    fn cancel_and_retry_only_touch_idle_jobs() {
+        let service = service();
+        let mut job = Job::new("https://youtu.be/abc", JobSource::App);
+        job.set_status(JobStatus::Cancelled);
+        let job = service.db.insert(&job).unwrap();
+        // Cancelling a finished job leaves it alone.
+        assert_eq!(service.cancel(job.id).unwrap().status, JobStatus::Cancelled);
+
+        let retried = service.retry(job.id).unwrap();
+        assert_eq!(retried.status, JobStatus::Queued);
+        assert!(retried.finished_at.is_none());
+        // A queued job is active, so it cannot be retried again.
+        assert!(service.retry(job.id).is_err());
+        assert!(service.remove(job.id, false).is_err());
+    }
+
+    #[test]
+    fn native_requests_are_answered() {
+        let service = service();
+        let pong = service
+            .handle_native(NativeRequest::Ping { id: 1 })
+            .unwrap();
+        assert!(pong["version"].is_string());
+        assert_eq!(pong["dev"], is_dev_build());
+
+        let jobs = service
+            .handle_native(NativeRequest::Jobs {
+                id: 2,
+                ids: vec![1, 2],
+            })
+            .unwrap();
+        assert_eq!(jobs.as_array().unwrap().len(), 0);
+
+        let error = service
+            .handle_native(NativeRequest::Cancel { id: 3, job_id: 99 })
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+    }
+}

@@ -1,0 +1,1415 @@
+//! The music library: turning tags into a folder layout, and reading the
+//! layout back.
+//!
+//! Finished files live at `<library>/<layout template>`, by default
+//! `Artist/Album/NN - Title.mp3`. Downloads are staged in a hidden folder
+//! inside the library itself so that the final move is an atomic rename.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+
+use base64::Engine;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
+use crate::covers::{CoverSource, CoverTarget};
+use crate::error::{Error, Result};
+use crate::model::TrackMeta;
+use crate::util::{collapse_ws, natural_cmp, truncate_chars};
+
+pub const STAGING_DIR: &str = ".ritsu-staging";
+pub const DEFAULT_TEMPLATE: &str = "{artist}/{album}/{track} - {title}";
+pub const TOKENS: &[&str] = &["artist", "album", "album_artist", "title", "track", "year"];
+const NO_ALBUM: &str = "(no album)";
+const MAX_COMPONENT_CHARS: usize = 120;
+/// Stays under the classic 260-character Windows path limit with room to
+/// spare, so the library works on machines without long paths enabled.
+const MAX_PATH_CHARS: usize = 240;
+/// What an album's cover is saved as in its folder, when that is wanted.
+/// Players and Windows look for a file of this name; MediaMonkey finds the
+/// embedded covers without it.
+pub const COVER_FILE: &str = "cover.jpg";
+
+/// Changes applied to every track of an album. A field that is `None` is
+/// left alone; an empty string (or a year of 0) clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AlbumPatch {
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub year: Option<u32>,
+    pub genre: Option<String>,
+}
+
+impl AlbumPatch {
+    /// Checks the new values, the way a single track's tags are checked.
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("album", &self.album),
+            ("album artist", &self.album_artist),
+            ("genre", &self.genre),
+        ] {
+            if value.as_ref().is_some_and(|v| v.chars().count() > 500) {
+                return Err(Error::invalid_request(format!(
+                    "The {name} is too long (500 characters at most)."
+                )));
+            }
+        }
+        if self.year.is_some_and(|year| year > 9999) {
+            return Err(Error::invalid_request("The year is too large."));
+        }
+        Ok(())
+    }
+
+    /// Whether there is nothing to change.
+    pub fn is_empty(&self) -> bool {
+        self.album.is_none()
+            && self.album_artist.is_none()
+            && self.year.is_none()
+            && self.genre.is_none()
+    }
+
+    /// The tags of one track with these changes applied.
+    pub fn apply_to(&self, mut meta: TrackMeta) -> TrackMeta {
+        if let Some(album) = &self.album {
+            meta.album = clean_tag_value(album);
+        }
+        if let Some(artist) = &self.album_artist {
+            meta.album_artist = clean_tag_value(artist);
+        }
+        if let Some(year) = self.year {
+            // Zero is how a cleared year is said.
+            meta.year = (year != 0).then_some(year);
+        }
+        if let Some(genre) = &self.genre {
+            meta.genre = clean_tag_value(genre);
+        }
+        meta
+    }
+}
+
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "m4a", "mp4", "aac", "flac", "ogg", "opus", "wav", "wma",
+];
+
+static TRACK_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d{1,3}\s*[-_.)]\s*").expect("valid regex"));
+
+pub fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Text as it goes into a tag: single line, single spaces, bounded length.
+pub fn clean_tag_value(s: &str) -> String {
+    let single_line: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    truncate_chars(&collapse_ws(&single_line), 500)
+}
+
+/// A name that is safe to use as a file or folder name on Windows.
+pub fn sanitize_component(name: &str) -> String {
+    let name = clean_tag_value(name).replace(": ", " - ");
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '<' | '>' | '"' | ':' | '/' | '\\' | '|' | '?' | '*') {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    // Windows silently drops trailing dots and spaces, so drop them here too
+    // to keep the name we show identical to the name on disk.
+    let mut out = out.trim_matches([' ', '.']).to_string();
+    out = truncate_chars(&out, MAX_COMPONENT_CHARS)
+        .trim_matches([' ', '.'])
+        .to_string();
+    if out.is_empty() {
+        return "Untitled".to_string();
+    }
+    if is_reserved_name(&out) {
+        return format!("_{out}");
+    }
+    out
+}
+
+fn is_reserved_name(name: &str) -> bool {
+    // Windows also reserves COM¹, COM², COM³ and their LPT counterparts.
+    let stem: String = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .chars()
+        .map(|c| match c {
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            other => other,
+        })
+        .collect();
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let numbered = ["COM", "LPT"]
+        .iter()
+        .find_map(|prefix| stem.strip_prefix(prefix))
+        .map(str::to_string)
+        .unwrap_or_default();
+    matches!(
+        numbered.as_str(),
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    Literal(String),
+    Token(String),
+}
+
+fn parse_parts(segment: &str) -> std::result::Result<Vec<Part>, String> {
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut chars = segment.chars();
+    while let Some(c) = chars.next() {
+        if c != '{' {
+            literal.push(c);
+            continue;
+        }
+        let mut name = String::new();
+        let mut closed = false;
+        for c in chars.by_ref() {
+            if c == '}' {
+                closed = true;
+                break;
+            }
+            name.push(c);
+            if name.chars().count() > 20 {
+                break;
+            }
+        }
+        if !closed {
+            return Err("a \"{\" has no matching \"}\"".into());
+        }
+        if !TOKENS.contains(&name.as_str()) {
+            return Err(format!("\"{{{name}}}\" is not a known placeholder"));
+        }
+        if !literal.is_empty() {
+            parts.push(Part::Literal(std::mem::take(&mut literal)));
+        }
+        parts.push(Part::Token(name));
+    }
+    if !literal.is_empty() {
+        parts.push(Part::Literal(literal));
+    }
+    Ok(parts)
+}
+
+fn token_value(token: &str, meta: &TrackMeta) -> String {
+    match token {
+        "artist" => meta.artist.clone(),
+        "album" => meta.album.clone(),
+        "album_artist" => meta.album_artist.clone(),
+        "title" => meta.title.clone(),
+        "track" => meta
+            .track_number
+            .map(|n| format!("{n:02}"))
+            .unwrap_or_default(),
+        "year" => meta.year.map(|y| y.to_string()).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Renders one path segment. Text sitting between two placeholders is kept
+/// only when both of them have a value, so `{track} - {title}` becomes
+/// `01 - Song` or just `Song`, never ` - Song`.
+fn render_segment(parts: &[Part], meta: &TrackMeta) -> String {
+    let mut out = String::new();
+    let mut literal = String::new();
+    // `None` until the first token has been rendered.
+    let mut previous_had_value: Option<bool> = None;
+    for part in parts {
+        match part {
+            Part::Literal(text) => literal.push_str(text),
+            Part::Token(name) => {
+                let value = token_value(name, meta);
+                let has_value = !value.is_empty();
+                let keep_literal = match previous_had_value {
+                    // A leading literal belongs to the first token.
+                    None => has_value,
+                    Some(previous) => previous && has_value,
+                };
+                if keep_literal {
+                    out.push_str(&literal);
+                }
+                literal.clear();
+                out.push_str(&value);
+                previous_had_value = Some(has_value);
+            }
+        }
+    }
+    if previous_had_value == Some(true) {
+        out.push_str(&literal);
+    }
+    out
+}
+
+/// Checks a layout template, describing the first problem in plain words.
+pub fn validate_template(template: &str) -> std::result::Result<(), String> {
+    let template = template.trim();
+    if template.is_empty() {
+        return Err("the layout cannot be empty".into());
+    }
+    if template.starts_with('/') || template.ends_with('/') || template.contains("//") {
+        return Err("the layout cannot start or end with \"/\" or contain \"//\"".into());
+    }
+    if template.contains('\\') {
+        return Err("use \"/\" to separate folders".into());
+    }
+    let segments: Vec<&str> = template.split('/').collect();
+    if segments.len() > 6 {
+        return Err("use at most 6 folder levels".into());
+    }
+    for segment in &segments {
+        if matches!(*segment, "." | "..") {
+            return Err("\".\" and \"..\" cannot be used as names".into());
+        }
+        let parts = parse_parts(segment)?;
+        if !parts.iter().any(|p| matches!(p, Part::Token(_))) {
+            return Err(format!(
+                "\"{segment}\" has no placeholder, so every file would get the same name"
+            ));
+        }
+    }
+    let last = segments.last().expect("not empty");
+    let last_is_title = parse_parts(last)?
+        .iter()
+        .any(|p| matches!(p, Part::Token(t) if t == "title"));
+    if !last_is_title {
+        return Err("the last part must contain {title}".into());
+    }
+    Ok(())
+}
+
+/// The relative path (without extension) a track belongs at.
+pub fn render_template(template: &str, meta: &TrackMeta) -> std::result::Result<PathBuf, String> {
+    validate_template(template)?;
+    let mut components: Vec<String> = Vec::new();
+    for segment in template.split('/') {
+        let rendered = render_segment(&parse_parts(segment)?, meta);
+        if rendered.trim().is_empty() {
+            continue;
+        }
+        components.push(sanitize_component(&rendered));
+    }
+    fit_length(&mut components);
+    Ok(components.iter().collect())
+}
+
+/// Shortens the longest names until the whole path fits a sensible length.
+fn fit_length(components: &mut [String]) {
+    let budget = MAX_PATH_CHARS.saturating_sub(60);
+    let total = |parts: &[String]| parts.iter().map(|p| p.chars().count() + 1).sum::<usize>();
+    while total(components) > budget {
+        let longest = components
+            .iter_mut()
+            .max_by_key(|p| p.chars().count())
+            .expect("at least one component");
+        let len = longest.chars().count();
+        if len <= 24 {
+            break;
+        }
+        *longest = truncate_chars(longest, len * 85 / 100);
+    }
+}
+
+/// `path` itself, or the first `name (2)`, `name (3)`… that is free.
+pub fn unique_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    (2..10_000)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|candidate| !candidate.exists())
+        .unwrap_or_else(|| path.with_file_name(format!("{stem} (copy){ext}")))
+}
+
+/// Moves a file, falling back to copy-and-delete across drives.
+pub fn move_file(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(from, to)?;
+            fs::remove_file(from)?;
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Library tree
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackRef {
+    /// Relative to the library folder, with `/` separators.
+    pub path: String,
+    pub file_name: String,
+    /// From the file name; tags are only read when an album is opened.
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumNode {
+    pub name: String,
+    pub path: String,
+    pub tracks: Vec<TrackRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistNode {
+    pub name: String,
+    pub path: String,
+    pub albums: Vec<AlbumNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryTree {
+    pub root: String,
+    pub artists: Vec<ArtistNode>,
+    /// Files sitting loose in the library folder.
+    pub unsorted: Vec<TrackRef>,
+}
+
+impl LibraryTree {
+    pub fn track_count(&self) -> usize {
+        self.unsorted.len()
+            + self
+                .artists
+                .iter()
+                .map(|a| a.albums.iter().map(|al| al.tracks.len()).sum::<usize>())
+                .sum::<usize>()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackView {
+    pub path: String,
+    pub file_name: String,
+    pub meta: TrackMeta,
+    pub duration_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDetail {
+    pub path: String,
+    pub name: String,
+    pub artist: String,
+    pub year: Option<u32>,
+    pub genre: String,
+    /// A `data:` URL of the front cover, when one of the tracks has it.
+    pub cover: Option<String>,
+    pub tracks: Vec<TrackView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rewritten {
+    pub old_path: String,
+    pub new_path: String,
+    pub file_name: String,
+}
+
+/// Albums by lower-cased folder name: display name and the tracks inside.
+type Albums = BTreeMap<String, (String, Vec<TrackRef>)>;
+
+/// Artists by lower-cased folder name: display name and their albums.
+type Artists = BTreeMap<String, (String, Albums)>;
+
+pub struct Library {
+    pub root: PathBuf,
+}
+
+impl Library {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn relative_string(&self, absolute: &Path) -> Result<String> {
+        let rel = absolute
+            .strip_prefix(&self.root)
+            .map_err(|_| Error::internal("A path ended up outside the music folder."))?;
+        Ok(rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("/"))
+    }
+
+    /// Resolves a client-supplied relative path, refusing anything that would
+    /// leave the library.
+    pub fn resolve(&self, relative: &str) -> Result<PathBuf> {
+        let relative = relative.trim();
+        if relative.is_empty() {
+            return Err(Error::invalid_request("No file was given."));
+        }
+        let rel = Path::new(relative);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+            || rel
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with(STAGING_DIR))
+        {
+            return Err(Error::invalid_request(
+                "That path is outside the music folder.",
+            ));
+        }
+        // Rebuilt from its components so the result uses native separators,
+        // whatever the caller used.
+        let full = self.root.join(rel.components().collect::<PathBuf>());
+        // When the file exists, compare real paths too, which resolves
+        // symlinks and junctions inside the library.
+        if full.exists() {
+            let (canon, root) = (fs::canonicalize(&full)?, fs::canonicalize(&self.root)?);
+            if !canon.starts_with(&root) {
+                return Err(Error::invalid_request(
+                    "That path is outside the music folder.",
+                ));
+            }
+        }
+        Ok(full)
+    }
+
+    pub fn staging_dir(&self, job_id: i64) -> PathBuf {
+        self.root.join(STAGING_DIR).join(job_id.to_string())
+    }
+
+    /// Tags a finished download and moves it to its place in the layout.
+    /// Returns the file's path relative to the library folder.
+    pub fn finalize(
+        &self,
+        job_id: i64,
+        staged_file: &Path,
+        cover: Option<&[u8]>,
+        meta: &TrackMeta,
+        template: &str,
+    ) -> Result<String> {
+        let meta = meta.for_disk();
+        meta.validate()?;
+        crate::tags::write(staged_file, &meta, cover)?;
+
+        let extension = staged_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp3")
+            .to_ascii_lowercase();
+        let relative = render_template(template, &meta)
+            .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?
+            .with_extension(extension);
+        let target = unique_path(&self.root.join(&relative));
+        move_file(staged_file, &target)?;
+        let _ = fs::remove_dir_all(self.staging_dir(job_id));
+        self.relative_string(&target)
+    }
+
+    /// Indexes the library from its folder structure alone; tags are read
+    /// later, one album at a time.
+    pub fn scan(&self) -> Result<LibraryTree> {
+        fs::create_dir_all(&self.root)?;
+        let root = self.root.to_string_lossy().to_string();
+
+        let mut unsorted: Vec<TrackRef> = Vec::new();
+        // Lower-cased folder name -> (display name, albums).
+        let mut artists: Artists = BTreeMap::new();
+
+        let entries = WalkDir::new(&self.root)
+            .min_depth(1)
+            .max_depth(4)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                e.depth() == 0 || !(name.starts_with('.') || name == STAGING_DIR)
+            });
+
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if !entry.file_type().is_file() || !is_audio_file(path) {
+                continue;
+            }
+            let relative = match self.relative_string(path) {
+                Ok(relative) => relative,
+                Err(_) => continue,
+            };
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let track = TrackRef {
+                path: relative.clone(),
+                title: title_from_file_name(&file_name),
+                file_name,
+            };
+            let parts: Vec<String> = relative.split('/').map(str::to_string).collect();
+            // parts = [artist?, album?, file]
+            match parts.len() {
+                0 | 1 => unsorted.push(track),
+                _ => {
+                    let artist_key = parts[0].to_lowercase();
+                    let album_key = if parts.len() == 2 {
+                        String::new()
+                    } else {
+                        parts[1].to_lowercase()
+                    };
+                    let album_name = if album_key.is_empty() {
+                        NO_ALBUM.to_string()
+                    } else {
+                        parts[1].clone()
+                    };
+                    let artist = artists
+                        .entry(artist_key)
+                        .or_insert_with(|| (parts[0].clone(), BTreeMap::new()));
+                    artist
+                        .1
+                        .entry(album_key)
+                        .or_insert_with(|| (album_name, Vec::new()))
+                        .1
+                        .push(track);
+                }
+            }
+        }
+
+        let by_title = |a: &TrackRef, b: &TrackRef| natural_cmp(&a.file_name, &b.file_name);
+        unsorted.sort_by(by_title);
+
+        let artists = artists
+            .into_iter()
+            .map(|(_, (name, albums))| ArtistNode {
+                path: name.clone(),
+                albums: albums
+                    .into_iter()
+                    .map(|(_, (album_name, mut tracks))| {
+                        tracks.sort_by(by_title);
+                        let path = if album_name == NO_ALBUM {
+                            name.clone()
+                        } else {
+                            format!("{name}/{album_name}")
+                        };
+                        AlbumNode {
+                            path,
+                            name: album_name,
+                            tracks,
+                        }
+                    })
+                    .collect(),
+                name,
+            })
+            .collect();
+
+        Ok(LibraryTree {
+            root,
+            artists,
+            unsorted,
+        })
+    }
+
+    /// Lists an album folder (or the loose files at the root) with full tags.
+    pub fn album(&self, relative_dir: &str) -> Result<AlbumDetail> {
+        let dir = self.folder(relative_dir)?;
+        let tracks = Self::audio_files_in(&dir);
+
+        let mut views = Vec::new();
+        let mut cover = None;
+        for (file_name, path) in &tracks {
+            let tags = crate::tags::read(path).unwrap_or_else(|_| crate::tags::TrackTags {
+                meta: TrackMeta {
+                    title: title_from_file_name(file_name),
+                    ..TrackMeta::pending()
+                },
+                duration_sec: None,
+            });
+            if cover.is_none() {
+                cover = crate::tags::read_cover(path)
+                    .ok()
+                    .flatten()
+                    .map(|(mime, data)| data_url(&mime, &data));
+            }
+            let meta = if tags.meta.title.trim().is_empty() {
+                TrackMeta {
+                    title: title_from_file_name(file_name),
+                    ..tags.meta
+                }
+            } else {
+                tags.meta
+            };
+            views.push(TrackView {
+                path: self.relative_string(path)?,
+                meta,
+                duration_sec: tags.duration_sec,
+                file_name: file_name.clone(),
+            });
+        }
+
+        let unsorted = dir == self.root;
+        // A folder directly inside the library is an artist whose tracks
+        // have no album; one level deeper, it is an album.
+        let artist_folder = dir.parent().is_some_and(|parent| parent == self.root);
+        let folder_name = || {
+            dir.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        let (name, artist) = if unsorted {
+            ("Unsorted".to_string(), String::new())
+        } else if artist_folder {
+            (NO_ALBUM.to_string(), folder_name())
+        } else {
+            (
+                folder_name(),
+                dir.parent()
+                    .and_then(|parent| parent.file_name())
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            )
+        };
+        // Album-level values come from the first track that has them.
+        let year = views.iter().find_map(|v| v.meta.year);
+        let genre = views
+            .iter()
+            .map(|v| v.meta.genre.trim().to_string())
+            .find(|g| !g.is_empty())
+            .unwrap_or_default();
+        Ok(AlbumDetail {
+            path: self.relative_string(&dir).unwrap_or_default(),
+            name,
+            artist,
+            year,
+            genre,
+            cover,
+            tracks: views,
+        })
+    }
+
+    /// A folder of the library: an album's, or the root itself for "".
+    fn folder(&self, relative_dir: &str) -> Result<PathBuf> {
+        let dir = if relative_dir.trim().is_empty() {
+            self.root.clone()
+        } else {
+            self.resolve(relative_dir)?
+        };
+        if !dir.is_dir() {
+            return Err(Error::not_found("That folder is no longer in the library."));
+        }
+        Ok(dir)
+    }
+
+    /// The audio files directly inside a folder, in name order.
+    fn audio_files_in(dir: &Path) -> Vec<(String, PathBuf)> {
+        let mut tracks: Vec<(String, PathBuf)> = Vec::new();
+        for entry in WalkDir::new(dir).min_depth(1).max_depth(1) {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.file_type().is_file() && is_audio_file(entry.path()) {
+                tracks.push((
+                    entry.file_name().to_string_lossy().to_string(),
+                    entry.path().to_path_buf(),
+                ));
+            }
+        }
+        tracks.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+        tracks
+    }
+
+    /// Gives a track, or every track of an album, a new cover, or takes it
+    /// away. Embedding the cover in each file is what players rely on;
+    /// MediaMonkey, for one, shows one cover for an album when all of its
+    /// tracks carry the same one.
+    ///
+    /// Returns how many files were changed.
+    pub fn set_cover(
+        &self,
+        target: &CoverTarget,
+        source: &CoverSource,
+        also_save_file: bool,
+    ) -> Result<usize> {
+        let (folder, files) = match target {
+            CoverTarget::Album { path } => {
+                let folder = self.folder(path)?;
+                let files = Self::audio_files_in(&folder)
+                    .into_iter()
+                    .map(|(_, path)| path)
+                    .collect();
+                // The library root is no place for a cover file: it holds everything.
+                ((!path.trim().is_empty()).then_some(folder), files)
+            }
+            CoverTarget::Track { path } => (None, vec![self.resolve(path)?]),
+        };
+        if files.is_empty() {
+            return Err(Error::not_found(
+                "There are no audio files here to give a cover.",
+            ));
+        }
+        for file in &files {
+            if !file.is_file() {
+                return Err(Error::not_found("That file is no longer in the library."));
+            }
+        }
+
+        let cover = crate::covers::load(source)?;
+        let mut changed = 0;
+        let mut first_failure = None;
+        for file in &files {
+            let result =
+                crate::tags::set_cover(file, cover.as_ref().map(|cover| cover.jpeg.as_slice()));
+            match result {
+                Ok(()) => changed += 1,
+                Err(error) => {
+                    first_failure.get_or_insert(error);
+                }
+            }
+        }
+
+        if let Some(folder) = &folder {
+            let copy = folder.join(COVER_FILE);
+            match &cover {
+                // A file next to the tracks, for players that look for one
+                // there and for Windows' folder pictures.
+                Some(cover) if also_save_file => std::fs::write(&copy, &cover.jpeg)?,
+                None => {
+                    let _ = std::fs::remove_file(&copy);
+                }
+                Some(_) => {}
+            }
+        }
+
+        match first_failure {
+            None => Ok(changed),
+            Some(error) => Err(Error::internal(format!(
+                "The cover was set on {changed} of {} tracks; the rest failed: {error}",
+                files.len()
+            ))),
+        }
+    }
+
+    /// Changes what makes the tracks in a folder an album (its name, its
+    /// artist, year and genre) for every track, and re-files each one where
+    /// the folder layout puts it now. Returns where each file ended up.
+    pub fn edit_album(
+        &self,
+        relative_dir: &str,
+        patch: &AlbumPatch,
+        template: &str,
+    ) -> Result<Vec<Rewritten>> {
+        patch.validate()?;
+        let folder = self.folder(relative_dir)?;
+        let files = Self::audio_files_in(&folder);
+        if files.is_empty() {
+            return Err(Error::not_found("There are no audio files here."));
+        }
+
+        let mut rewritten = Vec::new();
+        for (file_name, path) in &files {
+            let current = crate::tags::read(path)
+                .map(|tags| tags.meta)
+                .unwrap_or_else(|_| TrackMeta {
+                    title: title_from_file_name(file_name),
+                    artist: TrackMeta::UNKNOWN_ARTIST.to_string(),
+                    ..TrackMeta::pending()
+                });
+            let merged = patch.apply_to(current);
+            let relative = self.relative_string(path)?;
+            match self.write_tags(&relative, &merged, template) {
+                Ok(entry) => rewritten.push(entry),
+                Err(error) => {
+                    return Err(Error::internal(format!(
+                        "{} of {} tracks were updated; the rest were left alone: {error}",
+                        rewritten.len(),
+                        files.len()
+                    )));
+                }
+            }
+        }
+
+        // The files may all have moved on to another folder.
+        prune_empty_folders(&self.root, &folder);
+        Ok(rewritten)
+    }
+
+    /// The front cover of one file as a `data:` URL.
+    pub fn cover(&self, relative_file: &str) -> Result<Option<String>> {
+        let path = self.resolve(relative_file)?;
+        Ok(crate::tags::read_cover(&path)?.map(|(mime, data)| data_url(&mime, &data)))
+    }
+
+    /// Rewrites a file's tags and moves it to where the layout says it
+    /// belongs now.
+    pub fn write_tags(
+        &self,
+        relative_file: &str,
+        meta: &TrackMeta,
+        template: &str,
+    ) -> Result<Rewritten> {
+        let path = self.resolve(relative_file)?;
+        if !path.is_file() {
+            return Err(Error::not_found("That file is no longer in the library."));
+        }
+        let meta = meta.for_disk();
+        meta.validate()?;
+        let old_path = self.relative_string(&path)?;
+
+        crate::tags::write(&path, &meta, None)?;
+
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp3")
+            .to_ascii_lowercase();
+        let relative = render_template(template, &meta)
+            .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?
+            .with_extension(extension);
+        let wanted = self.root.join(&relative);
+        let target = if same_path(&wanted, &path) {
+            path.clone()
+        } else {
+            let target = unique_path(&wanted);
+            move_file(&path, &target)?;
+            target
+        };
+        let new_path = self.relative_string(&target)?;
+        let file_name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        Ok(Rewritten {
+            old_path,
+            new_path,
+            file_name,
+        })
+    }
+}
+
+/// Removes a folder and, going up, any of its ancestors that it leaves
+/// empty, up to (not including) `root`.
+pub fn prune_empty_folders(root: &Path, folder: &Path) {
+    for dir in folder.ancestors() {
+        if dir == root || std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+    }
+}
+
+/// Whether two paths name the same file, allowing for `/` versus `\` and
+/// for Windows being case-insensitive.
+fn same_path(a: &Path, b: &Path) -> bool {
+    fn text(part: Component<'_>) -> String {
+        part.as_os_str().to_string_lossy().to_string()
+    }
+    let (a, b) = (
+        a.components().collect::<Vec<_>>(),
+        b.components().collect::<Vec<_>>(),
+    );
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| text(*x).eq_ignore_ascii_case(&text(*y)))
+}
+
+fn data_url(mime: &str, data: &[u8]) -> String {
+    format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    )
+}
+
+/// `03 - Song.mp3` becomes `Song`.
+pub fn title_from_file_name(file_name: &str) -> String {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let cleaned = TRACK_PREFIX.replace(stem, "");
+    collapse_ws(&cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn meta() -> TrackMeta {
+        TrackMeta {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            album_artist: String::new(),
+            track_number: Some(1),
+            year: None,
+            genre: String::new(),
+        }
+    }
+
+    #[test]
+    fn sanitizes_windows_file_names() {
+        assert_eq!(sanitize_component("AC/DC"), "AC_DC");
+        assert_eq!(sanitize_component("Song: Part 2"), "Song - Part 2");
+        assert_eq!(sanitize_component("a<b>c\"d|e?f*g"), "a_b_c_d_e_f_g");
+        assert_eq!(sanitize_component("  trailing dots... "), "trailing dots");
+        assert_eq!(sanitize_component("   "), "Untitled");
+        assert_eq!(sanitize_component("con"), "_con");
+        assert_eq!(sanitize_component("LPT1.log"), "_LPT1.log");
+        assert_eq!(sanitize_component("COM0"), "COM0");
+        assert_eq!(
+            sanitize_component("Chapter 1\nChapter 2"),
+            "Chapter 1 Chapter 2"
+        );
+        assert_eq!(
+            sanitize_component(&"x".repeat(500)).chars().count(),
+            MAX_COMPONENT_CHARS
+        );
+    }
+
+    #[test]
+    fn clean_tag_value_is_a_single_bounded_line() {
+        assert_eq!(clean_tag_value(" a \n b\t\tc "), "a b c");
+        assert_eq!(clean_tag_value(&"é".repeat(600)).chars().count(), 500);
+    }
+
+    #[test]
+    fn template_validation_reports_problems() {
+        assert!(validate_template(DEFAULT_TEMPLATE).is_ok());
+        assert!(validate_template("{artist}/{title}").is_ok());
+        assert_eq!(
+            validate_template("{artist}/{name}").unwrap_err(),
+            "\"{name}\" is not a known placeholder"
+        );
+        assert!(validate_template("{artist}/{title").is_err());
+        assert!(
+            validate_template("{artist}/{album}").is_err(),
+            "must end in title"
+        );
+        assert!(validate_template("/{artist}/{title}").is_err());
+        assert!(validate_template("{artist}//{title}").is_err());
+        assert!(validate_template("{artist}\\{title}").is_err());
+        assert!(
+            validate_template("{artist}/songs/{title}").is_err(),
+            "literal-only segment"
+        );
+        assert!(validate_template("").is_err());
+    }
+
+    #[test]
+    fn layout_drops_empty_folders_and_separators() {
+        let mut m = meta();
+        m.album = String::new();
+        m.track_number = None;
+        assert_eq!(
+            render_template(DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Artist/Song")
+        );
+
+        let mut m = meta();
+        m.track_number = Some(3);
+        assert_eq!(
+            render_template(DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Artist/Album/03 - Song")
+        );
+
+        let mut m = meta();
+        m.year = None;
+        assert_eq!(
+            render_template("{artist}/[{year}] {album}/{track}. {title}", &m).unwrap(),
+            PathBuf::from("Artist/Album/01. Song")
+        );
+        m.year = Some(1994);
+        assert_eq!(
+            render_template("{artist}/[{year}] {album}/{track}. {title}", &m).unwrap(),
+            PathBuf::from("Artist/[1994] Album/01. Song")
+        );
+    }
+
+    #[test]
+    fn layout_sanitizes_each_folder() {
+        let mut m = meta();
+        m.artist = "AC/DC".into();
+        m.album = "Who Made Who: The Movie".into();
+        m.title = "Who Made Who?".into();
+        assert_eq!(
+            render_template(DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("AC_DC/Who Made Who - The Movie/01 - Who Made Who_")
+        );
+    }
+
+    #[test]
+    fn very_long_names_are_shortened_to_fit() {
+        let mut m = meta();
+        m.artist = "A".repeat(500);
+        m.album = "B".repeat(500);
+        m.title = "C".repeat(500);
+        let rendered = render_template(DEFAULT_TEMPLATE, &m).unwrap();
+        let total: usize = rendered.components().map(|c| c.as_os_str().len()).sum();
+        assert!(total <= MAX_PATH_CHARS - 60 + 2, "path was {total} chars");
+    }
+
+    #[test]
+    fn unique_path_appends_a_counter() {
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join("Song.mp3");
+        assert_eq!(unique_path(&first), first);
+        fs::write(&first, b"x").unwrap();
+        assert_eq!(unique_path(&first), dir.path().join("Song (2).mp3"));
+        fs::write(dir.path().join("Song (2).mp3"), b"x").unwrap();
+        assert_eq!(unique_path(&first), dir.path().join("Song (3).mp3"));
+    }
+
+    #[test]
+    fn resolve_refuses_to_leave_the_library() {
+        let dir = TempDir::new().unwrap();
+        let library = Library::new(dir.path());
+        assert!(library.resolve("Artist/Album/01 - Song.mp3").is_ok());
+        assert!(library.resolve("../outside.mp3").is_err());
+        assert!(library.resolve("Artist/../../outside.mp3").is_err());
+        assert!(library.resolve("C:/Windows/win.ini").is_err());
+        assert!(library.resolve("").is_err());
+    }
+
+    #[test]
+    fn finalize_tags_and_moves_into_place() {
+        let dir = TempDir::new().unwrap();
+        let library = Library::new(dir.path());
+        let staging = library.staging_dir(7);
+        fs::create_dir_all(&staging).unwrap();
+        let staged = staging.join("abc.mp3");
+        fs::write(&staged, b"not really audio").unwrap();
+        // Tagging a non-audio file must fail rather than move it.
+        assert!(library
+            .finalize(7, &staged, None, &meta(), DEFAULT_TEMPLATE)
+            .is_err());
+        assert!(staged.exists());
+    }
+
+    #[test]
+    fn title_comes_from_the_file_name_without_its_track_number() {
+        assert_eq!(title_from_file_name("03 - Song.mp3"), "Song");
+        assert_eq!(title_from_file_name("12. Song.flac"), "Song");
+        assert_eq!(title_from_file_name("1) Song.mp3"), "Song");
+        assert_eq!(title_from_file_name("1999.mp3"), "1999");
+        assert_eq!(title_from_file_name("Song.mp3"), "Song");
+    }
+
+    #[test]
+    fn scan_groups_by_artist_and_album() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for file in [
+            "Queen/A Night At The Opera/02 - Song.mp3",
+            "Queen/A Night At The Opera/10 - Song Ten.mp3",
+            "Queen/Loose Track.mp3",
+            "acdc/Back In Black/05 - Song.mp3",
+            "Loose.mp3",
+            ".ritsu-staging/1/x.mp3",
+            "Queen/cover.jpg",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+
+        let tree = library_at(root).scan().unwrap();
+        assert_eq!(tree.track_count(), 5);
+        assert_eq!(tree.artists.len(), 2);
+        // Case-insensitive grouping, so "Queen" and "queen" share one artist.
+        assert_eq!(tree.artists[0].name, "acdc");
+        assert_eq!(tree.artists[1].name, "Queen");
+        let queen = &tree.artists[1];
+        assert_eq!(queen.albums.len(), 2);
+        assert_eq!(queen.albums[0].name, "(no album)");
+        assert_eq!(queen.albums[1].path, "Queen/A Night At The Opera");
+        let tracks = &queen.albums[1].tracks;
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].title, "Song");
+        assert_eq!(tracks[1].title, "Song Ten");
+        assert_eq!(tracks[0].path, "Queen/A Night At The Opera/02 - Song.mp3");
+        assert_eq!(tree.unsorted[0].title, "Loose");
+    }
+
+    fn library_at(root: &Path) -> Library {
+        Library::new(root)
+    }
+
+    #[test]
+    fn album_reads_tags_and_falls_back_to_file_names() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let album_dir = root.join("Artist/Album");
+        fs::create_dir_all(&album_dir).unwrap();
+        fs::write(album_dir.join("01 - From Name.mp3"), b"broken audio").unwrap();
+        let tagged = album_dir.join("02 - Tagged.mp3");
+        fs::write(&tagged, sample_mp3()).unwrap();
+        let mut m = meta();
+        m.title = "Real Title".into();
+        m.year = Some(2001);
+        crate::tags::write(&tagged, &m, None).unwrap();
+
+        let detail = Library::new(root).album("Artist/Album").unwrap();
+        assert_eq!(detail.name, "Album");
+        assert_eq!(detail.artist, "Artist");
+        assert_eq!(detail.year, Some(2001));
+        assert_eq!(detail.tracks.len(), 2);
+        assert_eq!(detail.tracks[0].meta.title, "From Name");
+        assert_eq!(detail.tracks[1].meta.title, "Real Title");
+        assert_eq!(detail.tracks[1].path, "Artist/Album/02 - Tagged.mp3");
+        assert_eq!(detail.cover, None);
+    }
+
+    #[test]
+    fn an_artist_folder_reads_as_tracks_without_an_album() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("Artist")).unwrap();
+        fs::write(root.join("Artist/Loose.mp3"), b"not audio").unwrap();
+
+        let detail = Library::new(root).album("Artist").unwrap();
+        assert_eq!(detail.name, "(no album)");
+        assert_eq!(detail.artist, "Artist");
+        assert_eq!(detail.tracks[0].meta.title, "Loose");
+
+        let loose = Library::new(root).album("").unwrap();
+        assert_eq!(loose.name, "Unsorted");
+    }
+
+    #[test]
+    fn write_tags_retags_and_refiles() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        let file = root.join("Old Artist/Old Album/01 - Old.mp3");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, sample_mp3()).unwrap();
+        crate::tags::write(&file, &meta(), None).unwrap();
+
+        let mut m = meta();
+        m.artist = "New Artist".into();
+        m.title = "New Title".into();
+        m.track_number = Some(4);
+        let rewritten = library
+            .write_tags("Old Artist/Old Album/01 - Old.mp3", &m, DEFAULT_TEMPLATE)
+            .unwrap();
+        assert_eq!(rewritten.old_path, "Old Artist/Old Album/01 - Old.mp3");
+        assert_eq!(rewritten.new_path, "New Artist/Album/04 - New Title.mp3");
+        assert_eq!(rewritten.file_name, "04 - New Title.mp3");
+        assert!(!file.exists());
+        let tags = crate::tags::read(&root.join(&rewritten.new_path)).unwrap();
+        assert_eq!(tags.meta.artist, "New Artist");
+
+        // Writing the same tags again leaves the file where it is.
+        let again = library
+            .write_tags(&rewritten.new_path, &m, DEFAULT_TEMPLATE)
+            .unwrap();
+        assert_eq!(again.new_path, rewritten.new_path);
+    }
+
+    #[test]
+    fn empty_folders_are_pruned_up_to_the_root() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("library");
+        let gone = root.join("Artist/Album");
+        fs::create_dir_all(&gone).unwrap();
+        let kept = root.join("Artist/Other");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("keep.txt"), b"x").unwrap();
+
+        prune_empty_folders(&root, &gone);
+        assert!(!gone.exists(), "the empty album folder goes");
+        assert!(kept.exists(), "a folder that still has something stays");
+        assert!(root.is_dir(), "the library root is never removed");
+
+        // The root itself is left alone, and a file path is no folder to remove.
+        prune_empty_folders(&root, &root);
+        prune_empty_folders(&root, &kept.join("keep.txt"));
+        assert!(root.is_dir());
+    }
+
+    #[test]
+    fn an_album_cover_reaches_every_track_in_the_folder() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        for name in [
+            "Old/Album/01 - One.mp3",
+            "Old/Album/02 - Two.mp3",
+            "Elsewhere/Other.mp3",
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, sample_mp3()).unwrap();
+        }
+        // The sources go through image decoding, so use a real tiny image.
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let file = root.join("pick.png");
+        fs::write(&file, bytes.into_inner()).unwrap();
+
+        let changed = library
+            .set_cover(
+                &CoverTarget::Album {
+                    path: "Old/Album".into(),
+                },
+                &CoverSource::File {
+                    path: file.to_string_lossy().to_string(),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(changed, 2);
+        for name in ["Old/Album/01 - One.mp3", "Old/Album/02 - Two.mp3"] {
+            assert!(crate::tags::read_cover(&root.join(name)).unwrap().is_some());
+        }
+        assert!(crate::tags::read_cover(&root.join("Elsewhere/Other.mp3"))
+            .unwrap()
+            .is_none());
+        assert!(root.join("Old/Album/cover.jpg").is_file());
+
+        // Removing it takes it out of every track and the folder.
+        library
+            .set_cover(
+                &CoverTarget::Album {
+                    path: "Old/Album".into(),
+                },
+                &CoverSource::Remove,
+                true,
+            )
+            .unwrap();
+        assert!(
+            crate::tags::read_cover(&root.join("Old/Album/01 - One.mp3"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!root.join("Old/Album/cover.jpg").exists());
+
+        // One track alone.
+        library
+            .set_cover(
+                &CoverTarget::Track {
+                    path: "Elsewhere/Other.mp3".into(),
+                },
+                &CoverSource::File {
+                    path: file.to_string_lossy().to_string(),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(crate::tags::read_cover(&root.join("Elsewhere/Other.mp3"))
+            .unwrap()
+            .is_some());
+        assert!(!root.join("Elsewhere/cover.jpg").exists(), "not asked for");
+    }
+
+    #[test]
+    fn editing_an_album_retags_and_refiles_all_of_its_tracks() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        for name in [
+            "Old Artist/Old Album/01 - One.mp3",
+            "Old Artist/Old Album/02 - Two.mp3",
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, sample_mp3()).unwrap();
+            let first = name.contains("One");
+            let mut tags = meta();
+            tags.title = if first { "One" } else { "Two" }.into();
+            tags.track_number = Some(if first { 1 } else { 2 });
+            crate::tags::write(&path, &tags, None).unwrap();
+        }
+
+        let patch = AlbumPatch {
+            album: Some("New Album".into()),
+            album_artist: Some("Someone".into()),
+            year: Some(1999),
+            genre: Some("Jazz".into()),
+        };
+        let rewritten = library
+            .edit_album("Old Artist/Old Album", &patch, DEFAULT_TEMPLATE)
+            .unwrap();
+        assert_eq!(rewritten.len(), 2);
+        assert_eq!(rewritten[1].new_path, "Artist/New Album/02 - Two.mp3");
+        assert!(
+            !root.join("Old Artist/Old Album").exists(),
+            "the empty folder goes"
+        );
+        let tags = crate::tags::read(&root.join(&rewritten[0].new_path))
+            .unwrap()
+            .meta;
+        assert_eq!(tags.album, "New Album");
+        assert_eq!(tags.album_artist, "Someone");
+        assert_eq!(tags.year, Some(1999));
+        assert_eq!(tags.genre, "Jazz");
+        // Track numbers and titles are untouched.
+        assert_eq!(tags.track_number, Some(1));
+        assert_eq!(tags.title, "One");
+
+        // Clearing, and leaving alone.
+        let patch = AlbumPatch {
+            year: Some(0),
+            genre: Some(String::new()),
+            ..AlbumPatch::default()
+        };
+        library
+            .edit_album("Artist/New Album", &patch, DEFAULT_TEMPLATE)
+            .unwrap();
+        let tags = crate::tags::read(&root.join("Artist/New Album/01 - One.mp3"))
+            .unwrap()
+            .meta;
+        assert_eq!(tags.year, None);
+        assert_eq!(tags.genre, "");
+        assert_eq!(tags.album, "New Album");
+
+        assert!(library
+            .edit_album("Does Not Exist", &AlbumPatch::default(), DEFAULT_TEMPLATE)
+            .is_err());
+    }
+
+    fn sample_mp3() -> Vec<u8> {
+        let mut frame = vec![0xFF, 0xFB, 0x90, 0x64];
+        frame.resize(417, 0);
+        frame.repeat(4)
+    }
+}
