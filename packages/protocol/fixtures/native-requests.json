@@ -1,0 +1,36 @@
+[
+  { "id": 1, "type": "ping" },
+  {
+    "id": 2,
+    "type": "probe",
+    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
+  {
+    "id": 3,
+    "type": "enqueue",
+    "items": [
+      {
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "track": {
+          "title": "Never Gonna Give You Up",
+          "artist": "Rick Astley",
+          "album": "Whenever You Need Somebody",
+          "albumArtist": "Rick Astley",
+          "trackNumber": 1,
+          "year": 1987,
+          "genre": "Pop"
+        },
+        "title": "Rick Astley - Never Gonna Give You Up (Official Video)",
+        "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
+        "durationSec": 213
+      },
+      {
+        "url": "https://www.youtube.com/watch?v=abc123DEF-_",
+        "track": null
+      }
+    ]
+  },
+  { "id": 4, "type": "jobs", "ids": [7, 8, 9] },
+  { "id": 5, "type": "cancel", "jobId": 7 },
+  { "id": 6, "type": "show" }
+]

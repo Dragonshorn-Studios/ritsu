@@ -1,0 +1,73 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+import {
+  IDS,
+  CHROME_DEV_EXTENSION_ID,
+  chromeExtensionIdSchema,
+  jobSchema,
+  nativeEventSchema,
+  nativeRequestSchema,
+  nativeResponseSchema,
+  pongSchema,
+  probeResultSchema,
+  trackMetaSchema,
+} from './index';
+
+const fixture = (name: string): unknown => JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8'));
+
+describe('ids', () => {
+  it('pins a valid Chrome development extension id', () => {
+    expect(chromeExtensionIdSchema.safeParse(CHROME_DEV_EXTENSION_ID).success).toBe(true);
+    expect(IDS.firefoxExtensionId).toMatch(/^[a-z0-9-]+@[a-z0-9.-]+$/);
+    expect(IDS.hostName).toMatch(/^[a-z0-9]+(\.[a-z0-9_]+)+$/);
+  });
+});
+
+describe('fixtures decode on the TypeScript side', () => {
+  it('native requests', () => {
+    const requests = fixture('native-requests.json') as unknown[];
+    expect(requests.length).toBeGreaterThan(0);
+    for (const request of requests) {
+      expect(nativeRequestSchema.safeParse(request).success).toBe(true);
+    }
+  });
+
+  it('native responses', () => {
+    const responses = fixture('native-responses.json') as Array<{ id: number; ok: boolean; data?: unknown }>;
+    for (const response of responses) {
+      const parsed = nativeResponseSchema.safeParse(response);
+      expect(parsed.success).toBe(true);
+    }
+    const first = responses[0];
+    expect(first && pongSchema.safeParse(first.data).success).toBe(true);
+    const jobs = responses[2]?.data;
+    expect(Array.isArray(jobs) && jobs.every((job) => jobSchema.safeParse(job).success)).toBe(true);
+  });
+
+  it('probe results', () => {
+    expect(probeResultSchema.safeParse(fixture('probe-track.json')).success).toBe(true);
+    expect(probeResultSchema.safeParse(fixture('probe-playlist.json')).success).toBe(true);
+  });
+
+  it('jobs events', () => {
+    const job = (fixture('native-responses.json') as Array<{ data?: unknown }>)[2]?.data;
+    expect(nativeEventSchema.safeParse({ event: 'jobs', data: job }).success).toBe(true);
+  });
+});
+
+describe('track meta validation', () => {
+  it('trims and rejects empty titles', () => {
+    const parsed = trackMetaSchema.parse({
+      title: '  Song  ',
+      artist: 'Artist',
+      album: '',
+      albumArtist: '',
+      trackNumber: null,
+      year: null,
+      genre: '',
+    });
+    expect(parsed.title).toBe('Song');
+    expect(trackMetaSchema.safeParse({ ...parsed, title: '   ' }).success).toBe(false);
+  });
+});

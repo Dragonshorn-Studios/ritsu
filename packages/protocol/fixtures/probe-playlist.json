@@ -1,0 +1,21 @@
+{
+  "kind": "playlist",
+  "url": "https://www.youtube.com/playlist?list=PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf",
+  "title": "Example playlist",
+  "count": 2,
+  "truncated": false,
+  "entries": [
+    {
+      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "title": "Rick Astley - Never Gonna Give You Up (Official Video) [4K Remaster]",
+      "channel": "Rick Astley",
+      "durationSec": 213
+    },
+    {
+      "url": "https://www.youtube.com/watch?v=abc123DEF-_",
+      "title": "[Private video]",
+      "channel": null,
+      "durationSec": null
+    }
+  ]
+}

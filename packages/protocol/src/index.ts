@@ -1,0 +1,181 @@
+// Shared contract between the Ritsu app (Rust), its desktop UI and the browser
+// extension. Everything crosses a boundary as camelCase JSON, so these shapes
+// are mirrored by hand in `crates/ritsu-core/src/model.rs`; the fixtures in
+// `../fixtures` are decoded by tests on both sides to keep them in step.
+import { z } from 'zod';
+
+import ids from '../ids.json';
+
+// The desktop window and extension pages forbid `eval`, which is what
+// zod's compiled fast path runs on. The plain interpreter is used everywhere,
+// so validation never depends on a fallback.
+z.config({ jitless: true });
+
+export const IDS = ids as {
+  readonly tauriIdentifier: string;
+  readonly hostName: string;
+  readonly pipeName: string;
+  readonly firefoxExtensionId: string;
+  readonly chromeDevExtensionId: string;
+};
+
+export const NATIVE_HOST_NAME = IDS.hostName;
+export const FIREFOX_EXTENSION_ID = IDS.firefoxExtensionId;
+export const CHROME_DEV_EXTENSION_ID = IDS.chromeDevExtensionId;
+
+/** A Chrome extension id: 32 characters from `a` to `p`. */
+export const chromeExtensionIdSchema = z.string().regex(/^[a-p]{32}$/);
+
+// ---------------------------------------------------------------------------
+// Domain types
+// ---------------------------------------------------------------------------
+
+export const trackMetaSchema = z.object({
+  title: z.string().trim().min(1).max(500),
+  artist: z.string().trim().min(1).max(500),
+  album: z.string().trim().max(500),
+  albumArtist: z.string().trim().max(500),
+  trackNumber: z.number().int().nonnegative().max(9999).nullable(),
+  year: z.number().int().min(0).max(9999).nullable(),
+  genre: z.string().trim().max(200),
+});
+export type TrackMeta = z.infer<typeof trackMetaSchema>;
+
+export const jobStatusSchema = z.enum([
+  'queued',
+  'probing',
+  'downloading',
+  'tagging',
+  'done',
+  'failed',
+  'cancelled',
+]);
+export type JobStatus = z.infer<typeof jobStatusSchema>;
+
+export const jobSourceSchema = z.enum(['app', 'extension']);
+
+export const jobSchema = z.object({
+  id: z.number().int().positive(),
+  url: z.string().max(4000),
+  videoId: z.string().max(200),
+  /** The video's own title, kept for display. */
+  title: z.string().max(1000),
+  track: trackMetaSchema,
+  status: jobStatusSchema,
+  /** Fraction of the download finished, 0..1. */
+  progress: z.number().min(0).max(1),
+  speedBps: z.number().nonnegative().nullable(),
+  etaSec: z.number().nonnegative().nullable(),
+  error: z.string().nullable(),
+  /** Path of the finished file, relative to the library folder. */
+  filePath: z.string().nullable(),
+  source: jobSourceSchema,
+  batchId: z.string().nullable(),
+  batchTitle: z.string().nullable(),
+  thumbnail: z.string().nullable(),
+  durationSec: z.number().nonnegative().nullable(),
+  /** Unix timestamps, in seconds. */
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+  finishedAt: z.number().int().nullable(),
+});
+export type Job = z.infer<typeof jobSchema>;
+
+export const playlistEntrySchema = z.object({
+  url: z.string().max(4000),
+  title: z.string().max(1000),
+  channel: z.string().max(500).nullable(),
+  durationSec: z.number().nonnegative().nullable(),
+});
+export type PlaylistEntry = z.infer<typeof playlistEntrySchema>;
+
+export const probeResultSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('track'),
+    url: z.string().max(4000),
+    videoId: z.string().max(200),
+    title: z.string().max(1000),
+    track: trackMetaSchema,
+    durationSec: z.number().nonnegative().nullable(),
+    thumbnail: z.string().max(2000).nullable(),
+    channel: z.string().max(500).nullable(),
+  }),
+  z.object({
+    kind: z.literal('playlist'),
+    url: z.string().max(4000),
+    title: z.string().max(1000),
+    count: z.number().int().nonnegative(),
+    /** True when `entries` was capped and holds fewer items than `count`. */
+    truncated: z.boolean(),
+    entries: z.array(playlistEntrySchema).max(500),
+  }),
+]);
+export type ProbeResult = z.infer<typeof probeResultSchema>;
+
+export const enqueueItemSchema = z.object({
+  url: z.string().min(1).max(4000),
+  /** Pass `null` to let the app derive the tags from the video's metadata. */
+  track: trackMetaSchema.nullable(),
+  /** What the caller already knows about the video. Spares the app a lookup. */
+  title: z.string().max(1000).optional(),
+  thumbnail: z.string().max(2000).nullable().optional(),
+  durationSec: z.number().nonnegative().nullable().optional(),
+});
+export type EnqueueItem = z.infer<typeof enqueueItemSchema>;
+
+export const errorCodeSchema = z.enum([
+  'invalid_request',
+  'invalid_url',
+  'probe_failed',
+  'engine_missing',
+  'not_found',
+  'unavailable',
+  'internal',
+]);
+export type ErrorCode = z.infer<typeof errorCodeSchema>;
+
+// ---------------------------------------------------------------------------
+// Native messaging: extension <-> app
+// ---------------------------------------------------------------------------
+// Frames are UTF-8 JSON prefixed by a 4-byte little-endian length, exactly as
+// browsers speak native messaging. Every request gets one response; the app
+// additionally pushes `jobs` events while a connection is open.
+
+export const nativeRequestSchema = z.discriminatedUnion('type', [
+  z.object({ id: z.number().int().nonnegative(), type: z.literal('ping') }),
+  z.object({ id: z.number().int().nonnegative(), type: z.literal('probe'), url: z.string().min(1).max(4000) }),
+  z.object({
+    id: z.number().int().nonnegative(),
+    type: z.literal('enqueue'),
+    items: z.array(enqueueItemSchema).min(1).max(500),
+  }),
+  z.object({ id: z.number().int().nonnegative(), type: z.literal('jobs'), ids: z.array(z.number().int().positive()).max(500) }),
+  z.object({ id: z.number().int().nonnegative(), type: z.literal('cancel'), jobId: z.number().int().positive() }),
+  z.object({ id: z.number().int().nonnegative(), type: z.literal('show') }),
+]);
+export type NativeRequest = z.infer<typeof nativeRequestSchema>;
+
+export const pongSchema = z.object({
+  version: z.string(),
+  accent: z.string().regex(/^#[0-9a-f]{6}$/).nullable(),
+  dev: z.boolean(),
+});
+export type Pong = z.infer<typeof pongSchema>;
+
+export const nativeResponseSchema = z.discriminatedUnion('ok', [
+  z.object({ id: z.number().int().nullable(), ok: z.literal(true), data: z.unknown() }),
+  z.object({
+    id: z.number().int().nullable(),
+    ok: z.literal(false),
+    error: z.object({ code: errorCodeSchema, message: z.string().max(2000) }),
+  }),
+]);
+export type NativeResponse = z.infer<typeof nativeResponseSchema>;
+export type NativeError = Extract<NativeResponse, { ok: false }>['error'];
+
+export const nativeEventSchema = z.object({
+  event: z.literal('jobs'),
+  data: z.array(jobSchema).max(500),
+});
+export type NativeEvent = z.infer<typeof nativeEventSchema>;
+export * from './format';

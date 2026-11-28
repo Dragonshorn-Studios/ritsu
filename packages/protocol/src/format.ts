@@ -1,0 +1,90 @@
+/**
+ * Small text formatters shared by the desktop app and the extension.
+ */
+import type { Job, JobStatus } from './index';
+
+/** `true` while a job is queued or being worked on. */
+export function isActive(status: JobStatus): boolean {
+  return status === 'queued' || status === 'probing' || status === 'downloading' || status === 'tagging';
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  const units = ['KB', 'MB', 'GB'];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
+}
+
+export function formatSpeed(bytesPerSecond: number | null): string {
+  return bytesPerSecond === null ? '' : `${formatBytes(bytesPerSecond)}/s`;
+}
+
+/** `m:ss`, or `h:mm:ss` for long files. */
+export function formatDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) {
+    return '';
+  }
+  const total = Math.max(0, Math.round(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${m}:${ss}`;
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) {
+    return '';
+  }
+  const total = Math.round(seconds);
+  if (total < 3) {
+    return 'almost done';
+  }
+  if (total < 60) {
+    return `${total}s left`;
+  }
+  const minutes = Math.floor(total / 60);
+  return minutes < 60 ? `${minutes} min left` : `${Math.floor(minutes / 60)} h ${minutes % 60} min left`;
+}
+
+/** One line saying what a job is doing right now. */
+export function describeJob(job: Job): string {
+  switch (job.status) {
+    case 'queued':
+      return 'Waiting in the queue';
+    case 'probing':
+      return 'Looking up the video';
+    case 'downloading':
+      // yt-dlp takes a few seconds to get going; a bar stuck at zero looks
+      // like nothing is happening.
+      if (job.progress <= 0 && job.speedBps === null) {
+        return 'Starting download…';
+      }
+      return [`${Math.round(job.progress * 100)}%`, formatSpeed(job.speedBps), formatEta(job.etaSec)]
+        .filter(Boolean)
+        .join('  ·  ');
+    case 'tagging':
+      return 'Adding tags and cover art';
+    case 'done':
+      return job.filePath ?? 'Finished';
+    case 'failed':
+      return job.error ?? 'Failed';
+    case 'cancelled':
+      return 'Cancelled';
+    default:
+      return '';
+  }
+}
+
+/** "Artist – Title", the way the interface names a track. */
+export function trackLabel(artist: string, title: string): string {
+  return title && artist && artist !== title ? `${artist} – ${title}` : title || artist;
+}
