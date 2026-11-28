@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { MANIFEST_TAG, OLDER, buildManifest, mayReplace, parseArguments, releaseUrl, versionOfTag, writeManifest } from './release-manifest.mjs';
+import { REPOSITORY } from './repository.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = resolve(here, 'release-manifest.mjs');
@@ -183,14 +184,18 @@ describe('the command line', () => {
 describe('written down once', () => {
   const root = resolve(here, '..');
 
-  it('the app reads the manifest from the release the script names', () => {
+  it('the app reads the manifest from the release the script names, in this repository', () => {
     const config = JSON.parse(readFileSync(resolve(root, 'apps/desktop/src-tauri/tauri.conf.json'), 'utf8'));
-    const remote = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8' }).trim();
-    const repo = remote.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?$/)?.[1];
 
-    expect(config.plugins.updater.endpoints).toEqual([
-      `https://github.com/${repo}/releases/download/${MANIFEST_TAG}/latest.json`,
-    ]);
+    expect(config.plugins.updater.endpoints).toEqual([releaseUrl(REPOSITORY, MANIFEST_TAG, 'latest.json')]);
+  });
+
+  // The release workflows publish to the repository they run in, which has to
+  // be the one everything here names. GitHub says which one that is; nowhere
+  // else is there anything to compare the name with, and a checkout need not
+  // even have a remote.
+  it.skipIf(!process.env.GITHUB_REPOSITORY)('is the repository the release workflows run in', () => {
+    expect(process.env.GITHUB_REPOSITORY).toBe(REPOSITORY);
   });
 
   it('the workflow does not keep a copy of the name, nor does the script that publishes', () => {

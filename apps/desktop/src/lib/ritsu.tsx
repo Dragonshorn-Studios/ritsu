@@ -25,6 +25,7 @@ import { DEFAULT_TEMPLATE } from './layout';
 import {
   AUTOMATIC_CHECK_DELAY,
   PROGRESS_EVENT,
+  afterLook,
   checksOnItsOwn,
   isBusy,
   mayCheck,
@@ -168,12 +169,11 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
     setUpdate({ status: 'checking' });
     try {
       const info = await api.updateCheck();
-      setUpdate(info ? { status: 'available', info } : { status: 'current' });
+      setUpdate(afterLook(automatic, { info }));
       return info;
     } catch (error) {
       console.error(error);
-      // An automatic look that cannot reach the manifest is not news.
-      setUpdate(automatic ? { status: 'idle' } : { status: 'failed', message: messageOf(error) });
+      setUpdate(afterLook(automatic, { message: messageOf(error) }));
       return null;
     }
   }, []);

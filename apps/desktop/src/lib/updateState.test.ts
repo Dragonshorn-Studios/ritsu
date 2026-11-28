@@ -7,6 +7,7 @@ import type { UpdateInfo } from './types';
 import {
   AUTOMATIC_CHECK_DELAY,
   PROGRESS_EVENT,
+  afterLook,
   checksOnItsOwn,
   isBusy,
   mayCheck,
@@ -77,6 +78,19 @@ describe('looking for a newer version', () => {
     for (const state of states) {
       expect(mayCheck(state, true)).toBe(state.status === 'idle');
     }
+  });
+});
+
+describe('once a look has answered', () => {
+  it('a newer version is there to be installed, or there is nothing to say', () => {
+    expect(afterLook(false, { info })).toEqual({ status: 'available', info });
+    expect(afterLook(true, { info: null })).toEqual({ status: 'current' });
+  });
+
+  it('a failure is reported only to the one who asked for the look', () => {
+    expect(afterLook(false, { message: 'offline' })).toEqual({ status: 'failed', message: 'offline' });
+    // Ritsu looking on its own and not getting through is no news.
+    expect(afterLook(true, { message: 'offline' })).toEqual({ status: 'idle' });
   });
 });
 

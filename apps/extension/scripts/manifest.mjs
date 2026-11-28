@@ -15,6 +15,9 @@
  */
 import { createHash } from 'node:crypto';
 
+import { EXTENSION_MANIFEST_TAG, UPDATES_FILE, updatesUrl } from '../../../scripts/extension-updates.mjs';
+import { REPOSITORY } from '../../../scripts/repository.mjs';
+
 export const TARGETS = /** @type {const} */ (['chrome', 'chrome-dev', 'firefox']);
 
 /**
@@ -101,4 +104,25 @@ export function buildManifest({ target, version, description, publicKey, firefox
     default:
       throw new Error(`Unknown build target "${target}".`);
   }
+}
+
+/**
+ * The manifest of one target, from what the build knows. The build goes
+ * through this, so that what the tests see here is what ships.
+ *
+ * @param {(typeof TARGETS)[number]} target
+ * @param {{ version: string, description: string, publicKey: string, firefoxId: string }} facts
+ * @returns {ExtensionManifest}
+ */
+export function manifestFor(target, { version, description, publicKey, firefoxId }) {
+  return buildManifest({
+    target,
+    version,
+    description,
+    publicKey,
+    firefoxId,
+    // The release workflow publishes the update manifest at this address
+    // (scripts/extension-updates.mjs names the release and the file).
+    firefoxUpdateUrl: updatesUrl(REPOSITORY),
+  });
 }

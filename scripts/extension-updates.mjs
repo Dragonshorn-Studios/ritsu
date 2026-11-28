@@ -20,14 +20,15 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { REPOSITORY } from './repository.mjs';
 import { OLDER, mayReplace, parseArguments, releaseUrl } from './release-manifest.mjs';
 import { compareVersions, isVersion, versionOfTag } from './semver.mjs';
 
+// Re-exported for the extension's build, which puts the address into the add-on.
+export { REPOSITORY };
+
 /** The tag whose release always holds the newest update manifest. */
 export const EXTENSION_MANIFEST_TAG = 'ext-latest';
-
-/** The repository the extension is released from; its releases are where Firefox fetches updates. */
-export const REPOSITORY = 'Dragonshorn-Studios/ritsu';
 
 /** What the file is called, at both of its homes. */
 export const UPDATES_FILE = 'updates.json';

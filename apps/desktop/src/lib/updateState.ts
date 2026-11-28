@@ -52,6 +52,21 @@ export function mayCheck(state: UpdateState, automatic: boolean): boolean {
   return !automatic || state.status === 'idle';
 }
 
+/**
+ * The state once a look has answered. A look the user asked for says when it
+ * failed; the one Ritsu makes on its own stays quiet, since not reaching the
+ * manifest is no news to anyone who did not ask.
+ */
+export function afterLook(
+  automatic: boolean,
+  outcome: { info: UpdateInfo | null } | { message: string },
+): UpdateState {
+  if ('info' in outcome) {
+    return outcome.info ? { status: 'available', info: outcome.info } : { status: 'current' };
+  }
+  return automatic ? { status: 'idle' } : { status: 'failed', message: outcome.message };
+}
+
 /** Whether Ritsu should look for a new version on its own after starting. */
 export function checksOnItsOwn(setup: {
   checkForUpdates: boolean;

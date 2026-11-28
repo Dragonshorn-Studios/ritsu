@@ -17,10 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { zipSync } from 'fflate';
 import { build } from 'vite';
 
-import { TARGETS, buildManifest, chromeExtensionId } from './manifest.mjs';
-
-// Where the release workflow publishes the update manifest for Firefox.
-import { REPOSITORY, updatesUrl } from '../../../scripts/extension-updates.mjs';
+import { TARGETS, chromeExtensionId, manifestFor } from './manifest.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
@@ -79,13 +76,11 @@ await mkdir(resolve(dist, 'zips'), { recursive: true });
 for (const target of TARGETS) {
   const out = resolve(dist, target);
   await cp(bundle, out, { recursive: true });
-  const manifest = buildManifest({
-    target,
+  const manifest = manifestFor(target, {
     version: pkg.version,
     description: pkg.description,
     publicKey,
     firefoxId: ids.firefoxExtensionId,
-    firefoxUpdateUrl: updatesUrl(REPOSITORY),
   });
   await writeFile(resolve(out, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 
