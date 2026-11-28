@@ -1,6 +1,6 @@
-// Builds the installer signed for the updater, with the key from .secrets.
-// "Release app" does the same on CI; by hand this is for trying a release on
-// your own machine.
+// Builds the installer and signs it for the updater, with the key from
+// .secrets. "Release app" does the same on CI; by hand this is for trying a
+// release on your own machine.
 //
 //   npm run build:signed
 //   npm run build:signed -- --debug     anything else is passed on to `tauri build`
@@ -8,10 +8,16 @@
 // Needs .secrets/updater.key and .secrets/updater.key.password, which
 // `npm run gen:updater-key` creates. The result is in
 // target/release/bundle/nsis: the installer and, next to it, its signature.
-import { existsSync, readFileSync } from 'node:fs';
+//
+// Building and signing are two steps on purpose. The build runs a great deal
+// of third-party code, which has no business seeing the key; only the Tauri
+// signer does, and it gets the key from its file.
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+
+import { newestInstaller } from './installers.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const key = resolve(root, '.secrets/updater.key');
@@ -22,35 +28,39 @@ if (!existsSync(key) || !existsSync(password)) {
   process.exit(1);
 }
 
-const result = spawnSync(
-  process.execPath,
-  [
-    resolve(root, 'scripts/msvc.mjs'),
-    'npm',
-    'run',
-    'tauri',
-    '-w',
-    '@ritsu/desktop',
-    '--',
-    'build',
-    '--bundles',
-    'nsis',
-    // Turns on the updater artifacts; an ordinary build leaves them out, so
-    // that it needs no key.
-    '--config',
-    'src-tauri/tauri.release.conf.json',
-    // After `npm run build:signed --`, these are the caller's.
-    ...process.argv.slice(2),
-  ],
-  {
+// The Tauri command line tool, through the same helper as `npm run build:app`.
+function tauri(args, env = process.env) {
+  const result = spawnSync(process.execPath, [resolve(root, 'scripts/msvc.mjs'), 'npm', 'run', 'tauri', '-w', '@ritsu/desktop', '--', ...args], {
     cwd: root,
     stdio: 'inherit',
-    env: {
-      ...process.env,
-      // Read straight into the environment: neither value is logged.
-      TAURI_SIGNING_PRIVATE_KEY: readFileSync(key, 'utf8').trim(),
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: readFileSync(password, 'utf8').trim(),
-    },
-  },
+    env,
+  });
+  if (result.status !== 0) {
+    process.exit(result.status ?? 1);
+  }
+}
+
+const extra = process.argv.slice(2);
+tauri(['build', '--bundles', 'nsis', ...extra]);
+
+// The installer the build has just written. An earlier build may have left one
+// of another version in the same folder, and a `--config` passed to the build
+// may have changed the version, so the newest file is what counts; its name
+// carries the version the signature is bound to.
+const bundles = resolve(root, extra.includes('--debug') ? 'target/debug/bundle/nsis' : 'target/release/bundle/nsis');
+const installer = existsSync(bundles) &&
+  newestInstaller(readdirSync(bundles).map((name) => ({ name, written: statSync(resolve(bundles, name)).mtimeMs })));
+if (!installer) {
+  console.error(`No installer was built in ${bundles}.`);
+  process.exit(1);
+}
+const installerPath = resolve(bundles, installer.name);
+
+console.log(`Signing ${installer.name}, bound to version ${installer.version}.`);
+// The password goes to the signer through the environment, not the command
+// line, where other processes could read it.
+tauri(
+  ['signer', 'sign', '--private-key-path', key, '--app-version', installer.version, installerPath],
+  { ...process.env, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: readFileSync(password, 'utf8').trim() },
 );
-process.exit(result.status ?? 1);
+console.log(`The signature is next to the installer: ${installer.name}.sig`);

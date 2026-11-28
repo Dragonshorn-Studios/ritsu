@@ -1,17 +1,25 @@
-// Writes the manifest the updater downloads: which version is the newest, and
-// where the installer for it is. "Release app" does this after building.
+// Writes and checks the manifest the updater downloads: which version is the
+// newest, and where the installer for it is. "Release app" uses it.
 //
-//   node scripts/release-manifest.mjs --installer target/release/bundle/nsis/Ritsu_0.1.1_x64-setup.exe \
-//     --tag app-v0.1.1 --repo Dragonshorn-Studios/ritsu --out target/release/latest.json
+//   node scripts/release-manifest.mjs write --installer <setup.exe> --tag app-v0.1.1 --repo Dragonshorn-Studios/ritsu --out latest.json
+//   node scripts/release-manifest.mjs compare --published <latest.json> --candidate <latest.json>
+//   node scripts/release-manifest.mjs tag
 //
-// The installer must have been built with the signing key, so that its
-// signature (.sig) sits next to it. The manifest gets two homes: the release
-// of the tag, and the release of the fixed tag `app-latest`, which is the
-// address installed apps read. A fixed tag keeps the updater working whatever
-// else is released in between, such as a version of the extension.
+// `write` needs the installer's signature (.sig) next to it. `compare` says
+// with its exit code whether the candidate may replace the published manifest:
+// 0 when it is as new or newer, 3 when it is older, so that an older release,
+// run again, never turns the shared manifest back. `tag` prints the tag of the
+// release that holds the shared manifest; the workflow takes it from here, so
+// that it is written down once.
+//
+// Installed copies of Ritsu read the manifest at a fixed address, the
+// latest.json of that release. A fixed address keeps the updater working
+// whatever else is released in between, such as a version of the extension.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { compareVersions, isVersion } from './semver.mjs';
 
 /** The tag whose release always holds the newest manifest. */
 export const MANIFEST_TAG = 'app-latest';
@@ -19,17 +27,22 @@ export const MANIFEST_TAG = 'app-latest';
 /** The entry installed apps look for: Windows on a 64-bit Intel or AMD chip. */
 const WINDOWS_X64 = 'windows-x86_64';
 
-export function releaseUrl(repo, tag, fileName) {
-  return `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(fileName)}`;
-}
+/** The exit code of `compare` for a candidate that must not replace the published manifest. */
+export const OLDER = 3;
 
-/** `app-v0.1.1` becomes `0.1.1`. Anything that is not a tag of an app release is refused. */
+const USAGE =
+  'usage:\n' +
+  '  release-manifest.mjs write --installer <setup.exe> --tag app-v0.1.1 --repo <owner/name> --out <latest.json>\n' +
+  '  release-manifest.mjs compare --published <latest.json> --candidate <latest.json>\n' +
+  '  release-manifest.mjs tag';
+
+/** `app-v0.1.1` becomes `0.1.1`. Anything that is not the tag of an app release is refused. */
 export function versionOfTag(tag) {
-  const match = /^app-v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(tag ?? '');
-  if (!match) {
+  const version = typeof tag === 'string' && tag.startsWith('app-v') ? tag.slice('app-v'.length) : '';
+  if (!isVersion(version)) {
     throw new Error(`"${tag}" is not the tag of an app release, such as app-v0.1.1.`);
   }
-  return match[1];
+  return version;
 }
 
 /** `['--a', 'x', '--b', 'y']` becomes `{ a: 'x', b: 'y' }`. */
@@ -46,6 +59,10 @@ export function parseArguments(argv) {
   return options;
 }
 
+export function releaseUrl(repo, tag, fileName) {
+  return `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(fileName)}`;
+}
+
 export function buildManifest({ version, tag, repo, installer, signature, publishedAt = new Date() }) {
   return {
     version,
@@ -60,7 +77,7 @@ export function buildManifest({ version, tag, repo, installer, signature, publis
   };
 }
 
-/** Writes the manifest for one built installer, and returns it. */
+/** Writes the manifest for one built and signed installer, and returns it. */
 export function writeManifest({ installer, tag, repo, out }) {
   const version = versionOfTag(tag);
   const fileName = basename(installer);
@@ -71,9 +88,7 @@ export function writeManifest({ installer, tag, repo, out }) {
   try {
     signature = readFileSync(`${installer}.sig`, 'utf8').trim();
   } catch {
-    throw new Error(
-      `"${installer}.sig" is missing. The installer has to be built with the signing key (npm run build:signed).`,
-    );
+    throw new Error(`"${installer}.sig" is missing. The installer has to be signed first.`);
   }
   const manifest = buildManifest({ version, tag, repo, installer, signature });
   mkdirSync(dirname(resolve(out)), { recursive: true });
@@ -81,17 +96,64 @@ export function writeManifest({ installer, tag, repo, out }) {
   return manifest;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+/** Whether a manifest may replace the published one: not when it is older. */
+export function mayReplace(published, candidate) {
+  return compareVersions(candidate.version, published.version) >= 0;
+}
+
+function readManifest(path, what) {
+  let manifest;
   try {
-    const { installer, tag, repo, out } = parseArguments(process.argv.slice(2));
+    manifest = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    throw new Error(`Could not read the ${what} manifest "${path}".`);
+  }
+  if (!isVersion(manifest?.version)) {
+    throw new Error(`The ${what} manifest "${path}" does not name a version.`);
+  }
+  return manifest;
+}
+
+function main(argv) {
+  const [verb, ...rest] = argv;
+  if (verb === 'tag') {
+    console.log(MANIFEST_TAG);
+    return 0;
+  }
+  if (verb === 'compare') {
+    const { published, candidate } = parseArguments(rest);
+    const before = readManifest(published, 'published');
+    const after = readManifest(candidate, 'new');
+    if (!mayReplace(before, after)) {
+      console.error(`Version ${after.version} is older than the published ${before.version}. The shared manifest stays.`);
+      return OLDER;
+    }
+    console.log(
+      before.version === after.version
+        ? `Version ${after.version} is the one published already; the manifest is replaced.`
+        : `Version ${after.version} replaces the published ${before.version}.`,
+    );
+    return 0;
+  }
+  if (verb === 'write') {
+    const { installer, tag, repo, out } = parseArguments(rest);
     for (const [name, value] of Object.entries({ installer, tag, repo, out })) {
       if (!value) {
         console.error(`--${name} is missing.`);
-        process.exit(2);
+        return 2;
       }
     }
     const manifest = writeManifest({ installer, tag, repo, out });
     console.log(`Wrote ${out}: Ritsu ${manifest.version} for ${Object.keys(manifest.platforms).join(', ')}`);
+    return 0;
+  }
+  console.error(USAGE);
+  return 2;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exit(main(process.argv.slice(2)));
   } catch (error) {
     console.error(error.message);
     process.exit(1);
