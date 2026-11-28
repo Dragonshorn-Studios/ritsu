@@ -101,6 +101,17 @@ fn completed(seen: DownloadProgress) -> DownloadProgress {
     }
 }
 
+/// Counts one chunk that has arrived. The updater reports how large that
+/// chunk is, not how much has arrived in all, so the chunks have to be added
+/// up. The size of the download comes with every chunk, and a later one may
+/// know it where the first did not.
+fn advance(seen: &mut DownloadProgress, chunk: usize, total: Option<u64>) {
+    seen.received += chunk as u64;
+    if total.is_some() {
+        seen.total = total;
+    }
+}
+
 /// Admits one install at a time, whichever side asks. Dropping it lets the
 /// next one in.
 struct Installing;
@@ -164,14 +175,14 @@ pub async fn update_install(app: AppHandle) -> Result<()> {
 
     update
         .download_and_install(
-            move |received, total| {
-                let current = DownloadProgress {
-                    received: received as u64,
-                    total,
+            move |chunk, total| {
+                let current = {
+                    let mut seen = seen
+                        .lock()
+                        .expect("the progress is only ever held for a copy or an assignment");
+                    advance(&mut seen, chunk, total);
+                    *seen
                 };
-                *seen
-                    .lock()
-                    .expect("the progress is only ever held for a copy or an assignment") = current;
                 if throttle.admit(Instant::now()) {
                     let _ = emitter.emit(PROGRESS_EVENT, current);
                 }
@@ -189,6 +200,7 @@ pub async fn update_install(app: AppHandle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ritsu_core::error::ErrorCode;
 
     #[test]
     fn the_download_is_reported_a_few_times_a_second_at_most() {
@@ -229,6 +241,47 @@ mod tests {
                 total: Some(3_500_000)
             }
         );
+    }
+
+    #[test]
+    fn the_count_grows_by_each_chunk_until_the_whole_download_is_there() {
+        // The updater reports the size of each chunk, not of the download so
+        // far. Taken for the latter, the bar would stay near its start.
+        let mut seen = DownloadProgress {
+            received: 0,
+            total: None,
+        };
+        for (chunk, total) in [(10, None), (10, Some(25)), (5, Some(25))] {
+            advance(&mut seen, chunk, total);
+        }
+        assert_eq!(
+            seen,
+            DownloadProgress {
+                received: 25,
+                total: Some(25)
+            }
+        );
+        assert_eq!(
+            completed(seen),
+            DownloadProgress {
+                received: 25,
+                total: Some(25)
+            }
+        );
+    }
+
+    #[test]
+    fn every_failure_of_the_updater_reaches_the_window_as_a_message() {
+        let not_found = update_failed(tauri_plugin_updater::Error::ReleaseNotFound);
+        assert_eq!(not_found.code, ErrorCode::Internal);
+        assert!(
+            not_found.message.starts_with("Could not update Ritsu: "),
+            "{}",
+            not_found.message
+        );
+
+        let offline = update_failed(tauri_plugin_updater::Error::Network("dns".into()));
+        assert!(offline.message.contains("dns"), "{}", offline.message);
     }
 
     #[test]
