@@ -66,7 +66,7 @@ jobs:
       # Exits non-zero on validation errors. Warnings about React's use of
       # innerHTML are expected for any add-on built with React.
       - name: Lint the Firefox build
-        run: npx web-ext lint --source-dir apps/extension/dist/firefox
+        run: npx --no-install web-ext lint --source-dir apps/extension/dist/firefox
 
       - uses: actions/upload-artifact@v7
         with:

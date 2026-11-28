@@ -149,16 +149,20 @@ Mozilla signs each version of an add-on exactly once, so the pipeline can be
 rehearsed without spending a version.
 
 Signing needs the credentials from
-[addons.mozilla.org](https://addons.mozilla.org/developers/addon/api/key),
-stored as environment secrets so that they are out of reach of pull requests:
+[addons.mozilla.org](https://addons.mozilla.org/developers/addon/api/key).
+The workflow reads them as `FIREFOX_JWT_ISSUER` and `FIREFOX_JWT_SECRET`. They
+are secrets of the Dragonshorn-Studios organization, set once under its
+Settings > Secrets and variables > Actions, so that every repository in the
+organization signs with the same keys. A repository outside the organization
+needs two secrets with these names of its own.
 
-```sh
-gh secret set FIREFOX_JWT_ISSUER --repo Dragonshorn-Studios/ritsu --env amo-signing
-gh secret set FIREFOX_JWT_SECRET  --repo Dragonshorn-Studios/ritsu --env amo-signing
-```
+The job runs in the `amo-signing` environment. That environment holds no
+secrets. It gives the signings a record of their own under Deployments, and it
+is where to require a reviewer's approval before one (Settings > Environments).
 
-The environment `amo-signing` is created by the first command. Protect it
-with required reviewers there if more than one person publishes.
+`web-ext`, the tool that signs, is a dev dependency fixed by the lockfile, and
+the workflows call it with `npx --no-install`: the keys only ever reach that
+build of the tool, never a copy fetched from npm on the spot.
 
 ## Troubleshooting
 

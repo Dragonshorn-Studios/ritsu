@@ -12,9 +12,11 @@ name: Release extension
 #   pipeline can be rehearsed without spending a version number: Mozilla
 #   signs each version of an add-on exactly once.
 #
-# The AMO credentials live in the `amo-signing` environment (repository
-# Settings > Environments), so that signing never happens from a pull request
-# and can be made to wait for a review.
+# The AMO credentials (`FIREFOX_JWT_ISSUER`, `FIREFOX_JWT_SECRET`) are secrets
+# of the Dragonshorn-Studios organization, so that every repository in the
+# organization signs with the same keys. The job runs in the `amo-signing`
+# environment for a record of the signings and an optional review before one.
+# That environment holds no secrets of its own.
 on:
   push:
     tags: ['ext-v*']
@@ -73,8 +75,9 @@ jobs:
       - name: Build
         run: npm run build:extension
 
+      # --no-install: only the copy fixed by the lockfile may touch the keys.
       - name: Lint the Firefox build
-        run: npx web-ext lint --source-dir apps/extension/dist/firefox
+        run: npx --no-install web-ext lint --source-dir apps/extension/dist/firefox
 
       - name: Decide whether to sign
         id: decide
@@ -110,7 +113,7 @@ jobs:
             Compress-Archive -Path apps/extension/src, apps/extension/popup.html, apps/extension/scripts, apps/extension/package.json -DestinationPath apps/extension/dist/source.zip
             $arguments += @('--upload-source-code', 'apps/extension/dist/source.zip')
           }
-          npx web-ext @arguments
+          npx --no-install web-ext @arguments
           if ($LASTEXITCODE -ne 0) { throw "Signing failed. If it says the version already exists, bump the version in apps/extension/package.json." }
 
       - name: Publish
