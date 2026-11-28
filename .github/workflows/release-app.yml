@@ -108,8 +108,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $installer = (Get-ChildItem target/release/bundle/nsis -Filter *.exe | Select-Object -First 1).FullName
-          if (-not $installer) { throw "No installer was produced" }
+          # By its version, so that an installer another build left in the folder is never signed for this one.
+          $installer = (Get-ChildItem target/release/bundle/nsis -Filter "*_$($env:VERSION)_*-setup.exe" | Select-Object -First 1).FullName
+          if (-not $installer) { throw "No installer of version $env:VERSION was produced" }
           "path=$installer" >> $env:GITHUB_OUTPUT
           $keyFile = Join-Path $env:RUNNER_TEMP "ritsu-updater.key"
           [IO.File]::WriteAllText($keyFile, $env:UPDATER_KEY)
