@@ -159,7 +159,9 @@ their own. Both releases are made the same way: set the version, get it onto
    npm run version -- app 0.1.1
    ```
 
-   It prints the tag that belongs to the version.
+   It prints the tag that belongs to the version. A version is three numbers
+   with an optional pre-release, such as `1.0.0-beta.1`. Build metadata after
+   a plus is refused, because a release tag cannot carry it.
 2. Commit, open a pull request, and wait until it is merged and CI is green.
 3. Tag the commit on `main` and push the tag:
 
@@ -199,6 +201,10 @@ tagged `app-latest`. Every release of the app puts its manifest there as well
 as into its own release, so that releasing the extension in between never
 hides it. That is all the release `app-latest` is for. Do not delete it; the
 next release would bring it back.
+
+Only a newer release moves it. Running the workflow again for an older release
+replaces that release's own files and stops there, so repairing an old release
+never turns the shared manifest back.
 
 Each installer is signed with a key of Ritsu's own. The private key and its
 password are the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
