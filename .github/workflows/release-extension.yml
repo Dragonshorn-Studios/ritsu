@@ -13,11 +13,11 @@ name: Release extension
 #   signs each version of an add-on exactly once.
 #
 # A signed build comes with an update manifest, updates.json. It goes into
-# the release of the tag and into the release tagged `ext-latest`
-# (scripts/extension-updates.mjs names it), which is the address the add-on
-# itself carries: there Firefox looks for a newer version of a copy that was
-# installed from the file. Ritsu is not listed on addons.mozilla.org, where
-# Firefox would look on its own.
+# the release of the tag and into the one release that always holds the
+# newest (scripts/extension-updates.mjs names it), which is the address the
+# add-on itself carries: there Firefox looks for a newer version of a copy
+# that was installed from the file. Ritsu is not listed on
+# addons.mozilla.org, where Firefox would look on its own.
 #
 # The AMO credentials (`FIREFOX_JWT_ISSUER`, `FIREFOX_JWT_SECRET`) are secrets
 # of the Dragonshorn-Studios organization, so that every repository in the
