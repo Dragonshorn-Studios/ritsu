@@ -133,4 +133,12 @@ jobs:
           } else {
             $notes += "- No signed `.xpi` in this release: signing was not requested."
           }
-          gh release create $TAG @assets @signed --title "Ritsu extension $TAG" --notes ($notes -join "`n")
+          $title = "Ritsu extension $TAG"
+          $body = $notes -join "`n"
+          # A release for this tag may exist already: from an earlier run, or
+          # from a rehearsal that did not sign. Then the files are added to it.
+          if (gh release view $TAG 2>$null) {
+            gh release upload $TAG @assets @signed --clobber
+          } else {
+            gh release create $TAG @assets @signed --title $title --notes $body
+          }

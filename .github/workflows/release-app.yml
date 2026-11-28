@@ -67,7 +67,10 @@ jobs:
         run: |
           $installer = (Get-ChildItem target/release/bundle/nsis -Filter *.exe | Select-Object -First 1).FullName
           if (-not $installer) { throw "No installer was produced" }
-          gh release create $TAG $installer `
-            --title "Ritsu $TAG" `
-            --generate-notes `
-            --notes "The installer is not code-signed, so Windows SmartScreen asks for confirmation the first time it runs."
+          $notes = "The installer is not code-signed, so Windows SmartScreen asks for confirmation the first time it runs."
+          # A release for this tag may exist already, from an earlier run: then the file replaces the old one.
+          if (gh release view $TAG 2>$null) {
+            gh release upload $TAG $installer --clobber
+          } else {
+            gh release create $TAG $installer --title "Ritsu $TAG" --generate-notes --notes $notes
+          }
