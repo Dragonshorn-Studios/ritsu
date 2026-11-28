@@ -1,0 +1,75 @@
+/*
+ * The window itself is transparent so that the Windows material (Mica) shows
+ * through. Everything drawn on top of it uses the variables below, which are
+ * WinUI's layer colors over that material.
+ */
+:root {
+  color-scheme: light;
+  --layer: rgba(255, 255, 255, 0.5);
+  --card: rgba(255, 255, 255, 0.7);
+  --stroke: rgba(0, 0, 0, 0.06);
+  --caption-hover: rgba(0, 0, 0, 0.06);
+  --text-secondary: rgba(0, 0, 0, 0.62);
+  /* Popups and toasts need an opaque surface of their own. */
+  --flyout: #f9f9f9;
+  --window: #f3f3f3;
+}
+
+:root[data-mode='dark'] {
+  color-scheme: dark;
+  --layer: rgba(255, 255, 255, 0.05);
+  --card: rgba(255, 255, 255, 0.07);
+  --stroke: rgba(255, 255, 255, 0.07);
+  --caption-hover: rgba(255, 255, 255, 0.06);
+  --text-secondary: rgba(255, 255, 255, 0.62);
+  --flyout: #2b2b2b;
+  --window: #202020;
+}
+
+/* Without a material to show through, the window paints a plain color. */
+:root[data-backdrop='none'] body {
+  background: var(--window);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: transparent;
+  font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+img {
+  -webkit-user-drag: none;
+}
+
+/* Windows 11 style scrollbars: a slim thumb that fades in on hover. */
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.45);
+  background-clip: padding-box;
+  border: 4px solid transparent;
+  border-radius: 8px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.75);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+}

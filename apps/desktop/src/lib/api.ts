@@ -1,0 +1,79 @@
+/** Typed calls into the app's Rust half. */
+
+import { invoke } from '@tauri-apps/api/core';
+import type { EnqueueItem, Job, PlaylistEntry, ProbeResult, TrackMeta } from '@ritsu/protocol';
+
+import type {
+  AlbumDetail,
+  AlbumEdit,
+  AlbumPatch,
+  CoverSource,
+  CoverTarget,
+  EngineStatus,
+  LibraryTree,
+  RegistrationStatus,
+  Rewritten,
+  Settings,
+  Snapshot,
+  ThemeMode,
+} from './types';
+
+export type JobList = 'active' | 'finished';
+
+/** A failed call rejects with the Rust error, serialized. */
+export interface RitsuError {
+  code: string;
+  message: string;
+}
+
+/** The user-facing message of anything a call threw. */
+export function messageOf(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'message' in error) {
+    const { message } = error as { message?: unknown };
+    if (typeof message === 'string' && message.trim()) {
+      return message;
+    }
+  }
+  return String(error);
+}
+
+export const api = {
+  snapshot: () => invoke<Snapshot>('get_snapshot'),
+
+  probe: (url: string) => invoke<ProbeResult>('probe', { url }),
+  enqueue: (items: EnqueueItem[]) => invoke<Job[]>('enqueue', { items }),
+  enqueuePlaylist: (title: string, entries: PlaylistEntry[]) =>
+    invoke<Job[]>('enqueue_playlist', { title, entries }),
+
+  listJobs: (filter: JobList, limit = 100) => invoke<Job[]>('list_jobs', { filter, limit }),
+  cancelJob: (id: number) => invoke<Job>('cancel_job', { id }),
+  retryJob: (id: number) => invoke<Job>('retry_job', { id }),
+  removeJob: (id: number, deleteFile: boolean) => invoke<void>('remove_job', { id, deleteFile }),
+  clearHistory: () => invoke<number>('clear_history'),
+
+  saveSettings: (settings: Settings) => invoke<Settings>('save_settings', { settings }),
+  setThemeMode: (mode: ThemeMode) => invoke<void>('set_theme_mode', { mode }),
+
+  engineStatus: () => invoke<EngineStatus>('get_engine_status'),
+  engineInstall: (kind: 'ytdlp' | 'ffmpeg') => invoke<void>('engine_install', { kind }),
+  engineCheckUpdates: () => invoke<string | null>('engine_check_updates'),
+
+  libraryScan: () => invoke<LibraryTree>('library_scan'),
+  libraryAlbum: (path: string) => invoke<AlbumDetail>('library_album', { path }),
+  /** The front cover of one file as a `data:` URL, or `null`. */
+  libraryCover: (path: string) => invoke<string | null>('library_cover', { path }),
+  libraryWriteTags: (path: string, meta: TrackMeta) =>
+    invoke<Rewritten>('library_write_tags', { path, meta }),
+  /** Sets or removes a cover; returns how many files were changed. */
+  librarySetCover: (target: CoverTarget, source: CoverSource) =>
+    invoke<number>('library_set_cover', { target, source }),
+  libraryEditAlbum: (path: string, patch: AlbumPatch) =>
+    invoke<AlbumEdit>('library_edit_album', { path, patch }),
+  openFile: (path: string) => invoke<void>('open_file', { path }),
+  revealFile: (path: string) => invoke<void>('reveal_file', { path }),
+  openLibraryFolder: () => invoke<void>('open_library_folder'),
+
+  registration: () => invoke<RegistrationStatus>('get_registration'),
+  registerBrowser: () => invoke<RegistrationStatus>('register_browser'),
+  unregisterBrowser: () => invoke<void>('unregister_browser'),
+};

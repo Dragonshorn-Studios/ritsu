@@ -1,0 +1,242 @@
+//! The commands the window can invoke. Each one is a thin wrapper: the work
+//! happens in `ritsu_core::service`, on a blocking thread, so that the
+//! window stays responsive while a download or a lookup is under way.
+
+use std::sync::Arc;
+
+use ritsu_core::config::Settings;
+use ritsu_core::covers::{CoverSource, CoverTarget};
+use ritsu_core::db::JobFilter;
+use ritsu_core::engine::{EngineKind, EngineStatus};
+use ritsu_core::error::{Error, Result};
+use ritsu_core::library::{AlbumDetail, AlbumPatch, LibraryTree, Rewritten};
+use ritsu_core::model::{EnqueueItem, Job, JobSource, PlaylistEntry, ProbeResult, TrackMeta};
+use ritsu_core::registration::RegistrationStatus;
+use ritsu_core::service::{AlbumEdit, Service, Snapshot};
+use tauri::{Theme, WebviewWindow};
+
+type Core<'a> = tauri::State<'a, Arc<Service>>;
+
+/// Runs blocking core work off the window's thread.
+async fn blocking<T: Send + 'static>(
+    service: &Arc<Service>,
+    work: impl FnOnce(&Service) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let service = Arc::clone(service);
+    tauri::async_runtime::spawn_blocking(move || work(&service))
+        .await
+        .map_err(|error| Error::internal(format!("A background task failed abruptly: {error}")))?
+}
+
+fn parse_job_filter(filter: &str) -> Result<JobFilter> {
+    match filter {
+        "active" => Ok(JobFilter::Active),
+        "finished" => Ok(JobFilter::Finished),
+        other => Err(Error::invalid_request(format!(
+            "\"{other}\" is not a job list (use \"active\" or \"finished\")."
+        ))),
+    }
+}
+
+fn parse_engine_kind(kind: &str) -> Result<EngineKind> {
+    serde_json::from_value::<EngineKind>(serde_json::Value::String(kind.to_string()))
+        .map_err(|_| Error::invalid_request("\"ytdlp\" or \"ffmpeg\" expected."))
+}
+
+#[tauri::command]
+pub async fn get_snapshot(service: Core<'_>) -> Result<Snapshot> {
+    blocking(service.inner(), |service| service.snapshot()).await
+}
+
+#[tauri::command]
+pub async fn probe(url: String, service: Core<'_>) -> Result<ProbeResult> {
+    blocking(service.inner(), move |service| service.probe(&url)).await
+}
+
+#[tauri::command]
+pub async fn enqueue(items: Vec<EnqueueItem>, service: Core<'_>) -> Result<Vec<Job>> {
+    blocking(service.inner(), move |service| {
+        service.enqueue(&items, JobSource::App)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn enqueue_playlist(
+    title: String,
+    entries: Vec<PlaylistEntry>,
+    service: Core<'_>,
+) -> Result<Vec<Job>> {
+    blocking(service.inner(), move |service| {
+        service.enqueue_playlist(&title, &entries, JobSource::App)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_jobs(filter: String, limit: Option<u32>, service: Core<'_>) -> Result<Vec<Job>> {
+    let filter = parse_job_filter(&filter)?;
+    let limit = limit.unwrap_or(100).clamp(1, 500) as usize;
+    blocking(service.inner(), move |service| service.jobs(filter, limit)).await
+}
+
+#[tauri::command]
+pub async fn cancel_job(id: i64, service: Core<'_>) -> Result<Job> {
+    blocking(service.inner(), move |service| service.cancel(id)).await
+}
+
+#[tauri::command]
+pub async fn retry_job(id: i64, service: Core<'_>) -> Result<Job> {
+    blocking(service.inner(), move |service| service.retry(id)).await
+}
+
+#[tauri::command]
+pub async fn remove_job(id: i64, delete_file: bool, service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), move |service| {
+        service.remove(id, delete_file)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_history(service: Core<'_>) -> Result<usize> {
+    blocking(service.inner(), |service| service.clear_history()).await
+}
+
+#[tauri::command]
+pub async fn get_settings(service: Core<'_>) -> Result<Settings> {
+    blocking(service.inner(), |service| Ok(service.settings())).await
+}
+
+#[tauri::command]
+pub async fn save_settings(settings: Settings, service: Core<'_>) -> Result<Settings> {
+    blocking(service.inner(), move |service| {
+        service.save_settings(settings)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_engine_status(service: Core<'_>) -> Result<EngineStatus> {
+    blocking(service.inner(), |service| Ok(service.engine_status())).await
+}
+
+/// Starts an install or update in the background; progress arrives as
+/// `engine://progress` events.
+#[tauri::command]
+pub async fn engine_install(kind: String, service: Core<'_>) -> Result<()> {
+    let kind = parse_engine_kind(&kind)?;
+    blocking(service.inner(), move |service| service.engine_install(kind)).await
+}
+
+#[tauri::command]
+pub async fn engine_check_updates(service: Core<'_>) -> Result<Option<String>> {
+    blocking(service.inner(), |service| service.engine_check_updates()).await
+}
+
+#[tauri::command]
+pub async fn library_scan(service: Core<'_>) -> Result<LibraryTree> {
+    blocking(service.inner(), |service| service.library_scan()).await
+}
+
+#[tauri::command]
+pub async fn library_album(path: String, service: Core<'_>) -> Result<AlbumDetail> {
+    blocking(service.inner(), move |service| service.library_album(&path)).await
+}
+
+#[tauri::command]
+pub async fn library_cover(path: String, service: Core<'_>) -> Result<Option<String>> {
+    blocking(service.inner(), move |service| service.library_cover(&path)).await
+}
+
+#[tauri::command]
+pub async fn library_set_cover(
+    target: CoverTarget,
+    source: CoverSource,
+    service: Core<'_>,
+) -> Result<usize> {
+    blocking(service.inner(), move |service| {
+        service.library_set_cover(&target, &source)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn library_edit_album(
+    path: String,
+    patch: AlbumPatch,
+    service: Core<'_>,
+) -> Result<AlbumEdit> {
+    blocking(service.inner(), move |service| {
+        service.library_edit_album(&path, &patch)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn library_write_tags(
+    path: String,
+    meta: TrackMeta,
+    service: Core<'_>,
+) -> Result<Rewritten> {
+    blocking(service.inner(), move |service| {
+        service.library_write_tags(&path, &meta)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_file(path: String, service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), move |service| service.open_file(&path)).await
+}
+
+#[tauri::command]
+pub async fn reveal_file(path: String, service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), move |service| service.reveal_file(&path)).await
+}
+
+#[tauri::command]
+pub async fn open_library_folder(service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), |service| service.open_library_folder()).await
+}
+
+#[tauri::command]
+pub async fn get_registration(service: Core<'_>) -> Result<RegistrationStatus> {
+    blocking(service.inner(), |service| Ok(service.registration_status())).await
+}
+
+#[tauri::command]
+pub async fn register_browser(service: Core<'_>) -> Result<RegistrationStatus> {
+    blocking(service.inner(), |service| {
+        service.register_browser_integration()
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unregister_browser(service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), |service| {
+        service.unregister_browser_integration()
+    })
+    .await
+}
+
+/// Applies a theme choice to the webview and keeps the backdrop in step with
+/// it. Runs on the window's thread because that is where the window lives.
+#[tauri::command]
+pub fn set_theme_mode(mode: String, window: WebviewWindow) -> Result<()> {
+    let theme = match mode.as_str() {
+        "system" => None,
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        other => {
+            return Err(Error::invalid_request(format!(
+                "\"{other}\" is not a theme (use \"system\", \"light\" or \"dark\")."
+            )))
+        }
+    };
+    window
+        .set_theme(theme)
+        .map_err(|error| Error::internal(format!("Could not apply the theme: {error}")))?;
+    crate::app::apply_backdrop(&window, theme)
+}
