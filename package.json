@@ -16,14 +16,17 @@
     "build": "npm run build -w @ritsu/desktop && npm run build -w @ritsu/extension",
     "build:app": "npm run msvc -- npm run tauri -w @ritsu/desktop -- build --bundles nsis",
     "build:extension": "npm run build -w @ritsu/extension",
+    "build:signed": "node scripts/build-signed.mjs",
     "dev": "npm run msvc -- npm run tauri -w @ritsu/desktop -- dev",
     "gen-dev-key": "node scripts/gen-dev-key.mjs",
+    "gen:updater-key": "node scripts/gen-updater-key.mjs",
     "icons": "node scripts/gen-icons.mjs",
     "msvc": "node scripts/msvc.mjs",
     "tauri": "npm run tauri -w @ritsu/desktop",
     "test": "vitest run",
     "test:rust": "npm run msvc -- cargo test --workspace",
-    "typecheck": "npm run typecheck -w @ritsu/desktop && npm run typecheck -w @ritsu/extension"
+    "typecheck": "npm run typecheck -w @ritsu/desktop && npm run typecheck -w @ritsu/extension",
+    "version": "node scripts/bump-version.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

@@ -141,8 +141,10 @@ jobs:
           $body = $notes -join "`n"
           # A release for this tag may exist already: from an earlier run, or
           # from a rehearsal that did not sign. Then the files are added to it.
+          # It is never the repository's "Latest" release: that stays with the
+          # app, whose releases carry the update manifest.
           if (gh release view $env:TAG 2>$null) {
             gh release upload $env:TAG @assets @signed --clobber
           } else {
-            gh release create $env:TAG @assets @signed --title $title --notes $body
+            gh release create $env:TAG @assets @signed --title $title --notes $body --latest=false
           }
