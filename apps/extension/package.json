@@ -1,6 +1,7 @@
 {
   "name": "@ritsu/extension",
   "private": true,
+  "license": "MIT",
   "version": "0.1.0",
   "description": "Ritsu browser extension: sends YouTube pages to the Ritsu desktop app",
   "type": "module",
