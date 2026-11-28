@@ -13,6 +13,7 @@
 
 mod app;
 mod commands;
+mod updater;
 
 use std::ffi::OsString;
 

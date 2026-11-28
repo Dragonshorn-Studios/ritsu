@@ -1,25 +1,44 @@
 name: Release app
 
-# Builds the Windows installer and publishes it as a GitHub release.
+# Builds the Windows installer, signs it for the app's updater, and publishes
+# both as a GitHub release. The signature is made with a key of the app's own
+# (scripts/gen-updater-key.mjs), separate from Windows code signing, which is
+# not set up.
 #
-# Push a tag named after the app's version to release:
+#   Push a tag named after the app's version to release it:
 #
-#   app-v0.1.0
+#     app-v0.1.0
+#
+#   Or run it by hand with "Run workflow". Without "Publish" checked, the run
+#   only attaches the installer, its signature and the update manifest to
+#   itself: a rehearsal of a release that publishes nothing.
+#
+# Installed copies of Ritsu look for updates at a fixed address, the
+# latest.json of one particular release (scripts/release-manifest.mjs says
+# which tag). Every release puts its manifest there too, unless it is older
+# than the one there: running an old release again then repairs that release's
+# own files, and turns nothing back.
 on:
   push:
     tags: ['app-v*']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a GitHub release. Off: build and sign only, and attach the files to this run."
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+# Never two releases at once: they would overwrite each other's manifest.
 concurrency:
   group: release-app
   cancel-in-progress: false
 
 jobs:
   release:
-    name: Build and publish the installer
+    name: Build, sign and publish the installer
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -38,6 +57,18 @@ jobs:
             .
               target
 
+      # Before the slow build: an installer that could not be signed could
+      # never update anyone, so there is no point in building it.
+      - name: Check the signing key
+        shell: pwsh
+        env:
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:UPDATER_KEY -or -not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+            throw "The repository secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD are missing. The README says how they are made."
+          }
+
       - run: npm ci
 
       # The tag is the version, so the three places it is written must agree.
@@ -55,22 +86,73 @@ jobs:
           $tag = if ("${{ github.event_name }}" -eq "push") { "${{ github.ref_name }}" } else { $expected }
           if ($tag -ne $expected) { throw "This tag ($tag) does not match the app's version ($expected). Bump the version first." }
           "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$tauri" >> $env:GITHUB_OUTPUT
 
       - name: Build the installer
         run: npm run tauri -w @ritsu/desktop -- build --bundles nsis
 
+      # The only step that gets to see the key. The build above runs a great
+      # deal of third-party code; here only the Tauri signer does, and it takes
+      # the key from a file that is gone when the step is over. The signature
+      # is bound to the version, which is what lets the app refuse a manifest
+      # that pairs a new version number with an old installer.
+      #
+      # The key arrives under a name of its own on purpose: the signer reads
+      # the variable TAURI_SIGNING_PRIVATE_KEY as its --private-key argument,
+      # which cannot be combined with --private-key-path.
+      - name: Sign the installer
+        id: installer
+        shell: pwsh
+        env:
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # By its version, so that an installer another build left in the folder is never signed for this one.
+          $installer = (Get-ChildItem target/release/bundle/nsis -Filter "*_$($env:VERSION)_*-setup.exe" | Select-Object -First 1).FullName
+          if (-not $installer) { throw "No installer of version $env:VERSION was produced" }
+          "path=$installer" >> $env:GITHUB_OUTPUT
+          $keyFile = Join-Path $env:RUNNER_TEMP "ritsu-updater.key"
+          [IO.File]::WriteAllText($keyFile, $env:UPDATER_KEY)
+          try {
+            # The one place that signs; `npm run build:signed` comes here too.
+            node scripts/sign-installer.mjs --key-file $keyFile --version $env:VERSION --installer $installer
+            if ($LASTEXITCODE -ne 0) { throw "The installer could not be signed." }
+          } finally {
+            Remove-Item $keyFile -ErrorAction SilentlyContinue
+          }
+
+      - name: Write the update manifest
+        shell: pwsh
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
+        run: |
+          node scripts/release-manifest.mjs write --installer $env:INSTALLER --tag $env:TAG --repo $env:REPOSITORY --out target/release/latest.json
+          if ($LASTEXITCODE -ne 0) { throw "The update manifest could not be written. Is the installer's signature (.sig) next to it?" }
+
+      - name: Keep the files of this run
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.exe.sig
+            target/release/latest.json
+          if-no-files-found: error
+
+      # A tag push always publishes. A manual run only when asked to. What
+      # publishing means, and how an older release leaves the shared manifest
+      # alone, is in the script; scripts/publish-release.test.ts runs it.
       - name: Publish
+        if: github.event_name == 'push' || inputs.publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
         run: |
-          $installer = (Get-ChildItem target/release/bundle/nsis -Filter *.exe | Select-Object -First 1).FullName
-          if (-not $installer) { throw "No installer was produced" }
           $notes = "The installer is not code-signed, so Windows SmartScreen asks for confirmation the first time it runs."
-          # A release for this tag may exist already, from an earlier run: then the file replaces the old one.
-          if (gh release view $env:TAG 2>$null) {
-            gh release upload $env:TAG $installer --clobber
-          } else {
-            gh release create $env:TAG $installer --title "Ritsu $env:TAG" --generate-notes --notes $notes
-          }
+          ./scripts/publish-release.ps1 -Kind app -Tag $env:TAG -Repository $env:REPOSITORY -Manifest target/release/latest.json -Assets $env:INSTALLER, "$($env:INSTALLER).sig" -Title "Ritsu $env:TAG" -Notes $notes -GenerateNotes

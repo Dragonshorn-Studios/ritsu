@@ -46,7 +46,11 @@ whose ids the app has allowed.
 ### The app
 
 Run the installer from the releases. It is not code-signed, so Windows
-SmartScreen asks for confirmation the first time.
+SmartScreen asks for confirmation the first time. It installs for the current
+user only, into `%LOCALAPPDATA%\Ritsu`, without asking for an administrator.
+The engine Ritsu downloads and its logs live in that folder too; the settings
+and the queue are in `%APPDATA%\Ritsu`. Uninstalling removes the first, not
+the second.
 
 On first start, choose a music folder and let Ritsu fetch its engine: yt-dlp
 (about 23 MB) and ffmpeg (about 80 MB), from their official releases, with
@@ -56,6 +60,15 @@ on the `PATH` are used as well.
 Finished files land in the music folder according to the layout in Settings,
 by default `{artist}/{album}/{track} - {title}`. Tracks without an album go
 straight under the artist.
+
+### Updates
+
+A few seconds after it starts, Ritsu looks for a newer version. When there is
+one, Settings gets a dot, and its About section offers "Download and install".
+Nothing is downloaded before that. The installer that comes down is checked
+against a signature first, then replaces the app and starts the new version;
+a progress bar shows while it installs. The look can be turned off in the
+same place.
 
 ### The extension
 
@@ -74,6 +87,15 @@ The app registers itself with both browsers on every start (the registry
 entries under `HKEY_CURRENT_USER` only; no administrator rights needed), so
 the extension works after the app has run once. If the app is not running
 when the extension needs it, the browser-launched host starts it.
+
+**Updates.** The browser updates an extension on its own; Ritsu has no hand
+in it. A copy installed from the Chrome Web Store follows the store. A copy
+of the Firefox build installed from the signed `.xpi` keeps itself up to
+date through an update manifest that every signed release publishes: the
+add-on says where, and Firefox looks there about once a day. A copy loaded
+unpacked never updates; build it again. The Chrome build reaches people only
+through the Web Store, and uploading there is not part of the release yet
+(issue #6).
 
 ### Covers and MediaMonkey
 
@@ -109,6 +131,7 @@ npm test                 # TypeScript tests
 npm run test:rust        # Rust tests
 npm run build:extension  # apps/extension/dist/{chrome,chrome-dev,firefox} + zips
 npm run build:app        # the installer, under target/release/bundle/nsis
+npm run build:signed     # the same, signed for the updater; needs npm run gen:updater-key once
 ```
 
 Two other things come in handy:
@@ -133,20 +156,89 @@ apart unnoticed.
 
 ## Releasing
 
-Versions live in `apps/desktop/src-tauri/tauri.conf.json`,
-`apps/desktop/src-tauri/Cargo.toml` and `apps/desktop/package.json` for the
-app (all three must agree), and in `apps/extension/package.json` for the
-extension.
+The app and the extension have versions of their own and are released on
+their own. Both releases are made the same way: set the version, get it onto
+`main`, push a tag.
 
-| Tag | What it publishes |
-|---|---|
-| `app-v0.1.0` | The installer, as a GitHub release |
-| `ext-v0.1.0` | The extension zips and the Firefox build signed by Mozilla |
+### The app
 
-Pushing a tag builds and publishes. Either workflow can also be run by hand
-from the Actions tab; "Release extension" only signs when asked to, because
-Mozilla signs each version of an add-on exactly once, so the pipeline can be
-rehearsed without spending a version.
+1. Set the version. One command changes every file that holds it:
+
+   ```sh
+   npm run bump -- app 0.1.1
+   ```
+
+   It prints the tag that belongs to the version. A version is three numbers
+   with an optional pre-release, such as `1.0.0-beta.1`. Build metadata after
+   a plus is refused, because a release tag cannot carry it.
+2. Commit, open a pull request, and wait until it is merged and CI is green.
+3. Tag the commit on `main` and push the tag:
+
+   ```sh
+   git switch main && git pull
+   git tag app-v0.1.1
+   git push origin app-v0.1.1
+   ```
+
+"Release app" then builds the installer on Windows, signs it, writes the
+update manifest, and publishes all three as the release `app-v0.1.1`. Every
+installed copy of Ritsu finds it the next time it starts.
+
+The same workflow can be run by hand from the Actions tab. Without "Publish"
+checked, it only attaches the installer, its signature and the manifest to the
+run: a way to try a release without publishing one.
+
+### The extension
+
+1. Set the version: `npm run bump -- extension 0.1.1`
+2. Commit, open a pull request, and wait until it is merged.
+3. Tag and push: `git tag ext-v0.1.1 && git push origin ext-v0.1.1`
+
+"Release extension" builds the three zips, has the Firefox build signed by
+Mozilla, and publishes them as the release `ext-v0.1.1`. A signed release
+also publishes an update manifest, `updates.json`, in a release of its own
+named `ext-latest`: that is the address the add-on carries, where Firefox
+looks for a newer version. Do not delete it. As with the app, only a newer
+version moves it.
+
+Mozilla signs each version of an add-on exactly once. A tag push signs
+without asking; a run started by hand signs only when "sign" is checked, so
+the pipeline can be rehearsed without spending a version. When signing fails
+because that version exists already, Ritsu needs the next version number: a
+signed version cannot be signed again, even if its release here was deleted.
+
+### How the updater finds a release
+
+Installed copies of Ritsu read one address: the `latest.json` of the release
+tagged `app-latest`. Every release of the app puts its manifest there as well
+as into its own release, so that releasing the extension in between never
+hides it. That is all the release `app-latest` is for. Do not delete it; the
+next release would bring it back.
+
+Only a newer release moves it. Running the workflow again for an older release
+replaces that release's own files and stops there, so repairing an old release
+never turns the shared manifest back. A pre-release, such as `1.0.0-beta.1`,
+is published as a pre-release and offered to nobody: installed copies are
+shown plain releases only, so a pre-release is for those who get it by hand.
+
+Each installer is signed with a key of Ritsu's own. The private key and its
+password are the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; the public key is in
+`apps/desktop/src-tauri/tauri.conf.json`. An update is accepted only when that
+public key verifies the signature, and the signature carries the version the
+manifest announces. So nobody who could tamper with the manifest can push an
+update that was not built from a release here, nor an older one.
+
+**Keep a backup of `.secrets/updater.key` and `.secrets/updater.key.password`
+outside this machine.** Without them, no later version can be made that
+existing installs accept; each would have to be updated by running its
+installer. `npm run gen:updater-key` makes a new pair, and refuses to replace
+one that exists. `npm run build:signed` builds a signed installer by hand.
+
+These signatures are for the updater only. The installer itself is not
+code-signed for Windows, so SmartScreen still asks the first time it runs.
+
+### Signing for Firefox
 
 Signing needs the credentials from
 [addons.mozilla.org](https://addons.mozilla.org/developers/addon/api/key).
@@ -181,6 +273,12 @@ except the buttons on the right; a double-click maximizes.
 that it registers itself, then reopen the popup. If it still fails, this
 copy of the extension has an id the app does not know: its id is shown in
 the message, and belongs in Settings → Browser extension.
+
+**An update is not found, or stops with "Could not update Ritsu".** Settings →
+About says what went wrong. Most often the manifest could not be fetched:
+there is no connection, or the release `app-latest` is missing (the next
+release of the app brings it back). A development build is never updated;
+those have to be installed from a release by hand.
 
 ## License
 

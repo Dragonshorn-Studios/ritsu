@@ -1,0 +1,160 @@
+# Publishes a release, for "Release app" and for "Release extension".
+#
+#   ./scripts/publish-release.ps1 -Kind app -Tag app-v0.1.1 -Repository owner/name `
+#     -Manifest latest.json -Assets installer.exe,installer.exe.sig -Title "Ritsu app-v0.1.1" `
+#     -Notes "..." -GenerateNotes
+#   ./scripts/publish-release.ps1 -Kind extension -Tag ext-v0.1.1 -Repository owner/name `
+#     -Assets a.zip,b.zip,c.xpi [-Manifest updates.json] -Title "..." -Notes "..."
+#
+# A release has two homes. The release of its tag holds all of its files. A
+# release with a fixed tag holds only the manifest that installed copies read:
+# latest.json for the app, updates.json for the Firefox extension. That
+# manifest, and with it the "Latest" mark, only moves on. A run for a release
+# older than the published one repairs that release's own files and leaves
+# the shared manifest alone.
+#
+# Without -Manifest, only the release of the tag is published: that is an
+# extension release without a signed build in it.
+#
+# Reading the published manifest and then replacing it is not one step. That
+# is safe only because no two releases of a kind run at once: both workflows
+# hold a concurrency group of their own. Run it from anywhere else, and two
+# releases could each decide the other is the older one.
+#
+# gh is read by its exit code, never by whether it printed anything. In a
+# PowerShell condition a command that prints nothing reads as false even when
+# it succeeded, which is how a guard written that way quietly stops guarding.
+# scripts/publish-release.test.ts runs this script against a stand-in for gh.
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('app', 'extension')]
+    [string] $Kind,
+
+    [Parameter(Mandatory = $true)]
+    [string] $Tag,
+
+    [Parameter(Mandatory = $true)]
+    [string] $Repository,
+
+    # The new shared manifest, relative to the repository. Empty for none.
+    [string] $Manifest = '',
+
+    # The other files of the release of the tag.
+    [string[]] $Assets = @(),
+
+    [string] $Title = '',
+    [string] $Notes = '',
+    [switch] $GenerateNotes
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# The script that knows the shared manifest of this kind: how to name the
+# release that holds it, and whether one manifest may replace another.
+$manifestScript = if ($Kind -eq 'app') { 'scripts/release-manifest.mjs' } else { 'scripts/extension-updates.mjs' }
+$published = ''
+$older = $false
+
+function Test-Release {
+    # Whether a release with that tag exists.
+    param([string] $ReleaseTag)
+    & gh release view $ReleaseTag *> $null
+    return $LASTEXITCODE -eq 0
+}
+
+function Invoke-Gh {
+    # Runs gh, and stops the release when it fails.
+    param([string[]] $Arguments)
+    & gh @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "gh $($Arguments[0]) $($Arguments[1]) failed with exit code $LASTEXITCODE."
+    }
+}
+
+# Nothing is published with a file missing, and nothing is published at all
+# with the wrong version of a manifest, so all of it is looked at first.
+$files = @($Assets | Where-Object { $_ }) + @($Manifest | Where-Object { $_ })
+foreach ($file in $files) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "There is no file `"$file`" to publish."
+    }
+}
+$sharedTag = ([string](& node $manifestScript tag)).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $sharedTag) {
+    throw "Could not learn which release holds the shared manifest."
+}
+# A pre-release, such as 1.0.0-beta.1, is for those who go and get it. It is
+# published as a pre-release, is never "Latest", and does not replace the
+# shared manifest: installed copies read that, and they are not offered
+# anything but a plain release.
+$preRelease = $Tag -match '^(app|ext)-v\d+\.\d+\.\d+-'
+$sharedExists = $false
+if ($Manifest -and -not $preRelease) {
+    $sharedExists = Test-Release $sharedTag
+}
+if ($Manifest -and $sharedExists) {
+    # "There is no published manifest yet" and "it could not be fetched" are
+    # not the same thing. The first lets this release say what is newest; the
+    # second has to stop it, or a failed download would let an older release
+    # through as though it were the first.
+    $published = Join-Path ([IO.Path]::GetTempPath()) "ritsu-published-$Kind.json"
+    Remove-Item -LiteralPath $published -ErrorAction SilentlyContinue
+    & gh release download $sharedTag --pattern (Split-Path -Leaf $Manifest) --output $published *> $null
+    if (-not ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $published))) {
+        throw "The release $sharedTag exists, but its manifest could not be fetched. Nothing is published until that is seen to."
+    }
+    & node $manifestScript compare --published $published --candidate $Manifest
+    if ($LASTEXITCODE -eq 3) {
+        $older = $true
+    } elseif ($LASTEXITCODE -ne 0) {
+        throw "The new manifest could not be compared with the published one."
+    }
+}
+
+# 1. The release of the tag, with all of its files. It may exist already,
+#    from an earlier run: then the files replace the old ones. It is never
+#    marked "Latest" before the comparison above has had its say.
+if (Test-Release $Tag) {
+    if ($files.Count -gt 0) {
+        Invoke-Gh (@('release', 'upload', $Tag) + $files + @('--clobber'))
+    }
+} else {
+    $create = @('release', 'create', $Tag) + $files + @('--title', $Title, '--notes', $Notes, '--latest=false')
+    if ($preRelease) {
+        $create += '--prerelease'
+    }
+    if ($GenerateNotes) {
+        $create += '--generate-notes'
+    }
+    Invoke-Gh $create
+}
+
+# 2. The shared manifest, at the address installed copies read. Only forward,
+#    and only for a plain release.
+if (-not $Manifest -or $preRelease) {
+    if ($Manifest) {
+        Write-Host "$Tag is a pre-release: published as one, and offered to nobody through the shared manifest."
+    }
+    return
+}
+if ($older) {
+    Write-Host "$Tag is older than the published release. The shared manifest stays where it is."
+    return
+}
+if ($Kind -eq 'app') {
+    Invoke-Gh @('release', 'edit', $Tag, '--latest')
+}
+if ($sharedExists) {
+    Invoke-Gh @('release', 'upload', $sharedTag, $Manifest, '--clobber')
+} else {
+    $shared = @{
+        app       = @('Ritsu updates', 'This is not a release to download. It only holds latest.json, which tells installed copies of Ritsu which version is the newest; those are the releases named app-v*.')
+        extension = @('Ritsu extension updates', 'This is not a release to download. It only holds updates.json, which tells Firefox where the newest version of the Ritsu extension is; those are the releases named ext-v*.')
+    }[$Kind]
+    Invoke-Gh (@('release', 'create', $sharedTag, $Manifest, '--title', $shared[0], '--notes', $shared[1], '--prerelease', '--latest=false'))
+}
+# Only when there was a published manifest to fetch.
+if ($published) {
+    Remove-Item -LiteralPath $published -ErrorAction SilentlyContinue
+}

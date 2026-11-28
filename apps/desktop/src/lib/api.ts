@@ -16,6 +16,7 @@ import type {
   Settings,
   Snapshot,
   ThemeMode,
+  UpdateInfo,
 } from './types';
 
 export type JobList = 'active' | 'finished';
@@ -76,4 +77,13 @@ export const api = {
   registration: () => invoke<RegistrationStatus>('get_registration'),
   registerBrowser: () => invoke<RegistrationStatus>('register_browser'),
   unregisterBrowser: () => invoke<void>('unregister_browser'),
+
+  /** The newest release of Ritsu, when one is newer than this app. */
+  updateCheck: () => invoke<UpdateInfo | null>('update_check'),
+  /**
+   * Downloads that release, checks its signature and runs the installer,
+   * reporting `update://progress` events. On Windows the installer then
+   * replaces the app and starts the new version, so the window goes away.
+   */
+  updateInstall: () => invoke<void>('update_install'),
 };

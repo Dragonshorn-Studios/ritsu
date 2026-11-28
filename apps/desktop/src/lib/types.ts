@@ -21,6 +21,23 @@ export interface Settings {
   autoRegisterHost: boolean;
   /** Also keep each album's cover as `cover.jpg` in its folder. */
   saveAlbumArtFile: boolean;
+  /** Look for a newer version of Ritsu shortly after the app starts. */
+  checkForUpdates: boolean;
+}
+
+/** A newer release of the app, as the update manifest describes it. */
+export interface UpdateInfo {
+  version: string;
+  /** The day the release was published, as `YYYY-MM-DD`, when it says so. */
+  date: string | null;
+  notes: string | null;
+}
+
+/** How far the download of an update has got. */
+export interface UpdateProgress {
+  received: number;
+  /** `null` until the server has told the size; the event for a complete download always has it. */
+  total: number | null;
 }
 
 export type EngineKind = 'ytdlp' | 'ffmpeg';

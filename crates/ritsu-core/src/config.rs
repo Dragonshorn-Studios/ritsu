@@ -72,6 +72,9 @@ pub struct Settings {
     /// Also save each album's cover as `cover.jpg` in its folder, for
     /// players and Windows Explorer folder pictures.
     pub save_album_art_file: bool,
+    /// Look for a newer version of Ritsu shortly after the app starts.
+    /// Nothing is downloaded until the user asks for it.
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -86,6 +89,7 @@ impl Default for Settings {
             chrome_extension_ids: Vec::new(),
             auto_register_host: true,
             save_album_art_file: false,
+            check_for_updates: true,
         }
     }
 }
@@ -177,6 +181,21 @@ mod tests {
         assert_eq!(back, settings);
         assert!(text.contains("\"layoutTemplate\""));
         assert!(text.contains("\"audioQuality\":\"vbr0\""));
+    }
+
+    #[test]
+    fn the_update_look_is_saved_under_the_name_the_window_uses() {
+        // The window sends "checkForUpdates". Under another name the setting
+        // would be refused, or quietly back at its default, and the switch in
+        // Settings would say one thing while the app does another.
+        let text = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(text.contains("\"checkForUpdates\":true"));
+
+        // A config saved before the setting existed still loads.
+        let mut older = serde_json::to_value(Settings::default()).unwrap();
+        older.as_object_mut().unwrap().remove("checkForUpdates");
+        let back: Settings = serde_json::from_value(older).unwrap();
+        assert!(back.check_for_updates);
     }
 
     #[test]
