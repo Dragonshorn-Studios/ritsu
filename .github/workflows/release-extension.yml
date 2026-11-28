@@ -1,0 +1,136 @@
+name: Release extension
+
+# Builds the extension for all targets and publishes the zips as a GitHub
+# release. The Firefox build is additionally signed by Mozilla, which is what
+# lets Firefox install it permanently.
+#
+#   Push a tag named after the extension's version to release it:
+#
+#     ext-v0.1.0
+#
+#   Or run it by hand with "Run workflow", where signing is opt-in, so the
+#   pipeline can be rehearsed without spending a version number: Mozilla
+#   signs each version of an add-on exactly once.
+#
+# The AMO credentials live in the `amo-signing` environment (repository
+# Settings > Environments), so that signing never happens from a pull request
+# and can be made to wait for a review.
+on:
+  push:
+    tags: ['ext-v*']
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Sign the Firefox build with the AMO credentials
+        type: boolean
+        default: false
+      channel:
+        description: AMO channel. "listed" also publishes the add-on publicly.
+        type: choice
+        options: [unlisted, listed]
+        default: unlisted
+
+permissions:
+  contents: write
+
+# Never two signings at once: they would race for the same version.
+concurrency:
+  group: release-extension
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, sign and publish
+    runs-on: ubuntu-latest
+    environment: amo-signing
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - run: npm ci
+
+      # The tag is the version, so it has to match the one in package.json.
+      - name: Check the version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content apps/extension/package.json -Raw | ConvertFrom-Json).version
+          $expected = "ext-v$version"
+          $tag = if ("${{ github.event_name }}" -eq "push") { "${{ github.ref_name }}" } else { $expected }
+          if ($tag -ne $expected) { throw "This tag ($tag) does not match the extension's version ($expected). Bump the version first." }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Typecheck and test
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build
+        run: npm run build:extension
+
+      - name: Lint the Firefox build
+        run: npx web-ext lint --source-dir apps/extension/dist/firefox
+
+      - name: Decide whether to sign
+        id: decide
+        shell: pwsh
+        run: |
+          $sign = ("${{ github.event_name }}" -eq "push") -or ("${{ inputs.sign }}" -eq "true")
+          $channel = if ("${{ github.event_name }}" -eq "push") { "unlisted" } else { "${{ inputs.channel }}" }
+          if ($channel -eq "listed" -and -not (Test-Path apps/extension/amo-metadata.json)) {
+            throw "The listed channel needs apps/extension/amo-metadata.json, which does not exist yet."
+          }
+          "sign=$($sign.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+
+      # A tag push always signs. A manual run only signs when asked.
+      - name: Sign for Firefox
+        if: steps.decide.outputs.sign == 'true'
+        shell: pwsh
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.FIREFOX_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.FIREFOX_JWT_SECRET }}
+        run: |
+          $arguments = @(
+            'sign',
+            '--source-dir', 'apps/extension/dist/firefox',
+            '--artifacts-dir', 'apps/extension/dist/signed',
+            '--channel', '${{ steps.decide.outputs.channel }}',
+            # Mozilla's automated checks can take a while before signing.
+            '--approval-timeout', '900000'
+          )
+          if ('${{ steps.decide.outputs.channel }}' -eq 'listed') {
+            # A public listing needs the source as well, for review.
+            $arguments += @('--amo-metadata', 'apps/extension/amo-metadata.json')
+            Compress-Archive -Path apps/extension/src, apps/extension/popup.html, apps/extension/scripts, apps/extension/package.json -DestinationPath apps/extension/dist/source.zip
+            $arguments += @('--upload-source-code', 'apps/extension/dist/source.zip')
+          }
+          npx web-ext @arguments
+          if ($LASTEXITCODE -ne 0) { throw "Signing failed. If it says the version already exists, bump the version in apps/extension/package.json." }
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $assets = @(Get-ChildItem apps/extension/dist/zips -Filter *.zip | ForEach-Object FullName)
+          $signed = @(Get-ChildItem apps/extension/dist/signed -Filter *.xpi -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          if ($assets.Count -eq 0) { throw "No extension zips were built" }
+          $notes = @(
+            "Unpacked, unsigned builds of the extension:",
+            "- `ritsu-*-chrome.zip` is for the Chrome Web Store.",
+            "- `ritsu-*-chrome-dev.zip` is for Chrome's `"Load unpacked`".",
+            "- `ritsu-*-firefox.zip` is the Firefox build before signing."
+          )
+          if ($signed.Count -gt 0) {
+            $notes += "- The `.xpi` is the Firefox build signed by Mozilla; install it by opening it with Firefox."
+          } else {
+            $notes += "- No signed `.xpi` in this release: signing was not requested."
+          }
+          gh release create $TAG @assets @signed --title "Ritsu extension $TAG" --notes ($notes -join "`n")

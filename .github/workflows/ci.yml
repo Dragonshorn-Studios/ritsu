@@ -1,0 +1,116 @@
+name: CI
+
+# Every push and pull request: the Rust checks, the TypeScript checks, the
+# extension built and linted, and (outside pull requests) the installer.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+  typescript:
+    name: TypeScript and extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+      - name: Build the extension
+        run: npm run build:extension
+
+      # Exits non-zero on validation errors. Warnings about React's use of
+      # innerHTML are expected for any add-on built with React.
+      - name: Lint the Firefox build
+        run: npx web-ext lint --source-dir apps/extension/dist/firefox
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension
+          path: apps/extension/dist/zips/*.zip
+          if-no-files-found: error
+
+  installer:
+    name: Installer
+    # A release build is slow; pull requests get the fast checks above.
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+              target
+
+      - run: npm ci
+
+      - name: Build the installer
+        run: npm run tauri -w @ritsu/desktop -- build --bundles nsis
+
+      - name: Locate the installer
+        id: installer
+        shell: pwsh
+        run: |
+          $file = (Get-ChildItem target/release/bundle/nsis -Filter *.exe | Select-Object -First 1).FullName
+          if (-not $file) { throw "No installer was produced" }
+          "path=$file" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: ${{ steps.installer.outputs.path }}
+          if-no-files-found: error

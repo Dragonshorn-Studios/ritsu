@@ -1,0 +1,187 @@
+# Ritsu
+
+Ritsu turns YouTube links into a sorted, tagged MP3 library. Paste a link in
+the app, or click the Ritsu button in Chrome or Firefox while a video is open;
+Ritsu downloads it, works out the artist, album and title, writes the tags
+with the cover, and files it as `Artist/Album/01 - Title.mp3`.
+
+![The library, with an album open](docs/library.png)
+
+- A Windows 11 app: Fluent UI, follows the system light or dark theme and
+  accent color, with the Windows material behind it.
+- Downloads through [yt-dlp](https://github.com/yt-dlp/yt-dlp), so playlists
+  and everything else yt-dlp understands work too.
+- Tags are checked and edited before anything is downloaded, and can be
+  changed afterwards for a track or for a whole album.
+- Covers for a track or an album, from an image file, the clipboard or a link.
+
+## How it fits together
+
+```
+Browser extension (popup, context menu)
+   │ native messaging: the browser starts ritsu.exe and talks to it over stdio
+   ▼
+ritsu.exe in "host" mode
+   │ named pipe  \\.\pipe\info.dragonshorn.ritsu   (starts the app if it is not running)
+   ▼
+Ritsu app
+   ├── queue worker ── yt-dlp ── ffmpeg ──► MP3 ──► tags + cover ──► Artist/Album/
+   └── window (React), talking to the same core over Tauri commands
+```
+
+A web page cannot reach the app: it listens on a named pipe, which only
+local programs can open. The browsers only start the host for extensions
+whose ids the app has allowed.
+
+| Folder | What it is |
+|---|---|
+| `crates/ritsu-core` | Everything except the window: queue, downloads, tags, library, the pipe server, the native host, the browser registration |
+| `apps/desktop` | The window (React, Fluent UI) and the thin Tauri layer that connects it to the core |
+| `apps/extension` | The browser extension: popup, context menu, and the per-browser build |
+| `packages/protocol` | The messages and shapes both sides share, with fixtures that tests in Rust and TypeScript both check |
+| `packages/ui-theme` | The Fluent themes, colored by the Windows accent color |
+
+## Using it
+
+### The app
+
+Run the installer from the releases. It is not code-signed, so Windows
+SmartScreen asks for confirmation the first time.
+
+On first start, choose a music folder and let Ritsu fetch its engine: yt-dlp
+(about 23 MB) and ffmpeg (about 80 MB), from their official releases, with
+the checksums checked. Neither is bundled with the installer. Copies already
+on the `PATH` are used as well.
+
+Finished files land in the music folder according to the layout in Settings,
+by default `{artist}/{album}/{track} - {title}`. Tracks without an album go
+straight under the artist.
+
+### The extension
+
+- **Chrome, for development**: `chrome://extensions` → Developer mode →
+  "Load unpacked" → the `apps/extension/dist/chrome-dev` folder. This build
+  has a fixed id (`pmjjiiomgboaakoalafabipmcolapjjb`), which the app allows
+  through by default.
+- **Chrome Web Store**: the `ritsu-<version>-chrome.zip` from a release. The
+  Web Store assigns its own id; enter it once in the app under Settings →
+  Browser extension.
+- **Firefox**: the signed `.xpi` from a release. While developing:
+  `about:debugging` → This Firefox → "Load Temporary Add-on" → any file in
+  `apps/extension/dist/firefox`.
+
+The app registers itself with both browsers on every start (the registry
+entries under `HKEY_CURRENT_USER` only; no administrator rights needed), so
+the extension works after the app has run once. If the app is not running
+when the extension needs it, the browser-launched host starts it.
+
+### Covers and MediaMonkey
+
+In the Library, opening an album shows its cover with buttons under it:
+
+- **Image…**, **Paste** and **Link…** set a cover for *every track in the
+  album*. **Remove** takes it away again. Each track's row has its own cover
+  button for a cover that differs from the album's.
+- **Edit album…** changes the album's name, album artist, year and genre for
+  all of its tracks, and moves them to where the folder layout puts them now.
+
+Whatever the image comes in as, it is embedded in each file as a JPEG front
+cover. The tags are ID3v2.3 (the version MediaMonkey writes itself), with the
+album artist filled in from the artist when an album has none of its own, so
+that the album shows as one album. MediaMonkey reads embedded covers on its
+own; it picks up changed files on its next library scan.
+
+Windows folder pictures and some players look for a file instead. Settings →
+Music folder → "Cover files" makes Ritsu also keep each album's cover as
+`cover.jpg` in its folder.
+
+## Development
+
+Needs Node 22 or later, Rust (stable, MSVC) and the Visual Studio "Desktop
+development with C++" workload. Windows 11 for the Mica material; on Windows
+10 the window gets acrylic blur instead.
+
+```sh
+npm install
+npm run dev              # the app, with hot reload of the window
+npm run typecheck        # TypeScript, for the app and the extension
+npm test                 # TypeScript tests
+npm run test:rust        # Rust tests
+npm run build:extension  # apps/extension/dist/{chrome,chrome-dev,firefox} + zips
+npm run build:app        # the installer, under target/release/bundle/nsis
+```
+
+Two other things come in handy:
+
+```sh
+cargo run -p ritsu-core --example cli -- engine-setup    # fetch yt-dlp and ffmpeg without the window
+cargo run -p ritsu-core --example cli -- probe <url>     # what yt-dlp reports about a link
+node scripts/nmh-smoke.mjs                               # pretend to be the browser, against the running app
+```
+
+`tauri dev` and installed builds keep their data apart: the dev build uses
+`%APPDATA%\Ritsu-dev`, an installed one `%APPDATA%\Ritsu`.
+
+### Extending the protocol
+
+A message between the extension and the app is defined in
+`packages/protocol/src/index.ts` (the schema, checked in TypeScript) and
+again in `crates/ritsu-core/src/model.rs`. When changing one, change the
+other and add the case to the fixtures in `packages/protocol/fixtures`: the
+Rust and TypeScript tests both decode them, so the two sides cannot drift
+apart unnoticed.
+
+## Releasing
+
+Versions live in `apps/desktop/src-tauri/tauri.conf.json`,
+`apps/desktop/src-tauri/Cargo.toml` and `apps/desktop/package.json` for the
+app (all three must agree), and in `apps/extension/package.json` for the
+extension.
+
+| Tag | What it publishes |
+|---|---|
+| `app-v0.1.0` | The installer, as a GitHub release |
+| `ext-v0.1.0` | The extension zips and the Firefox build signed by Mozilla |
+
+Pushing a tag builds and publishes. Either workflow can also be run by hand
+from the Actions tab; "Release extension" only signs when asked to, because
+Mozilla signs each version of an add-on exactly once, so the pipeline can be
+rehearsed without spending a version.
+
+Signing needs the credentials from
+[addons.mozilla.org](https://addons.mozilla.org/developers/addon/api/key),
+stored as environment secrets so that they are out of reach of pull requests:
+
+```sh
+gh secret set FIREFOX_JWT_ISSUER --repo Dragonshorn-Studios/ritsu --env amo-signing
+gh secret set FIREFOX_JWT_SECRET  --repo Dragonshorn-Studios/ritsu --env amo-signing
+```
+
+The environment `amo-signing` is created by the first command. Protect it
+with required reviewers there if more than one person publishes.
+
+## Troubleshooting
+
+**`LNK1104: cannot open file 'msvcrt.lib'` when building.** More than one
+Visual Studio installation is on the machine and Rust picked an incomplete
+one. The `npm run dev`, `build:app` and `test:rust` scripts get around this
+with `scripts/msvc.mjs`, which runs them inside the environment of a complete
+installation; use it for other `cargo` commands too (`npm run msvc -- cargo
+clippy ...`). Repairing or removing the incomplete installation fixes it for
+good.
+
+**Moving the window.** The app draws its own title bar. Drag anywhere on it
+except the buttons on the right; a double-click maximizes.
+
+**The extension says there is no Ritsu to talk to.** Run the app once so
+that it registers itself, then reopen the popup. If it still fails, this
+copy of the extension has an id the app does not know: its id is shown in
+the message, and belongs in Settings → Browser extension.
+
+## Third-party software
+
+Ritsu is built with [Tauri](https://tauri.app) and
+[Fluent UI](https://fluent2.net). At run time it downloads yt-dlp (The
+Unlicense) and a shared build of ffmpeg (LGPL) from their own release pages;
+they are kept in `%LOCALAPPDATA%\Ritsu\engine` and can be deleted there at
+any time.

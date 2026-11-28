@@ -1,0 +1,73 @@
+name: Release app
+
+# Builds the Windows installer and publishes it as a GitHub release.
+#
+# Push a tag named after the app's version to release:
+#
+#   app-v0.1.0
+on:
+  push:
+    tags: ['app-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-app
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish the installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+              target
+
+      - run: npm ci
+
+      # The tag is the version, so the three places it is written must agree.
+      - name: Check the version
+        id: version
+        shell: pwsh
+        run: |
+          $tauri = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path apps/desktop/src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $npm = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          foreach ($other in @($cargo, $npm)) {
+            if ($other -ne $tauri) { throw "tauri.conf.json says $tauri but another file says $other" }
+          }
+          $expected = "app-v$tauri"
+          $tag = if ("${{ github.event_name }}" -eq "push") { "${{ github.ref_name }}" } else { $expected }
+          if ($tag -ne $expected) { throw "This tag ($tag) does not match the app's version ($expected). Bump the version first." }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Build the installer
+        run: npm run tauri -w @ritsu/desktop -- build --bundles nsis
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $installer = (Get-ChildItem target/release/bundle/nsis -Filter *.exe | Select-Object -First 1).FullName
+          if (-not $installer) { throw "No installer was produced" }
+          gh release create $TAG $installer `
+            --title "Ritsu $TAG" `
+            --generate-notes `
+            --notes "The installer is not code-signed, so Windows SmartScreen asks for confirmation the first time it runs."
