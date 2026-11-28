@@ -1,0 +1,182 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { Port } from '../src/shared/browser';
+
+const listeners = { message: [] as Array<(message: unknown) => void>, disconnect: [] as Array<() => void> };
+let lastError: { message?: string } | undefined;
+
+/** A stand-in for the port the browser would hand over. */
+const fakePort: Port = {
+  postMessage: vi.fn(),
+  disconnect: vi.fn(),
+  onMessage: { addListener: (listener) => listeners.message.push(listener) },
+  onDisconnect: { addListener: (listener) => listeners.disconnect.push(listener) },
+};
+
+interface ChromeStub {
+  runtime: {
+    id: string;
+    connectNative: () => Port;
+    lastError?: { message?: string };
+    onInstalled: { addListener: () => void };
+  };
+}
+
+const chromeStub = (): ChromeStub => ({
+  runtime: {
+    id: 'pmjjiiomgboaakoalafabipmcolapjjb',
+    connectNative: () => fakePort,
+    get lastError() {
+      return lastError;
+    },
+    onInstalled: { addListener: () => undefined },
+  },
+});
+/** One object for the whole file: the module under test keeps whatever it saw first, so tests change this in place. */
+const stub: ChromeStub = chromeStub();
+
+const install = (chrome: unknown) =>
+  vi.stubGlobal('chrome', Object.assign(chrome as object, {
+    tabs: { query: vi.fn() },
+    contextMenus: { create: vi.fn(), onClicked: { addListener: () => undefined } },
+    action: { setBadgeText: vi.fn() },
+  }));
+
+const job = (overrides: Record<string, unknown>) => ({
+  id: 1,
+  url: 'https://youtu.be/dQw4w9WgXcQ',
+  videoId: 'dQw4w9WgXcQ',
+  title: 'Rick Astley - Never Gonna Give You Up',
+  track: {
+    title: 'Never Gonna Give You Up',
+    artist: 'Rick Astley',
+    album: '',
+    albumArtist: '',
+    trackNumber: null,
+    year: null,
+    genre: '',
+  },
+  status: 'queued',
+  progress: 0,
+  speedBps: null,
+  etaSec: null,
+  error: null,
+  filePath: null,
+  source: 'extension',
+  batchId: null,
+  batchTitle: null,
+  thumbnail: null,
+  durationSec: 213,
+  createdAt: 1790000000,
+  updatedAt: 1790000000,
+  finishedAt: null,
+  ...overrides,
+});
+
+/** What the app sends back for a request, framed as the host relays it. */
+const reply = (id: number, data: unknown) => listeners.message[0]?.({ id, ok: true, data });
+
+async function connect() {
+  const { RitsuConnection } = await import('../src/shared/native');
+  const events: unknown[] = [];
+  const disconnects: unknown[] = [];
+  const connection = RitsuConnection.open(
+    (jobs) => events.push(jobs),
+    (error) => disconnects.push(error),
+  );
+  return { connection, events, disconnects };
+}
+
+beforeEach(() => {
+  listeners.message = [];
+  listeners.disconnect = [];
+  lastError = undefined;
+  vi.stubGlobal('browser', undefined);
+  stub.runtime.connectNative = () => fakePort;
+  install(stub);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('RitsuConnection', () => {
+  it('matches answers to requests and checks their shape', async () => {
+    const { connection } = await connect();
+    const ping = connection.ping();
+    expect(fakePort.postMessage).toHaveBeenCalledWith({ id: 1, type: 'ping' });
+    reply(1, { version: '0.1.0', accent: null, dev: false });
+    await expect(ping).resolves.toEqual({ version: '0.1.0', accent: null, dev: false });
+
+    const probe = connection.probe('https://youtu.be/x');
+    reply(2, { kind: 'track', nonsense: true });
+    await expect(probe).rejects.toMatchObject({ code: 'internal' });
+    connection.close();
+  });
+
+  it("turns the app's refusals into errors with their code", async () => {
+    const { connection } = await connect();
+    const request = connection.enqueue([{ url: 'https://youtu.be/x', track: null }]);
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: { code: 'engine_missing', message: 'yt-dlp is not installed yet.' },
+    });
+    await expect(request).rejects.toMatchObject({
+      code: 'engine_missing',
+      message: 'yt-dlp is not installed yet.',
+    });
+    connection.close();
+  });
+
+  it('hands job events to the listener', async () => {
+    const { connection, events } = await connect();
+    listeners.message[0]?.({ event: 'jobs', data: [job({ status: 'downloading', progress: 0.5 })] });
+    listeners.message[0]?.({ event: 'engine', data: [] });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject([{ id: 1, status: 'downloading' }]);
+    connection.close();
+  });
+
+  it("reports an unsolicited failure from the host itself", async () => {
+    const { connection, disconnects } = await connect();
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: { code: 'unavailable', message: 'Ritsu is not running and could not be started.' },
+    });
+    expect(disconnects).toHaveLength(1);
+    expect(disconnects[0]).toMatchObject({ code: 'unavailable' });
+    connection.close();
+  });
+
+  it('rejects pending requests when the port breaks off, saying why', async () => {
+    const { connection, disconnects } = await connect();
+    const request = connection.ping();
+    lastError = { message: 'Specified native messaging host not found.' };
+    listeners.disconnect[0]?.();
+    const expected = {
+      code: 'host_unreachable',
+      message: expect.stringContaining('pmjjiiomgboaakoalafabipmcolapjjb'),
+    };
+    await expect(request).rejects.toMatchObject(expected);
+    expect(disconnects).toEqual([expect.objectContaining(expected)]);
+  });
+
+  it('throws at once when no host is registered', async () => {
+    stub.runtime.connectNative = () => {
+      throw new Error('Specified native messaging host not found.');
+    };
+    const { RitsuConnection } = await import('../src/shared/native');
+    expect(() => RitsuConnection.open(() => undefined, () => undefined)).toThrow(
+      expect.objectContaining({ code: 'host_unreachable' }),
+    );
+  });
+
+  it('refuses requests after it was closed', async () => {
+    const { connection } = await connect();
+    connection.close();
+    await expect(connection.ping()).rejects.toMatchObject({ code: 'host_unreachable' });
+    expect(fakePort.disconnect).toHaveBeenCalledTimes(1);
+  });
+});

@@ -1,0 +1,23 @@
+html,
+body {
+  margin: 0;
+  /* Browsers size the popup to its content, within these bounds. */
+  width: 100%;
+  min-height: 220px;
+}
+
+body {
+  width: 376px;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.5);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+  border-radius: 8px;
+}

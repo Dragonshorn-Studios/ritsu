@@ -1,0 +1,97 @@
+/**
+ * Builds the manifest for one build target. Shared by the build script and
+ * the tests, so what ships is what gets checked.
+ *
+ * The targets differ only in how the browser is told about the background
+ * script and the extension's identity:
+ *
+ * - `chrome`: for the Chrome Web Store. No `key`: the store assigns the id.
+ * - `chrome-dev`: for "Load unpacked". The bundled public key pins the id, so
+ *   every development copy has the same one and the desktop app can allow it.
+ * - `firefox`: signed by Mozilla, which needs the add-on id spelled out.
+ */
+import { createHash } from 'node:crypto';
+
+export const TARGETS = /** @type {const} */ (['chrome', 'chrome-dev', 'firefox']);
+
+/**
+ * The extension id Chrome derives from a public key: the first 32 hex digits
+ * of the key's SHA-256, with `0`-`f` mapped to `a`-`p`.
+ *
+ * @param {string} publicKeyBase64 The DER-encoded public key, base64.
+ * @returns {string}
+ */
+export function chromeExtensionId(publicKeyBase64) {
+  const digest = createHash('sha256')
+    .update(Buffer.from(publicKeyBase64.trim(), 'base64'))
+    .digest('hex')
+    .slice(0, 32);
+  return [...digest].map((digit) => String.fromCharCode(97 + Number.parseInt(digit, 16))).join('');
+}
+
+/**
+ * @typedef {object} ExtensionManifest
+ * @property {3} manifest_version
+ * @property {string} name
+ * @property {string} description
+ * @property {string} version
+ * @property {Record<string, string>} icons
+ * @property {{ default_popup: string, default_title: string }} action
+ * @property {string[]} permissions
+ * @property {string[]} host_permissions
+ * @property {string} [key]
+ * @property {{ service_worker: string } | { scripts: string[] }} [background]
+ * @property {{ gecko: { id: string, strict_min_version: string, data_collection_permissions: { required: string[] } } }} [browser_specific_settings]
+ */
+
+/**
+ * @param {object} input
+ * @param {(typeof TARGETS)[number]} input.target
+ * @param {string} input.version
+ * @param {string} input.description
+ * @param {string} input.publicKey Base64 DER public key, used by `chrome-dev` only.
+ * @param {string} input.firefoxId
+ * @returns {ExtensionManifest}
+ */
+export function buildManifest({ target, version, description, publicKey, firefoxId }) {
+  const base = {
+    manifest_version: 3,
+    name: 'Ritsu',
+    description,
+    version,
+    icons: {
+      16: 'icons/16.png',
+      32: 'icons/32.png',
+      48: 'icons/48.png',
+      128: 'icons/128.png',
+    },
+    action: { default_popup: 'popup.html', default_title: 'Send to Ritsu' },
+    permissions: ['nativeMessaging', 'contextMenus'],
+    // Enough to read the address of the tab the popup opens on, and of the
+    // links the context menu is offered for.
+    host_permissions: ['*://*.youtube.com/*', '*://youtu.be/*'],
+  };
+
+  switch (target) {
+    case 'chrome':
+      return { ...base, background: { service_worker: 'background.js' } };
+    case 'chrome-dev':
+      return { ...base, key: publicKey.trim(), background: { service_worker: 'background.js' } };
+    case 'firefox':
+      return {
+        ...base,
+        // Firefox runs an event page instead of a service worker.
+        background: { scripts: ['background.js'] },
+        browser_specific_settings: {
+          gecko: {
+            id: firefoxId,
+            strict_min_version: '140.0',
+            // Required by Mozilla for new add-ons: Ritsu collects nothing.
+            data_collection_permissions: { required: ['none'] },
+          },
+        },
+      };
+    default:
+      throw new Error(`Unknown build target "${target}".`);
+  }
+}
