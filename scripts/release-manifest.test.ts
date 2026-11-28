@@ -199,4 +199,24 @@ describe('written down once', () => {
     expect(workflow).not.toMatch(/\bapp-latest\b/);
     expect(workflow).toContain('node scripts/release-manifest.mjs tag');
   });
+
+  it('the key reaches the signer as a file, and only in the step that signs', () => {
+    const workflow = readFileSync(resolve(root, '.github/workflows/release-app.yml'), 'utf8');
+    // One step per block that starts with "- name:" or "- uses:".
+    const steps = workflow.split(/(?=^      - (?:name|uses):)/m);
+    const names = (step: string) => (step.match(/^\s+- name: (.+)$|^\s+- uses: (.+)$/m) ?? []).slice(1, 3).filter(Boolean).join(' ');
+    const sign = steps.find((step) => names(step) === 'Sign the installer');
+
+    expect(sign).toMatch(/signer sign --private-key-path \$keyFile --app-version \$env:VERSION \$installer/);
+    // The signer reads TAURI_SIGNING_PRIVATE_KEY as its --private-key argument,
+    // which cannot go together with --private-key-path: the first rehearsal on
+    // GitHub failed on exactly that.
+    expect(sign).not.toMatch(/^\s+TAURI_SIGNING_PRIVATE_KEY:/m);
+    expect(sign).toMatch(/Remove-Item \$keyFile/);
+    // No other step is handed the key.
+    const others = steps.filter((step) => step !== sign && /secrets\.TAURI_SIGNING_PRIVATE_KEY\b/.test(step));
+    expect(others.map(names)).toEqual(['Check the signing key']);
+    // And the job as a whole does not pass it around either.
+    expect(workflow).not.toMatch(/^env:\n(?:  .*\n)+/m);
+  });
 });

@@ -62,10 +62,10 @@ jobs:
       - name: Check the signing key
         shell: pwsh
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if (-not $env:TAURI_SIGNING_PRIVATE_KEY -or -not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
+          if (-not $env:UPDATER_KEY -or -not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) {
             throw "The repository secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD are missing. The README says how they are made."
           }
 
@@ -96,11 +96,15 @@ jobs:
       # the key from a file that is gone when the step is over. The signature
       # is bound to the version, which is what lets the app refuse a manifest
       # that pairs a new version number with an old installer.
+      #
+      # The key arrives under a name of its own on purpose: the signer reads
+      # the variable TAURI_SIGNING_PRIVATE_KEY as its --private-key argument,
+      # which cannot be combined with --private-key-path.
       - name: Sign the installer
         id: installer
         shell: pwsh
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -108,7 +112,7 @@ jobs:
           if (-not $installer) { throw "No installer was produced" }
           "path=$installer" >> $env:GITHUB_OUTPUT
           $keyFile = Join-Path $env:RUNNER_TEMP "ritsu-updater.key"
-          [IO.File]::WriteAllText($keyFile, $env:TAURI_SIGNING_PRIVATE_KEY)
+          [IO.File]::WriteAllText($keyFile, $env:UPDATER_KEY)
           try {
             npm run tauri -w @ritsu/desktop -- signer sign --private-key-path $keyFile --app-version $env:VERSION $installer
             if ($LASTEXITCODE -ne 0) { throw "The installer could not be signed." }
