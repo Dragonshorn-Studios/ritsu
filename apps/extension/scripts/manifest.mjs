@@ -8,7 +8,10 @@
  * - `chrome`: for the Chrome Web Store. No `key`: the store assigns the id.
  * - `chrome-dev`: for "Load unpacked". The bundled public key pins the id, so
  *   every development copy has the same one and the desktop app can allow it.
- * - `firefox`: signed by Mozilla, which needs the add-on id spelled out.
+ * - `firefox`: signed by Mozilla, which needs the add-on id spelled out. It
+ *   also says where Firefox may look for a newer version: Ritsu is handed out
+ *   as a signed file and not listed on addons.mozilla.org, and Firefox looks
+ *   there on its own only for listed add-ons.
  */
 import { createHash } from 'node:crypto';
 
@@ -41,7 +44,7 @@ export function chromeExtensionId(publicKeyBase64) {
  * @property {string[]} host_permissions
  * @property {string} [key]
  * @property {{ service_worker: string } | { scripts: string[] }} [background]
- * @property {{ gecko: { id: string, strict_min_version: string, data_collection_permissions: { required: string[] } } }} [browser_specific_settings]
+ * @property {{ gecko: { id: string, strict_min_version: string, update_url?: string, data_collection_permissions: { required: string[] } } }} [browser_specific_settings]
  */
 
 /**
@@ -51,9 +54,10 @@ export function chromeExtensionId(publicKeyBase64) {
  * @param {string} input.description
  * @param {string} input.publicKey Base64 DER public key, used by `chrome-dev` only.
  * @param {string} input.firefoxId
+ * @param {string} [input.firefoxUpdateUrl] Where Firefox finds the update manifest, for `firefox`.
  * @returns {ExtensionManifest}
  */
-export function buildManifest({ target, version, description, publicKey, firefoxId }) {
+export function buildManifest({ target, version, description, publicKey, firefoxId, firefoxUpdateUrl }) {
   const base = {
     manifest_version: 3,
     name: 'Ritsu',
@@ -88,6 +92,9 @@ export function buildManifest({ target, version, description, publicKey, firefox
             strict_min_version: '140.0',
             // Required by Mozilla for new add-ons: Ritsu collects nothing.
             data_collection_permissions: { required: ['none'] },
+            // Only Firefox keeps a copy installed from a file up to date by
+            // itself when it is told where to look.
+            ...(firefoxUpdateUrl ? { update_url: firefoxUpdateUrl } : {}),
           },
         },
       };

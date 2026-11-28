@@ -88,6 +88,15 @@ entries under `HKEY_CURRENT_USER` only; no administrator rights needed), so
 the extension works after the app has run once. If the app is not running
 when the extension needs it, the browser-launched host starts it.
 
+**Updates.** The browser updates an extension on its own; Ritsu has no hand
+in it. A copy installed from the Chrome Web Store follows the store. A copy
+of the Firefox build installed from the signed `.xpi` keeps itself up to
+date through an update manifest that every signed release publishes: the
+add-on says where, and Firefox looks there about once a day. A copy loaded
+unpacked never updates; build it again. The Chrome build reaches people only
+through the Web Store, and uploading there is not part of the release yet
+(issue #6).
+
 ### Covers and MediaMonkey
 
 In the Library, opening an album shows its cover with buttons under it:
@@ -186,7 +195,11 @@ run: a way to try a release without publishing one.
 3. Tag and push: `git tag ext-v0.1.1 && git push origin ext-v0.1.1`
 
 "Release extension" builds the three zips, has the Firefox build signed by
-Mozilla, and publishes them as the release `ext-v0.1.1`.
+Mozilla, and publishes them as the release `ext-v0.1.1`. A signed release
+also publishes an update manifest, `updates.json`, in a release of its own
+named `ext-latest`: that is the address the add-on carries, where Firefox
+looks for a newer version. Do not delete it. As with the app, only a newer
+version moves it.
 
 Mozilla signs each version of an add-on exactly once. A tag push signs
 without asking; a run started by hand signs only when "sign" is checked, so

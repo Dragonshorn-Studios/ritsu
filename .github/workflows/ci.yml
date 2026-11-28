@@ -64,9 +64,11 @@ jobs:
         run: npm run build:extension
 
       # Exits non-zero on validation errors. Warnings about React's use of
-      # innerHTML are expected for any add-on built with React.
+      # innerHTML are expected for any add-on built with React. --self-hosted
+      # because Ritsu is handed out as a signed file and not listed on
+      # addons.mozilla.org; the linter allows the update_url only then.
       - name: Lint the Firefox build
-        run: npx --no-install web-ext lint --source-dir apps/extension/dist/firefox
+        run: npx --no-install web-ext lint --self-hosted --source-dir apps/extension/dist/firefox
 
       - uses: actions/upload-artifact@v7
         with:

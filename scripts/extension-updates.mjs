@@ -26,6 +26,9 @@ import { compareVersions, isVersion, versionOfTag } from './semver.mjs';
 /** The tag whose release always holds the newest update manifest. */
 export const EXTENSION_MANIFEST_TAG = 'ext-latest';
 
+/** The repository the extension is released from; its releases are where Firefox fetches updates. */
+export const REPOSITORY = 'Dragonshorn-Studios/ritsu';
+
 /** What the file is called, at both of its homes. */
 export const UPDATES_FILE = 'updates.json';
 

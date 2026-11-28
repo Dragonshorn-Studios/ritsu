@@ -19,6 +19,9 @@ import { build } from 'vite';
 
 import { TARGETS, buildManifest, chromeExtensionId } from './manifest.mjs';
 
+// Where the release workflow publishes the update manifest for Firefox.
+import { REPOSITORY, updatesUrl } from '../../../scripts/extension-updates.mjs';
+
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
 const dist = resolve(root, 'dist');
@@ -82,6 +85,7 @@ for (const target of TARGETS) {
     description: pkg.description,
     publicKey,
     firefoxId: ids.firefoxExtensionId,
+    firefoxUpdateUrl: updatesUrl(REPOSITORY),
   });
   await writeFile(resolve(out, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 
