@@ -193,11 +193,15 @@ describe('written down once', () => {
     ]);
   });
 
-  it('the workflow does not keep a copy of the name', () => {
+  it('the workflow does not keep a copy of the name, nor does the script that publishes', () => {
     const workflow = readFileSync(resolve(root, '.github/workflows/release-app.yml'), 'utf8');
+    const publish = readFileSync(resolve(root, 'scripts/publish-release.ps1'), 'utf8');
 
+    expect(workflow).toMatch(/\.\/scripts\/publish-release\.ps1 -Kind app /);
     expect(workflow).not.toMatch(/\bapp-latest\b/);
-    expect(workflow).toContain('node scripts/release-manifest.mjs tag');
+    // Both ask the script that owns the name.
+    expect(publish).toContain('node $manifestScript tag');
+    expect(publish).not.toMatch(/\bapp-latest\b/);
   });
 
   it('the key reaches the signer as a file, and only in the step that signs', () => {

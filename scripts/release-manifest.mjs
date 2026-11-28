@@ -19,7 +19,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { compareVersions, isVersion } from './semver.mjs';
+import { compareVersions, isVersion, versionOfTag as versionInTag } from './semver.mjs';
 
 /** The tag whose release always holds the newest manifest. */
 export const MANIFEST_TAG = 'app-latest';
@@ -38,11 +38,7 @@ const USAGE =
 
 /** `app-v0.1.1` becomes `0.1.1`. Anything that is not the tag of an app release is refused. */
 export function versionOfTag(tag) {
-  const version = typeof tag === 'string' && tag.startsWith('app-v') ? tag.slice('app-v'.length) : '';
-  if (!isVersion(version)) {
-    throw new Error(`"${tag}" is not the tag of an app release, such as app-v0.1.1.`);
-  }
-  return version;
+  return versionInTag('app', tag);
 }
 
 /** `['--a', 'x', '--b', 'y']` becomes `{ a: 'x', b: 'y' }`. */

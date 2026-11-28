@@ -12,6 +12,33 @@ export function isVersion(version) {
   return typeof version === 'string' && SEMVER.test(version);
 }
 
+/** How the tag of a release names the part that was released. */
+const TAG_PREFIX = { app: 'app', extension: 'ext' };
+
+/** The tag that releases `version` of the app or of the extension. */
+export function tagFor(part, version) {
+  const prefix = TAG_PREFIX[part];
+  if (!prefix) {
+    throw new Error(`Say what to version: "app" or "extension", not "${part}".`);
+  }
+  if (!isVersion(version)) {
+    throw new Error(
+      `"${version}" is not a version such as 0.1.1 or 1.2.0-beta.1. Build metadata after a plus is not accepted: a release tag cannot carry it.`,
+    );
+  }
+  return `${prefix}-v${version}`;
+}
+
+/** The version a release tag names, or an error when the tag names none. */
+export function versionOfTag(part, tag) {
+  const prefix = TAG_PREFIX[part] ? `${TAG_PREFIX[part]}-v` : null;
+  const version = prefix && typeof tag === 'string' && tag.startsWith(prefix) ? tag.slice(prefix.length) : '';
+  if (!isVersion(version)) {
+    throw new Error(`"${tag}" is not the tag of ${part === 'extension' ? 'an extension' : 'an app'} release, such as ${TAG_PREFIX[part] ?? 'app'}-v0.1.1.`);
+  }
+  return version;
+}
+
 function parse(version) {
   const match = SEMVER.exec(version);
   if (!match) {

@@ -140,45 +140,17 @@ jobs:
             target/release/latest.json
           if-no-files-found: error
 
-      # A tag push always publishes. A manual run only when asked to.
+      # A tag push always publishes. A manual run only when asked to. What
+      # publishing means, and how an older release leaves the shared manifest
+      # alone, is in the script; scripts/publish-release.test.ts runs it.
       - name: Publish
         if: github.event_name == 'push' || inputs.publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
           INSTALLER: ${{ steps.installer.outputs.path }}
         run: |
-          $signature = "$env:INSTALLER.sig"
-          $manifest = "target/release/latest.json"
           $notes = "The installer is not code-signed, so Windows SmartScreen asks for confirmation the first time it runs."
-          # The release of this tag gets its files either way. It may exist
-          # already, from an earlier run: then the files replace the old ones.
-          if (gh release view $env:TAG 2>$null) {
-            gh release upload $env:TAG $env:INSTALLER $signature $manifest --clobber
-          } else {
-            gh release create $env:TAG $env:INSTALLER $signature $manifest --title "Ritsu $env:TAG" --generate-notes --notes $notes --latest=false
-          }
-          # The shared manifest, and with it the "Latest" mark, only move on.
-          # A run of a release older than the published one stops short of
-          # them: it has repaired that release's own files, which is all.
-          $manifestTag = node scripts/release-manifest.mjs tag
-          $published = Join-Path $env:RUNNER_TEMP "published-latest.json"
-          $older = $false
-          if (gh release download $manifestTag --pattern latest.json --output $published 2>$null) {
-            node scripts/release-manifest.mjs compare --published $published --candidate $manifest
-            if ($LASTEXITCODE -eq 3) {
-              $older = $true
-            } elseif ($LASTEXITCODE -ne 0) {
-              throw "The new manifest could not be compared with the published one."
-            }
-          }
-          if (-not $older) {
-            gh release edit $env:TAG --latest
-            # The manifest's second home, at the address installed apps read.
-            if (gh release view $manifestTag 2>$null) {
-              gh release upload $manifestTag $manifest --clobber
-            } else {
-              gh release create $manifestTag $manifest --title "Ritsu updates" --notes "This is not a release to download. It only holds latest.json, which tells installed copies of Ritsu which version is the newest; those are the releases named app-v*." --prerelease --latest=false
-            }
-          }
+          ./scripts/publish-release.ps1 -Kind app -Tag $env:TAG -Repository $env:REPOSITORY -Manifest target/release/latest.json -Assets $env:INSTALLER, "$($env:INSTALLER).sig" -Title "Ritsu $env:TAG" -Notes $notes -GenerateNotes

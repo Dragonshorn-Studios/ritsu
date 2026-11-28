@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { SEMVER, compareVersions, isVersion } from './semver.mjs';
+import { SEMVER, compareVersions, isVersion, tagFor, versionOfTag } from './semver.mjs';
 
 describe('what counts as a version', () => {
   it('is three numbers, with an optional pre-release', () => {
@@ -46,5 +46,22 @@ describe('comparing versions', () => {
   it('refuses what is not a version', () => {
     expect(() => compareVersions('1.2.3+build', '1.2.3')).toThrow(/is not a version/);
     expect(() => compareVersions('1.2.3', undefined)).toThrow(/is not a version/);
+  });
+});
+
+describe('release tags', () => {
+  it('name the part that was released and its version', () => {
+    expect(tagFor('app', '0.1.1')).toBe('app-v0.1.1');
+    expect(tagFor('extension', '1.0.0-beta.1')).toBe('ext-v1.0.0-beta.1');
+    expect(versionOfTag('app', 'app-v0.1.1')).toBe('0.1.1');
+    expect(versionOfTag('extension', 'ext-v1.0.0-beta.1')).toBe('1.0.0-beta.1');
+  });
+
+  it('refuse a part that is not one, a version that is not one, and a tag of the other part', () => {
+    expect(() => tagFor('plugin', '0.1.1')).toThrow(/Say what to version/);
+    expect(() => tagFor('app', '1.2.3+build')).toThrow(/is not a version/);
+    expect(() => versionOfTag('app', 'ext-v0.1.1')).toThrow(/not the tag of an app release/);
+    expect(() => versionOfTag('extension', 'app-v0.1.1')).toThrow(/not the tag of an extension release/);
+    expect(() => versionOfTag('app', 'app-v0.1.1+build')).toThrow(/not the tag of an app release/);
   });
 });

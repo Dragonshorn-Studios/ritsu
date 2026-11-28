@@ -121,6 +121,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           $assets = @(Get-ChildItem apps/extension/dist/zips -Filter *.zip | ForEach-Object FullName)
           $signed = @(Get-ChildItem apps/extension/dist/signed -Filter *.xpi -ErrorAction SilentlyContinue | ForEach-Object FullName)
@@ -138,13 +139,8 @@ jobs:
             $notes += '- No signed .xpi in this release: signing was not requested.'
           }
           $title = "Ritsu extension $env:TAG"
-          $body = $notes -join "`n"
-          # A release for this tag may exist already: from an earlier run, or
-          # from a rehearsal that did not sign. Then the files are added to it.
-          # It is never the repository's "Latest" release: that stays with the
-          # app, whose releases carry the update manifest.
-          if (gh release view $env:TAG 2>$null) {
-            gh release upload $env:TAG @assets @signed --clobber
-          } else {
-            gh release create $env:TAG @assets @signed --title $title --notes $body --latest=false
-          }
+          # A release for this tag may exist already, from an earlier run, or
+          # from a rehearsal that did not sign. It is never the repository's
+          # "Latest" release: that stays with the app, whose releases carry
+          # the update manifest. scripts/publish-release.ps1 sees to both.
+          ./scripts/publish-release.ps1 -Kind extension -Tag $env:TAG -Repository $env:REPOSITORY -Assets ($assets + $signed) -Title $title -Notes ($notes -join "`n")
