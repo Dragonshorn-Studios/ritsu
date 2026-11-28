@@ -11,7 +11,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+import { isVersion } from './semver.mjs';
 
 const PACKAGE_JSON = /("version":\s*")([^"]+)(")/g;
 const NPM_LOCK = (workspace, name) =>
@@ -64,8 +64,10 @@ export function bump(root, part, version) {
   if (!files) {
     throw new Error(`Say what to version: "app" or "extension", not "${part}".`);
   }
-  if (!SEMVER.test(version ?? '')) {
-    throw new Error(`"${version}" is not a version such as 0.1.1 or 1.2.0-beta.1.`);
+  if (!isVersion(version)) {
+    throw new Error(
+      `"${version}" is not a version such as 0.1.1 or 1.2.0-beta.1. Build metadata after a plus is not accepted: a release tag cannot carry it.`,
+    );
   }
   const tag = `${TAG_PREFIX[part]}-v${version}`;
 

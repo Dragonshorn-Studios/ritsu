@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { bump } from './bump-version.mjs';
+import { versionOfTag } from './release-manifest.mjs';
+import { isVersion } from './semver.mjs';
 
 const roots: string[] = [];
 const root = () => {
@@ -103,5 +105,25 @@ describe('bumping the app version', () => {
     expect(() => bump(dir, 'app', '0.2')).toThrow(/is not a version/);
     expect(() => bump(dir, 'app', '0.1.0')).toThrow(/is at 0\.1\.0 already/);
     expect(() => bump(dir, 'plugin', '0.2.0')).toThrow(/Say what to version/);
+  });
+
+  it('refuses build metadata, which a release tag could not carry', () => {
+    const dir = repository();
+
+    expect(() => bump(dir, 'app', '1.2.3+build.1')).toThrow(/Build metadata after a plus is not accepted/);
+    expect(read(dir, 'apps/desktop/package.json')).toContain('"version": "0.1.0"');
+  });
+
+  it('accepts exactly the versions a release can be named by', () => {
+    const dir = repository();
+
+    // Setting the version and naming the release share one pattern, so that
+    // the one never accepts what the other refuses, ten minutes into a build.
+    for (const version of ['0.1.1', '1.2.3', '1.0.0-beta.1', '2.0.0-rc.2']) {
+      expect(() => versionOfTag(`app-v${version}`)).not.toThrow();
+    }
+    expect(() => bump(dir, 'extension', '1.0.0-beta.1')).not.toThrow();
+    const set = read(dir, 'apps/extension/package.json').match(/"version": "([^"]+)"/)?.[1];
+    expect(isVersion(set)).toBe(true);
   });
 });
