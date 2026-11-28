@@ -12,9 +12,11 @@ name: Release extension
 #   pipeline can be rehearsed without spending a version number: Mozilla
 #   signs each version of an add-on exactly once.
 #
-# The AMO credentials live in the `amo-signing` environment (repository
-# Settings > Environments), so that signing never happens from a pull request
-# and can be made to wait for a review.
+# The AMO credentials (`FIREFOX_JWT_ISSUER`, `FIREFOX_JWT_SECRET`) are secrets
+# of the Dragonshorn-Studios organization, so that every repository in the
+# organization signs with the same keys. The job runs in the `amo-signing`
+# environment for a record of the signings and an optional review before one.
+# That environment holds no secrets of its own.
 on:
   push:
     tags: ['ext-v*']
