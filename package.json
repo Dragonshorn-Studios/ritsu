@@ -1,6 +1,7 @@
 {
   "name": "ritsu",
   "private": true,
+  "license": "MIT",
   "version": "0.0.0",
   "description": "Ritsu - download MP3s from YouTube and keep them sorted by artist and album",
   "workspaces": [

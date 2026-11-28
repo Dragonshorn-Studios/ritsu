@@ -1,6 +1,7 @@
 [package]
 name = "ritsu-core"
 version = "0.1.0"
+license = "MIT"
 description = "Downloading, tagging and library logic for Ritsu, with no UI dependencies"
 edition.workspace = true
 rust-version.workspace = true

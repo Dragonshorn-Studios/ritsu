@@ -1,6 +1,7 @@
 {
   "name": "@ritsu/protocol",
   "private": true,
+  "license": "MIT",
   "version": "0.1.0",
   "description": "Shared types and schemas for the messages exchanged between the Ritsu app, its UI and the browser extension",
   "type": "module",

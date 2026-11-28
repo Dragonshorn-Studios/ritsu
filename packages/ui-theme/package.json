@@ -1,6 +1,7 @@
 {
   "name": "@ritsu/ui-theme",
   "private": true,
+  "license": "MIT",
   "version": "0.1.0",
   "description": "The Fluent themes Ritsu uses, colored by the Windows accent color; shared by the desktop app and the browser extension",
   "type": "module",

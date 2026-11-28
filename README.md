@@ -265,6 +265,12 @@ there is no connection, or the release `app-latest` is missing (the next
 release of the app brings it back). A development build is never updated;
 those have to be installed from a release by hand.
 
+## License
+
+Ritsu is released under the MIT license; the text is in [LICENSE](LICENSE).
+The engine it downloads at run time is not part of Ritsu, and keeps the
+licenses named below.
+
 ## Third-party software
 
 Ritsu is built with [Tauri](https://tauri.app) and
