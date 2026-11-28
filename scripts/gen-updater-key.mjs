@@ -12,7 +12,7 @@
 // --upload, sent to GitHub. Neither is printed.
 import { randomBytes } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -57,7 +57,9 @@ if (!publicKeyFile || !existsSync(keyPath)) {
   throw new Error(`The signer left no key pair behind; it wrote: ${readdirSync(secretsDir).join(', ')}`);
 }
 const publicKey = readFileSync(publicKeyFile, 'utf8').trim();
-writeFileSync(keyPath, readFileSync(keyPath, 'utf8'), { mode: 0o600 });
+// For the owner's eyes only. The mode of writeFileSync counts when a file is
+// made, and the signer made this one; so it is set here.
+chmodSync(keyPath, 0o600);
 
 console.log(`Created ${keyPath} and ${passwordPath}. Keep both out of git, and back them up.`);
 

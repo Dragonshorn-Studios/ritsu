@@ -84,8 +84,13 @@ $sharedTag = ([string](& node $manifestScript tag)).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $sharedTag) {
     throw "Could not learn which release holds the shared manifest."
 }
+# A pre-release, such as 1.0.0-beta.1, is for those who go and get it. It is
+# published as a pre-release, is never "Latest", and does not replace the
+# shared manifest: installed copies read that, and they are not offered
+# anything but a plain release.
+$preRelease = $Tag -match '^(app|ext)-v\d+\.\d+\.\d+-'
 $sharedExists = $false
-if ($Manifest) {
+if ($Manifest -and -not $preRelease) {
     $sharedExists = Test-Release $sharedTag
 }
 if ($Manifest -and $sharedExists) {
@@ -116,14 +121,21 @@ if (Test-Release $Tag) {
     }
 } else {
     $create = @('release', 'create', $Tag) + $files + @('--title', $Title, '--notes', $Notes, '--latest=false')
+    if ($preRelease) {
+        $create += '--prerelease'
+    }
     if ($GenerateNotes) {
         $create += '--generate-notes'
     }
     Invoke-Gh $create
 }
 
-# 2. The shared manifest, at the address installed copies read. Only forward.
-if (-not $Manifest) {
+# 2. The shared manifest, at the address installed copies read. Only forward,
+#    and only for a plain release.
+if (-not $Manifest -or $preRelease) {
+    if ($Manifest) {
+        Write-Host "$Tag is a pre-release: published as one, and offered to nobody through the shared manifest."
+    }
     return
 }
 if ($older) {

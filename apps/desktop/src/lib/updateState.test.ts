@@ -17,6 +17,8 @@ import {
 
 const info: UpdateInfo = { version: '0.1.1', date: '2026-11-28', notes: null };
 
+const here = dirname(fileURLToPath(import.meta.url));
+
 const idle: UpdateState = { status: 'idle' };
 const downloading: UpdateState = { status: 'downloading', received: 0, total: null };
 
@@ -113,7 +115,6 @@ describe('the look after start-up', () => {
 });
 
 describe('the agreement with the Rust half', () => {
-  const here = dirname(fileURLToPath(import.meta.url));
   const updater = readFileSync(resolve(here, '../../src-tauri/src/updater.rs'), 'utf8');
 
   it('both name the progress event the same', () => {
@@ -124,5 +125,29 @@ describe('the agreement with the Rust half', () => {
     // `completed` in updater.rs fills the size in when the server never gave one.
     expect(updater).toMatch(/fn completed\(seen: DownloadProgress\) -> DownloadProgress/);
     expect(updater).toMatch(/total: Some\(size\)/);
+  });
+});
+
+describe('the uninstall hook', () => {
+  it('keeps every deletion behind the guard that spares an update', () => {
+    // An update runs the uninstaller of the previous version with /UPDATE,
+    // which sets $UpdateMode. Outside that guard the cleanup would take the
+    // engine with it on every update. Only the shape of the file can be
+    // checked here; the behaviour was checked by hand, with marker files.
+    const hooks = readFileSync(resolve(here, '../../src-tauri/windows/hooks.nsh'), 'utf8');
+    const lines = hooks.split(/\r?\n/);
+    const guard = lines.findIndex((line) => line.includes('${If} $UpdateMode <> 1'));
+    const end = lines.findIndex((line) => line.includes('${EndIf}'));
+    expect(guard, 'the guard is there').toBeGreaterThanOrEqual(0);
+    expect(end, 'the guard is closed').toBeGreaterThan(guard);
+
+    const deletions = lines.flatMap((line, index) =>
+      /^\s*(RMDir|DeleteRegKey)\b/.test(line) ? [{ index, line: line.trim() }] : [],
+    );
+    expect(deletions.length).toBeGreaterThan(0);
+    for (const { index, line } of deletions) {
+      expect(index, line).toBeGreaterThan(guard);
+      expect(index, line).toBeLessThan(end);
+    }
   });
 });

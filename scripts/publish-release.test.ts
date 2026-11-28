@@ -207,6 +207,28 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     expect(files(dir, calls[5])).toEqual(['latest.json']);
   });
 
+  it('publishes a pre-release as one, and offers it to nobody', () => {
+    // 1.0.0-beta.1 is for those who go and get it. Installed copies read the
+    // shared manifest, and it keeps naming the plain release.
+    const { calls, dir } = publishOk({ kind: 'app', version: '1.0.0-beta.1', existing: [], ...installer });
+
+    expect(steps(calls)).toEqual(['release view app-v1.0.0-beta.1', 'release create app-v1.0.0-beta.1']);
+    expect(withoutFiles(dir, calls[1])).toEqual([
+      'release',
+      'create',
+      'app-v1.0.0-beta.1',
+      '--title',
+      'A title',
+      '--notes',
+      'the notes',
+      '--latest=false',
+      '--prerelease',
+      '--generate-notes',
+    ]);
+    // Not looked at, not fetched, not touched.
+    expect(calls.some((call) => call.includes(MANIFEST_TAG))).toBe(false);
+  });
+
   it('replaces the files when the release of the tag exists already', () => {
     const { calls, dir } = publishOk({
       kind: 'app',
