@@ -112,6 +112,26 @@ fn advance(seen: &mut DownloadProgress, chunk: usize, total: Option<u64>) {
     }
 }
 
+/// Counts a chunk that has arrived, and says whether this is the moment to
+/// report it: `None` when the report can wait, since a few each second is
+/// enough for a bar. Whatever it says, the count is complete afterwards.
+fn step(
+    seen: &Mutex<DownloadProgress>,
+    throttle: &mut Throttle,
+    chunk: usize,
+    total: Option<u64>,
+    now: Instant,
+) -> Option<DownloadProgress> {
+    let current = {
+        let mut seen = seen
+            .lock()
+            .expect("the progress is only ever held for a copy or an assignment");
+        advance(&mut seen, chunk, total);
+        *seen
+    };
+    throttle.admit(now).then_some(current)
+}
+
 /// Admits one install at a time, whichever side asks. Dropping it lets the
 /// next one in.
 struct Installing;
@@ -176,14 +196,7 @@ pub async fn update_install(app: AppHandle) -> Result<()> {
     update
         .download_and_install(
             move |chunk, total| {
-                let current = {
-                    let mut seen = seen
-                        .lock()
-                        .expect("the progress is only ever held for a copy or an assignment");
-                    advance(&mut seen, chunk, total);
-                    *seen
-                };
-                if throttle.admit(Instant::now()) {
+                if let Some(current) = step(&seen, &mut throttle, chunk, total, Instant::now()) {
                     let _ = emitter.emit(PROGRESS_EVENT, current);
                 }
             },
@@ -267,6 +280,64 @@ mod tests {
                 received: 25,
                 total: Some(25)
             }
+        );
+    }
+
+    #[test]
+    fn the_download_is_reported_as_it_grows_and_once_more_when_it_is_complete() {
+        // The whole chain of a report: chunk, count, throttle, report; and
+        // the report that ends the download.
+        let seen = Mutex::new(DownloadProgress {
+            received: 0,
+            total: None,
+        });
+        let mut throttle = Throttle::new(PROGRESS_INTERVAL);
+        let start = Instant::now();
+        let mut reports = Vec::new();
+
+        // Chunks arrive faster than reports may go out.
+        for (chunk, total, after) in [(10, None, 0), (10, Some(25), 30), (5, Some(25), 60)] {
+            if let Some(report) = step(
+                &seen,
+                &mut throttle,
+                chunk,
+                total,
+                start + Duration::from_millis(after),
+            ) {
+                reports.push(report);
+            }
+        }
+        assert_eq!(
+            reports,
+            vec![DownloadProgress {
+                received: 10,
+                total: None
+            }],
+            "only the first went out at once"
+        );
+        // The chunks that were kept back still counted.
+        assert_eq!(
+            completed(last_progress(&seen)),
+            DownloadProgress {
+                received: 25,
+                total: Some(25)
+            }
+        );
+
+        // A chunk that arrives once the interval has passed is reported at
+        // once, with the count in full.
+        assert_eq!(
+            step(
+                &seen,
+                &mut throttle,
+                5,
+                Some(30),
+                start + Duration::from_millis(400)
+            ),
+            Some(DownloadProgress {
+                received: 30,
+                total: Some(30)
+            })
         );
     }
 
