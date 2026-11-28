@@ -1,0 +1,34 @@
+{
+  "name": "ritsu",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Ritsu - download MP3s from YouTube and keep them sorted by artist and album",
+  "workspaces": [
+    "apps/desktop",
+    "apps/extension",
+    "packages/protocol",
+    "packages/ui-theme"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run build -w @ritsu/desktop && npm run build -w @ritsu/extension",
+    "build:app": "npm run msvc -- npm run tauri -w @ritsu/desktop -- build --bundles nsis",
+    "build:extension": "npm run build -w @ritsu/extension",
+    "dev": "npm run msvc -- npm run tauri -w @ritsu/desktop -- dev",
+    "gen-dev-key": "node scripts/gen-dev-key.mjs",
+    "icons": "node scripts/gen-icons.mjs",
+    "msvc": "node scripts/msvc.mjs",
+    "tauri": "npm run tauri -w @ritsu/desktop",
+    "test": "vitest run",
+    "test:rust": "npm run msvc -- cargo test --workspace",
+    "typecheck": "npm run typecheck -w @ritsu/desktop && npm run typecheck -w @ritsu/extension"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "sharp": "^0.35.5",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
