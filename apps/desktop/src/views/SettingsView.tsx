@@ -532,17 +532,129 @@ function BrowserSection() {
   );
 }
 
+function megabytes(bytes: number): string {
+  return `${Math.round(bytes / 1048576)} MB`;
+}
+
+/** Says where the update stands, and offers the next step. */
+function UpdateStatus() {
+  const common = useCommonStyles();
+  const styles = useStyles();
+  const { snapshot, update, checkForUpdate, installUpdate } = useRitsu();
+  const development = snapshot!.app.dev;
+  const busy =
+    update.status === 'checking' ||
+    update.status === 'downloading' ||
+    update.status === 'installing';
+
+  // In a row, so that the button keeps its own width inside the column.
+  const check = (label: string) => (
+    <div className={common.row}>
+      <Button
+        appearance="secondary"
+        size="small"
+        icon={update.status === 'checking' ? <Spinner size="tiny" /> : <ArrowSync20Regular />}
+        disabled={busy}
+        onClick={() => void checkForUpdate()}
+      >
+        {label}
+      </Button>
+    </div>
+  );
+
+  switch (update.status) {
+    case 'idle':
+      // Not "Check for updates": that is yt-dlp's button in the section above.
+      return check('Check for a new version');
+    case 'failed':
+      return (
+        <>
+          <Body1 className={styles.problem}>{update.message}</Body1>
+          {check('Try again')}
+        </>
+      );
+    case 'checking':
+      return check('Checking…');
+    case 'current':
+      return (
+        <>
+          <Body1>You have the newest version.</Body1>
+          {check('Check again')}
+        </>
+      );
+    case 'available': {
+      const { info } = update;
+      return (
+        <>
+          <Body1>
+            Ritsu {info.version} is available.{info.date ? ` Published on ${info.date}.` : ''}
+          </Body1>
+          {info.notes && <Caption1 className={common.muted}>{info.notes}</Caption1>}
+          {development ? (
+            <Caption1 className={common.muted}>
+              A development build is not updated. The release installers are under Releases on
+              GitHub.
+            </Caption1>
+          ) : (
+            <div className={common.row}>
+              <Button
+                appearance="primary"
+                size="small"
+                icon={<CloudArrowDown20Regular />}
+                onClick={() => void installUpdate()}
+              >
+                Download and install
+              </Button>
+            </div>
+          )}
+        </>
+      );
+    }
+    case 'downloading':
+      return (
+        <>
+          <Body1>
+            Downloading{' '}
+            {update.total
+              ? `(${megabytes(update.received)} of ${megabytes(update.total)})`
+              : '…'}
+          </Body1>
+          <ProgressBar value={update.total ? Math.min(1, update.received / update.total) : undefined} />
+        </>
+      );
+    case 'installing':
+      return (
+        <div className={common.row}>
+          <Spinner size="tiny" />
+          <Body1>Installing. Ritsu closes and comes back as the new version.</Body1>
+        </div>
+      );
+  }
+}
+
 function AboutSection() {
   const common = useCommonStyles();
-  const { snapshot } = useRitsu();
+  const { snapshot, settings } = useRitsu();
+  const change = useChange();
   const app = snapshot!.app;
   return (
     <Section title="About">
-      <Setting label="Version">
+      <Setting label="Version" hint="A newer version is installed from here.">
         <Body1>
           Ritsu {app.version}
           {app.dev ? ' (development build)' : ''}
         </Body1>
+        <UpdateStatus />
+      </Setting>
+      <Setting
+        label="Look for updates"
+        hint="Once, a few seconds after Ritsu starts. Nothing is downloaded until you ask for it."
+      >
+        <Switch
+          aria-label="Look for updates automatically"
+          checked={settings.checkForUpdates}
+          onChange={(_, data) => void change({ checkForUpdates: data.checked })}
+        />
       </Setting>
       <Setting label="Data folder" hint="Settings, the queue and the downloaded engine live here.">
         <span className={common.monospace}>{app.dataDir}</span>

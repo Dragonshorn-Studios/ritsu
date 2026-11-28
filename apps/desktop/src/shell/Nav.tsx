@@ -58,12 +58,21 @@ const useStyles = makeStyles({
     fontSize: '12px',
     color: 'var(--text-secondary)',
   },
+  // Windows 11 marks a page that has something to say with a small dot.
+  updateDot: {
+    ...shorthands.margin('0', '10px', '0', '0'),
+    width: '8px',
+    height: '8px',
+    borderRadius: '4px',
+    flexShrink: 0,
+    backgroundColor: tokens.colorBrandForeground1,
+  },
 });
 
 /** The left-hand navigation, in the manner of Windows 11's settings pages. */
 export function Nav() {
   const styles = useStyles();
-  const { view, setView, jobs } = useRitsu();
+  const { view, setView, jobs, update } = useRitsu();
   const running = jobs.filter((job) => isActive(job.status)).length;
 
   return (
@@ -83,6 +92,9 @@ export function Nav() {
             <span className={styles.label}>{item.label}</span>
             {item.id === 'queue' && running > 0 && (
               <span className={styles.count}>{running}</span>
+            )}
+            {item.id === 'settings' && update.status === 'available' && (
+              <span className={styles.updateDot} role="img" aria-label="A newer version is available" />
             )}
           </button>
         );

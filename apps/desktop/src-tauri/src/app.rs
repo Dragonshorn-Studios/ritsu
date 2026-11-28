@@ -12,7 +12,7 @@ use tauri::window::{Effect, EffectsBuilder};
 use tauri::{Emitter, Manager, Theme, WebviewWindow};
 use tauri_plugin_notification::NotificationExt;
 
-use crate::commands;
+use crate::{commands, updater};
 
 pub const MAIN_WINDOW: &str = "main";
 
@@ -30,6 +30,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(log::LevelFilter::Info)
@@ -71,6 +72,8 @@ pub fn run() {
             commands::register_browser,
             commands::unregister_browser,
             commands::set_theme_mode,
+            updater::update_check,
+            updater::update_install,
         ])
         .setup(move |app| setup(app, service))
         .run(tauri::generate_context!())

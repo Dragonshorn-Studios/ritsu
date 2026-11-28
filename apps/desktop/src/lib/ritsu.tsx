@@ -20,7 +20,7 @@ import { isActive, type Job } from '@ritsu/protocol';
 import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 
 import { api, messageOf } from './api';
-import type { EngineProgress, Settings, Snapshot } from './types';
+import type { EngineProgress, Settings, Snapshot, UpdateInfo, UpdateProgress } from './types';
 import { DEFAULT_TEMPLATE } from './layout';
 
 export type View = 'queue' | 'library' | 'settings';
@@ -30,6 +30,20 @@ export interface ToastItem {
   text: string;
   intent: 'info' | 'success' | 'error';
 }
+
+/** Where looking for and installing a newer version of Ritsu stands. */
+export type UpdateState =
+  | { status: 'idle' }
+  | { status: 'checking' }
+  | { status: 'current' }
+  | { status: 'available'; info: UpdateInfo }
+  | { status: 'downloading'; received: number; total: number | null }
+  | { status: 'installing' }
+  /** Only a check the user asked for reports that it failed. */
+  | { status: 'failed'; message: string };
+
+/** How long after start-up the automatic look for a newer version begins. */
+const AUTOMATIC_CHECK_DELAY = 4000;
 
 /** What a fresh install starts with; the same defaults as the Rust side. */
 export const DEFAULT_SETTINGS: Settings = {
@@ -42,6 +56,7 @@ export const DEFAULT_SETTINGS: Settings = {
   chromeExtensionIds: [],
   autoRegisterHost: true,
   saveAlbumArtFile: false,
+  checkForUpdates: true,
 };
 
 export const VIEW_TITLES: Record<View, string> = {
@@ -77,9 +92,14 @@ interface RitsuContextValue {
   theme: Theme;
   view: View;
   toasts: ToastItem[];
+  update: UpdateState;
   setView: (view: View) => void;
   updateSettings: (patch: Partial<Settings>) => Promise<void>;
   refreshSnapshot: () => Promise<void>;
+  /** Looks for a newer release; resolves with it, or with `null` when there is none or the look failed. */
+  checkForUpdate: (automatic?: boolean) => Promise<UpdateInfo | null>;
+  /** Downloads the newest release and installs it, which on Windows replaces the running app. */
+  installUpdate: () => Promise<void>;
   notify: (text: string, intent?: ToastItem['intent']) => void;
   dismissToast: (id: number) => void;
   /** Shows an error to the user. */
@@ -99,6 +119,7 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
   const [systemDark, setSystemDark] = useState(() => darkQuery().matches);
   const [view, setView] = useState<View>('queue');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [update, setUpdate] = useState<UpdateState>({ status: 'idle' });
   const toastCounter = useRef(0);
   const settingsCounter = useRef(0);
   const shown = useRef(false);
@@ -138,10 +159,36 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
     }
   }, [report]);
 
+  const checkForUpdate = useCallback(async (automatic = false): Promise<UpdateInfo | null> => {
+    setUpdate({ status: 'checking' });
+    try {
+      const info = await api.updateCheck();
+      setUpdate(info ? { status: 'available', info } : { status: 'current' });
+      return info;
+    } catch (error) {
+      console.error(error);
+      // An automatic look that cannot reach the manifest is not news.
+      setUpdate(automatic ? { status: 'idle' } : { status: 'failed', message: messageOf(error) });
+      return null;
+    }
+  }, []);
+
+  const installUpdate = useCallback(async () => {
+    setUpdate({ status: 'downloading', received: 0, total: null });
+    try {
+      // On Windows the app is replaced and started again before this returns.
+      await api.updateInstall();
+    } catch (error) {
+      console.error(error);
+      setUpdate({ status: 'failed', message: messageOf(error) });
+    }
+  }, []);
+
   // Start-up: load everything, subscribe to events, then show the window.
   // The window starts hidden so that it never flashes white or unthemed.
   useEffect(() => {
     let disposed = false;
+    let automaticCheck: number | undefined;
     const unlisteners: UnlistenFn[] = [];
 
     (async () => {
@@ -158,6 +205,19 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
         setJobs(sortJobs([...active, ...finished]));
         // Keep the window material in step with a theme choice saved earlier.
         await api.setThemeMode(initial.settings.themeMode);
+        // A quiet look for a newer version, once start-up is out of the way.
+        // It is not for a development build, which must not be replaced by a
+        // release, nor for a first run that is still being set up.
+        const settlingIn = !initial.settings.libraryDir || !initial.engine.ready;
+        if (initial.settings.checkForUpdates && !initial.app.dev && !settlingIn && !disposed) {
+          automaticCheck = window.setTimeout(() => {
+            void checkForUpdate(true).then((found) => {
+              if (found) {
+                notify(`Ritsu ${found.version} is available. Install it under Settings.`);
+              }
+            });
+          }, AUTOMATIC_CHECK_DELAY);
+        }
       } catch (error) {
         if (!disposed) {
           setFailure(messageOf(error));
@@ -197,6 +257,18 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       listen<Settings>('settings://changed', (event) => {
         setSnapshot((current) => (current ? { ...current, settings: event.payload } : current));
       }),
+      listen<UpdateProgress>('update://progress', (event) => {
+        const { received, total } = event.payload;
+        setUpdate((current) => {
+          if (current.status !== 'downloading' && current.status !== 'installing') {
+            return current;
+          }
+          // The event for a complete download always carries the size.
+          return total !== null && received >= total
+            ? { status: 'installing' }
+            : { status: 'downloading', received, total };
+        });
+      }),
     ];
     for (const subscription of subscriptions) {
       subscription.then((unlisten) => {
@@ -225,6 +297,7 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
 
     return () => {
       disposed = true;
+      window.clearTimeout(automaticCheck);
       query.removeEventListener('change', onSchemeChange);
       for (const unlisten of unlisteners) {
         unlisten();
@@ -232,7 +305,7 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       void themeSubscription.then((unlisten) => unlisten());
       void focusSubscription.then((unlisten) => unlisten());
     };
-  }, [refreshSnapshot, report]);
+  }, [refreshSnapshot, report, notify, checkForUpdate]);
 
   const colorMode: ColorMode =
     settings.themeMode === 'system' ? (systemDark ? 'dark' : 'light') : settings.themeMode;
@@ -286,9 +359,12 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       theme,
       view,
       toasts,
+      update,
       setView,
       updateSettings,
       refreshSnapshot,
+      checkForUpdate,
+      installUpdate,
       notify,
       dismissToast,
       report,
@@ -303,8 +379,11 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       theme,
       view,
       toasts,
+      update,
       updateSettings,
       refreshSnapshot,
+      checkForUpdate,
+      installUpdate,
       notify,
       dismissToast,
       report,

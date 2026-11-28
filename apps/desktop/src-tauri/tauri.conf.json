@@ -55,5 +55,17 @@
         "type": "downloadBootstrapper"
       }
     }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/Dragonshorn-Studios/ritsu/releases/download/app-latest/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM0MzE2OUVFNzlENTRDMzYKUldRMlROVjU3bWt4eEdKQUx2N1JVL1pZUFlpcWdySURBTno4K2t3RjVGU3BTTnpkeHFuZE45TG0K",
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }
