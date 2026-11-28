@@ -69,8 +69,8 @@ jobs:
           if (-not $installer) { throw "No installer was produced" }
           $notes = "The installer is not code-signed, so Windows SmartScreen asks for confirmation the first time it runs."
           # A release for this tag may exist already, from an earlier run: then the file replaces the old one.
-          if (gh release view $TAG 2>$null) {
-            gh release upload $TAG $installer --clobber
+          if (gh release view $env:TAG 2>$null) {
+            gh release upload $env:TAG $installer --clobber
           } else {
-            gh release create $TAG $installer --title "Ritsu $TAG" --generate-notes --notes $notes
+            gh release create $env:TAG $installer --title "Ritsu $env:TAG" --generate-notes --notes $notes
           }

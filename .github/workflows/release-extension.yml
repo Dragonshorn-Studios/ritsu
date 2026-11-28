@@ -122,23 +122,24 @@ jobs:
           $assets = @(Get-ChildItem apps/extension/dist/zips -Filter *.zip | ForEach-Object FullName)
           $signed = @(Get-ChildItem apps/extension/dist/signed -Filter *.xpi -ErrorAction SilentlyContinue | ForEach-Object FullName)
           if ($assets.Count -eq 0) { throw "No extension zips were built" }
+          # Single quotes: in PowerShell a backtick is an escape character.
           $notes = @(
-            "Unpacked, unsigned builds of the extension:",
-            "- `ritsu-*-chrome.zip` is for the Chrome Web Store.",
-            "- `ritsu-*-chrome-dev.zip` is for Chrome's `"Load unpacked`".",
-            "- `ritsu-*-firefox.zip` is the Firefox build before signing."
+            'Unpacked builds of the extension:',
+            '- ritsu-*-chrome.zip is for the Chrome Web Store.',
+            '- ritsu-*-chrome-dev.zip is for Chrome''s "Load unpacked".',
+            '- ritsu-*-firefox.zip is the Firefox build before signing.'
           )
           if ($signed.Count -gt 0) {
-            $notes += "- The `.xpi` is the Firefox build signed by Mozilla; install it by opening it with Firefox."
+            $notes += '- The .xpi is the Firefox build signed by Mozilla; install it by opening it with Firefox.'
           } else {
-            $notes += "- No signed `.xpi` in this release: signing was not requested."
+            $notes += '- No signed .xpi in this release: signing was not requested.'
           }
-          $title = "Ritsu extension $TAG"
+          $title = "Ritsu extension $env:TAG"
           $body = $notes -join "`n"
           # A release for this tag may exist already: from an earlier run, or
           # from a rehearsal that did not sign. Then the files are added to it.
-          if (gh release view $TAG 2>$null) {
-            gh release upload $TAG @assets @signed --clobber
+          if (gh release view $env:TAG 2>$null) {
+            gh release upload $env:TAG @assets @signed --clobber
           } else {
-            gh release create $TAG @assets @signed --title $title --notes $body
+            gh release create $env:TAG @assets @signed --title $title --notes $body
           }
