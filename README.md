@@ -1,76 +1,195 @@
-# Ritsu
+<p align="center">
+  <img src="docs/icon.png" alt="Ritsu" width="112" height="112">
+</p>
 
-Ritsu turns YouTube links into a sorted, tagged MP3 library. Paste a link in
-the app, or click the Ritsu button in Chrome or Firefox while a video is open;
-Ritsu downloads it, works out the artist, album and title, writes the tags
-with the cover, and files it as `Artist/Album/01 - Title.mp3`.
+<h1 align="center">Ritsu</h1>
 
-![The library, with an album open](docs/library.png)
+<p align="center">
+  YouTube links in, a sorted and tagged MP3 library out.<br>
+  A Windows app, with a browser extension for Chrome and Firefox.
+</p>
 
-- A Windows 11 app: Fluent UI, follows the system light or dark theme and
-  accent color, with the Windows material behind it.
-- Downloads through [yt-dlp](https://github.com/yt-dlp/yt-dlp), so playlists
-  and everything else yt-dlp understands work too.
-- Tags are checked and edited before anything is downloaded, and can be
-  changed afterwards for a track or for a whole album.
-- Covers for a track or an album, from an image file, the clipboard or a link.
+<p align="center">
+  <a href="https://github.com/Dragonshorn-Studios/ritsu/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Dragonshorn-Studios/ritsu/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/Dragonshorn-Studios/ritsu/releases"><img alt="App release" src="https://img.shields.io/github/v/release/Dragonshorn-Studios/ritsu?filter=app-v*&amp;label=app&amp;style=flat-square"></a>
+  <a href="https://github.com/Dragonshorn-Studios/ritsu/releases"><img alt="Extension release" src="https://img.shields.io/github/v/release/Dragonshorn-Studios/ritsu?filter=ext-v*&amp;label=extension&amp;style=flat-square&amp;color=orange"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/Dragonshorn-Studios/ritsu?style=flat-square"></a>
+  <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?style=flat-square">
+</p>
 
-## How it fits together
+<p align="center">
+  <a href="#-install">Install</a> ·
+  <a href="#-usage">Usage</a> ·
+  <a href="#-browser-extension">Extension</a> ·
+  <a href="#-how-it-works">How it works</a> ·
+  <a href="#-development">Development</a> ·
+  <a href="docs/releasing.md">Releasing</a> ·
+  <a href="#-troubleshooting">Troubleshooting</a> ·
+  <a href="#-license">License</a>
+</p>
 
-```
-Browser extension (popup, context menu)
-   │ native messaging: the browser starts ritsu.exe and talks to it over stdio
-   ▼
-ritsu.exe in "host" mode
-   │ named pipe  \\.\pipe\info.dragonshorn.ritsu   (starts the app if it is not running)
-   ▼
-Ritsu app
-   ├── queue worker ── yt-dlp ── ffmpeg ──► MP3 ──► tags + cover ──► Artist/Album/
-   └── window (React), talking to the same core over Tauri commands
-```
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/library-light.webp">
+  <img alt="The Ritsu window, with the Library showing Rick Astley's albums and one of them open with its cover and tracks" src="docs/library-dark.webp" width="1180">
+</picture>
 
-A web page cannot reach the app: it listens on a named pipe, which only
-local programs can open. The browsers only start the host for extensions
-whose ids the app has allowed.
+Ritsu downloads music from YouTube and keeps it in order. Paste a link in the
+app, or click the Ritsu button in the browser while a video is open: Ritsu
+downloads it with [yt-dlp](https://github.com/yt-dlp/yt-dlp), works out the
+artist, album and title, writes the tags with the cover, and files it as
+`Artist/Album/01 - Title.mp3`.
 
-| Folder | What it is |
-|---|---|
-| `crates/ritsu-core` | Everything except the window: queue, downloads, tags, library, the pipe server, the native host, the browser registration |
-| `apps/desktop` | The window (React, Fluent UI) and the thin Tauri layer that connects it to the core |
-| `apps/extension` | The browser extension: popup, context menu, and the per-browser build |
-| `packages/protocol` | The messages and shapes both sides share, with fixtures that tests in Rust and TypeScript both check |
-| `packages/ui-theme` | The Fluent themes, colored by the Windows accent color |
+## ✨ Features
 
-## Using it
+- **Tags are checked before anything is downloaded**, and can be changed
+  afterwards for a track or for a whole album.
+- **A library that browses by artist and album**, with covers, ready for
+  Windows Explorer and players such as MediaMonkey.
+- **Playlists.** Queue a whole playlist; each video is tagged from its own
+  metadata.
+- **Looks like Windows 11.** Fluent UI, the light or dark theme of the
+  system, its accent color, and the Mica material behind the window.
+- **Covers from an image file, the clipboard or a link**, for a track or for
+  every track of an album.
+- **Updates itself.** Updates are signed and checked before they are applied.
+- **Nothing bundled.** The engine (yt-dlp and ffmpeg) is fetched on first run
+  from the projects' own releases, with the checksums verified.
 
-### The app
+## 📦 Install
 
-Run the installer from the releases. It is not code-signed, so Windows
-SmartScreen asks for confirmation the first time. It installs for the current
-user only, into `%LOCALAPPDATA%\Ritsu`, without asking for an administrator.
-The engine Ritsu downloads and its logs live in that folder too; the settings
-and the queue are in `%APPDATA%\Ritsu`. Uninstalling removes the first, not
-the second.
+1. Download the installer, `Ritsu_<version>_x64-setup.exe`, from the
+   [latest release](https://github.com/Dragonshorn-Studios/ritsu/releases/latest).
+2. Run it. It is not code-signed, so Windows SmartScreen asks for
+   confirmation the first time ("More info" → "Run anyway"). It installs for
+   the current user only, into `%LOCALAPPDATA%\Ritsu`, without asking for an
+   administrator.
+3. On first start, choose a music folder and let Ritsu fetch its engine:
+   yt-dlp (about 23 MB) and ffmpeg (about 80 MB). Neither is bundled with the
+   installer. Copies already on the `PATH` are used as well.
+4. For the button in the browser, add the [extension](#-browser-extension).
 
-On first start, choose a music folder and let Ritsu fetch its engine: yt-dlp
-(about 23 MB) and ffmpeg (about 80 MB), from their official releases, with
-the checksums checked. Neither is bundled with the installer. Copies already
-on the `PATH` are used as well.
+Windows 10 or 11. The translucent Mica material is Windows 11 only; on
+Windows 10 the window gets acrylic blur instead. The engine and the logs live
+in `%LOCALAPPDATA%\Ritsu`, the settings and the queue in `%APPDATA%\Ritsu`.
+Uninstalling removes the first, not the second.
+
+## 🚀 Usage
+
+### Adding a download
+
+Paste a link at the top of the Queue and press Enter, or send the page from
+the browser. Before anything is downloaded, Ritsu shows what it worked out:
+the tags, the cover from the video, and the path the file will get. Change
+whatever is wrong and press Download.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/add-light.webp">
+  <img alt="The download dialog: the video's title and thumbnail, its tags filled in, and the path the file will be saved to" src="docs/add-dark.webp" width="1180">
+</picture>
+
+Titles lose their decorations, such as "(Official Video)", "[Cover]",
+"「Cover」" or "[4K Remaster]". A version that names a different recording
+stays: "(Live at Wembley)", "(Acoustic)", "(Karaoke)".
 
 Finished files land in the music folder according to the layout in Settings,
 by default `{artist}/{album}/{track} - {title}`. Tracks without an album go
 straight under the artist.
 
+### The queue
+
+Downloads run one at a time, in order. Each shows its progress, speed and
+time left, and can be cancelled. What finished stays in the list, where it
+can be played, shown in its folder, or removed with or without its file.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/queue-light.webp">
+  <img alt="The Queue: one download in progress with a bar and a speed, three waiting behind it, and a list of finished downloads" src="docs/queue-dark.webp" width="1180">
+</picture>
+
+### The library
+
+The Library reads the music folder, not a database of its own: artists on the
+left, their albums in the middle, and the tracks of the open album on the
+right, with its cover. Play a track, show it in its folder, or edit its tags;
+edits to the album apply to every track in it. "Rescan" picks up files that
+were added or changed outside Ritsu.
+
+### Tags, covers and MediaMonkey
+
+In the Library, opening an album shows its cover with buttons under it:
+
+- **Image…**, **Paste** and **Link…** set a cover for *every track in the
+  album*. **Remove** takes it away again. Each track's row has its own cover
+  button for a cover that differs from the album's.
+- **Edit album…** changes the album's name, album artist, year and genre for
+  all of its tracks, and moves them to where the folder layout puts them now.
+
+Whatever the image comes in as, it is embedded in each file as a JPEG front
+cover. The tags are ID3v2.3, the version MediaMonkey writes itself, with the
+album artist filled in from the artist when an album has none of its own, so
+that the album shows as one album. MediaMonkey reads embedded covers on its
+own; it picks up changed files on its next library scan.
+
+Windows folder pictures and some players look for a file instead. Settings →
+Music folder → "Cover files" makes Ritsu also keep each album's cover as
+`cover.jpg` in its folder.
+
+### Settings
+
+<details>
+<summary>Music folder, folder layout, audio quality, covers, notifications, appearance, the engine, the browser extension, updates</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/settings-light.webp">
+  <img alt="The Settings page: music folder, folder layout, audio quality, cover files, notifications, theme and accent color" src="docs/settings-dark.webp" width="1180">
+</picture>
+
+</details>
+
 ### Updates
 
 A few seconds after it starts, Ritsu looks for a newer version. When there is
-one, Settings gets a dot, and its About section offers "Download and install".
-Nothing is downloaded before that. The installer that comes down is checked
-against a signature first, then replaces the app and starts the new version;
-a progress bar shows while it installs. The look can be turned off in the
-same place.
+one, Settings gets a dot, and its About section offers "Download and
+install". Nothing is downloaded before that. The installer that comes down is
+checked against a signature first, then replaces the app and starts the new
+version; a progress bar shows while it installs. The look can be turned off
+in the same place.
 
-### The extension
+## 🧩 Browser extension
+
+The extension adds a Ritsu button to the toolbar. On a YouTube video, its
+popup shows the tags the app worked out, to change or to download as they
+are. It asks the app first what it already has for the video: one that is
+downloading right now shows its progress, and one that is in the library says
+so, with a "Download again" button. What the app answered about a page is
+kept for an hour, for the twenty pages seen last, so opening the popup again
+on the same page is instant; an app too old for the question costs only
+that. A **Single** checkbox files a track under its own title, as
+`<Title> (Single)`. On any link to a YouTube video, the context menu has
+"Download audio with Ritsu".
+
+<table>
+  <tr>
+    <th>A video, looked up</th>
+    <th>A video that is in the library already</th>
+  </tr>
+  <tr>
+    <td>
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="docs/popup-form-light.webp">
+        <img alt="The extension's popup with a video's thumbnail, title and tags, and a Download MP3 button" src="docs/popup-form-dark.webp" width="376">
+      </picture>
+    </td>
+    <td>
+      <picture>
+        <source media="(prefers-color-scheme: light)" srcset="docs/popup-saved-light.webp">
+        <img alt="The extension's popup saying the video is already in the library, with Edit and Download again buttons" src="docs/popup-saved-dark.webp" width="376">
+      </picture>
+    </td>
+  </tr>
+</table>
+
+### Installing it
 
 - **Chrome, for development**: `chrome://extensions` → Developer mode →
   "Load unpacked" → the `apps/extension/dist/chrome-dev` folder. This build
@@ -83,54 +202,49 @@ same place.
   `about:debugging` → This Firefox → "Load Temporary Add-on" → any file in
   `apps/extension/dist/firefox`.
 
-The popup asks the app first what it already has for the video in the tab. One
-that is downloading right now shows its progress; one that is in the library
-says so, with a "Download again" button. Only otherwise does it look the video
-up, and what the app answered is kept for an hour, for the twenty pages seen
-last, so opening the popup again on the same page is instant. An app too old
-to know the question costs only that. A **Single** checkbox files a
-track under its own title, as `<Title> (Single)`. Titles lose decorations such
-as "(Official Video)", "[Cover]" or "「Cover」", in the popup as in the app.
-
 The app registers itself with both browsers on every start (the registry
 entries under `HKEY_CURRENT_USER` only; no administrator rights needed), so
 the extension works after the app has run once. If the app is not running
 when the extension needs it, the browser-launched host starts it.
 
-**Updates.** The browser updates an extension on its own; Ritsu has no hand
-in it. A copy installed from the Chrome Web Store follows the store. A copy
-of the Firefox build installed from the signed `.xpi` keeps itself up to
-date through an update manifest that every signed release publishes: the
-add-on says where, and Firefox looks there about once a day. A copy loaded
-unpacked never updates; build it again. The Chrome build reaches people only
-through the Web Store, and uploading there is not part of the release yet
-(issue #6).
+### Updates
 
-### Covers and MediaMonkey
+The browser updates an extension on its own; Ritsu has no hand in it. A copy
+installed from the Chrome Web Store follows the store. A copy of the Firefox
+build installed from the signed `.xpi` keeps itself up to date through an
+update manifest that every signed release publishes: the add-on says where,
+and Firefox looks there about once a day. A copy loaded unpacked never
+updates; build it again. The Chrome build reaches people only through the
+Web Store, and uploading there is not part of the release yet (issue #6).
 
-In the Library, opening an album shows its cover with buttons under it:
+## 🧠 How it works
 
-- **Image…**, **Paste** and **Link…** set a cover for *every track in the
-  album*. **Remove** takes it away again. Each track's row has its own cover
-  button for a cover that differs from the album's.
-- **Edit album…** changes the album's name, album artist, year and genre for
-  all of its tracks, and moves them to where the folder layout puts them now.
+```mermaid
+flowchart LR
+    extension[Browser extension] -- "native messaging" --> host[ritsu.exe as host]
+    host -- "named pipe" --> app[Ritsu app]
+    app -- "Tauri commands" --- window[Window]
+    app --> worker[Queue worker] --> engine[yt-dlp and ffmpeg] --> folder[(Music folder)]
+```
 
-Whatever the image comes in as, it is embedded in each file as a JPEG front
-cover. The tags are ID3v2.3 (the version MediaMonkey writes itself), with the
-album artist filled in from the artist when an album has none of its own, so
-that the album shows as one album. MediaMonkey reads embedded covers on its
-own; it picks up changed files on its next library scan.
+The browser starts `ritsu.exe` as a native messaging host, which relays to
+the running app over a named pipe (`\\.\pipe\info.dragonshorn.ritsu`), and
+starts the app when it is not running. A web page cannot reach that pipe, so
+nothing running in a tab can talk to the app; and the browsers only start
+the host for the extensions whose ids the app has allowed.
 
-Windows folder pictures and some players look for a file instead. Settings →
-Music folder → "Cover files" makes Ritsu also keep each album's cover as
-`cover.jpg` in its folder.
+| Folder | What it is |
+|---|---|
+| `crates/ritsu-core` | Everything except the window: queue, downloads, tags, library, the pipe server, the native host, the browser registration |
+| `apps/desktop` | The window (React, Fluent UI) and the thin Tauri layer that connects it to the core |
+| `apps/extension` | The browser extension: popup, context menu, and the per-browser build |
+| `packages/protocol` | The messages and shapes both sides share, with fixtures that tests in Rust and TypeScript both check |
+| `packages/ui-theme` | The Fluent themes, colored by the Windows accent color |
 
-## Development
+## 🔧 Development
 
 Needs Node 22 or later, Rust (stable, MSVC) and the Visual Studio "Desktop
-development with C++" workload. Windows 11 for the Mica material; on Windows
-10 the window gets acrylic blur instead.
+development with C++" workload.
 
 ```sh
 npm install
@@ -163,126 +277,12 @@ other and add the case to the fixtures in `packages/protocol/fixtures`: the
 Rust and TypeScript tests both decode them, so the two sides cannot drift
 apart unnoticed.
 
-## Releasing
+### Releasing
 
-The app and the extension have versions of their own and are released on
-their own. Both are released the same way: set the version, get it onto
-`main`, then make the release on GitHub. No tag is pushed by hand: making the
-release makes the tag, and making the tag starts the workflow, which builds
-that commit and adds its files to the release.
+The release process, the updater's signatures and Firefox signing are in
+[docs/releasing.md](docs/releasing.md).
 
-### The app
-
-1. Set the version. One command changes every file that holds it:
-
-   ```sh
-   npm run bump -- app 0.1.1
-   ```
-
-   It prints the tag that belongs to the version. A version is three numbers
-   with an optional pre-release, such as `1.0.0-beta.1`. Build metadata after
-   a plus is refused, because a release tag cannot carry it.
-2. Commit, open a pull request, and wait until it is merged and CI is green.
-3. On GitHub, under Releases, choose "Draft a new release". Pick the tag
-   `app-v0.1.1`: GitHub offers to create it. Write the title and the notes,
-   and publish the release.
-
-"Release app" starts as soon as the tag exists. It builds the installer on
-Windows, signs it, writes the update manifest, and adds all three to that
-release. The title and the notes stay as they were written. Every installed
-copy of Ritsu finds the release the next time it starts.
-
-If the tag does not match the version, the run stops with a message and the
-release stays empty. Delete that release and its tag, then make one with the
-right name. A draft makes no tag, so nothing runs until the draft is
-published. Pushing the tag from the command line works just as well
-(`git tag app-v0.1.1 && git push origin app-v0.1.1`): a run that finds the
-release there already adds to it.
-
-GitHub makes a new release the "Latest" one by default. Only the app's newest
-plain release is meant to be that. So each workflow's first step takes the
-mark off the release and puts it straight back on the app's newest plain
-release; at the end of an app release it moves the mark to that release if it
-is the newest now. A pre-release made on GitHub without being ticked as one
-is marked as a pre-release the same way.
-
-The same workflow can be run by hand from the Actions tab. It builds whatever
-is picked under "Use workflow from", a branch or a tag. Without "Publish"
-checked, it only attaches the installer, its signature and the manifest to
-the run: a way to try a release without publishing one. A by-hand run that
-publishes makes the tag if it is not there yet, on the commit it built.
-
-### The extension
-
-1. Set the version: `npm run bump -- extension 0.1.1`
-2. Commit, open a pull request, and wait until it is merged.
-3. Make the release on GitHub as above, with the tag `ext-v0.1.1`.
-
-"Release extension" builds the three zips, has the Firefox build signed by
-Mozilla, and adds all of them to the release. A signed release also gets an
-update manifest, `updates.json`, which the workflow publishes in a release
-of its own as well, named `ext-latest`: that is the address the add-on
-carries, where Firefox looks for a newer version. Do not delete it. As with
-the app, only a newer version moves it. An extension release is never
-"Latest"; the workflow takes that mark off as above.
-
-Mozilla signs each version of an add-on exactly once. A release made this way
-signs without asking. A run started by hand from the Actions tab signs only
-when "sign" is checked, and publishes the zips to the release named after the
-version either way. When signing fails because that version exists already,
-Ritsu needs the next version number: a signed version cannot be signed again,
-even if its release here was deleted.
-
-### How the updater finds a release
-
-Installed copies of Ritsu read one address: the `latest.json` of the release
-tagged `app-latest`. Every release of the app puts its manifest there as well
-as into its own release, so that releasing the extension in between never
-hides it. That is all the release `app-latest` is for. Do not delete it; the
-next release would bring it back.
-
-Only a newer release moves it. Running the workflow again for an older release
-replaces that release's own files and stops there, so repairing an old release
-never turns the shared manifest back. A pre-release, such as `1.0.0-beta.1`,
-is published as a pre-release and offered to nobody: installed copies are
-shown plain releases only, so a pre-release is for those who get it by hand.
-
-Each installer is signed with a key of Ritsu's own. The private key and its
-password are the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; the public key is in
-`apps/desktop/src-tauri/tauri.conf.json`. An update is accepted only when that
-public key verifies the signature, and the signature carries the version the
-manifest announces. So nobody who could tamper with the manifest can push an
-update that was not built from a release here, nor an older one.
-
-**Keep a backup of `.secrets/updater.key` and `.secrets/updater.key.password`
-outside this machine.** Without them, no later version can be made that
-existing installs accept; each would have to be updated by running its
-installer. `npm run gen:updater-key` makes a new pair, and refuses to replace
-one that exists. `npm run build:signed` builds a signed installer by hand.
-
-These signatures are for the updater only. The installer itself is not
-code-signed for Windows, so SmartScreen still asks the first time it runs.
-
-### Signing for Firefox
-
-Signing needs the credentials from
-[addons.mozilla.org](https://addons.mozilla.org/developers/addon/api/key).
-The workflow reads them as `FIREFOX_JWT_ISSUER` and `FIREFOX_JWT_SECRET`. They
-are secrets of the Dragonshorn-Studios organization, set once under its
-Settings > Secrets and variables > Actions, so that every repository in the
-organization signs with the same keys. A repository outside the organization
-needs two secrets with these names of its own.
-
-The job runs in the `amo-signing` environment. That environment holds no
-secrets. It gives the signings a record of their own under Deployments, and it
-is where to require a reviewer's approval before one (Settings > Environments).
-
-`web-ext`, the tool that signs, is a dev dependency fixed by the lockfile, and
-the workflows call it with `npx --no-install`: the keys only ever reach that
-build of the tool, never a copy fetched from npm on the spot.
-
-## Troubleshooting
+## 🧪 Troubleshooting
 
 **`LNK1104: cannot open file 'msvcrt.lib'` when building.** More than one
 Visual Studio installation is on the machine and Rust picked an incomplete
@@ -306,16 +306,19 @@ there is no connection, or the release `app-latest` is missing (the next
 release of the app brings it back). A development build is never updated;
 those have to be installed from a release by hand.
 
-## License
+## 🤝 Contributing
+
+Issues and pull requests are welcome. Every change goes through a pull
+request that CI checks: formatting, clippy and the tests for Rust; typecheck,
+tests and the extension build for TypeScript. The installer is built on every
+push to `main`, not on pull requests.
+
+## 📄 License
 
 Ritsu is released under the MIT license; the text is in [LICENSE](LICENSE).
-The engine it downloads at run time is not part of Ritsu, and keeps the
-licenses named below.
 
-## Third-party software
-
-Ritsu is built with [Tauri](https://tauri.app) and
-[Fluent UI](https://fluent2.net). At run time it downloads yt-dlp (The
-Unlicense) and a shared build of ffmpeg (LGPL) from their own release pages;
-they are kept in `%LOCALAPPDATA%\Ritsu\engine` and can be deleted there at
-any time.
+It is built with [Tauri](https://tauri.app) and [Fluent UI](https://fluent2.net).
+At run time it downloads yt-dlp (The Unlicense) and a shared build of ffmpeg
+(LGPL) from their own release pages; the engine is not part of Ritsu, keeps
+the licenses named here, and can be deleted from `%LOCALAPPDATA%\Ritsu\engine`
+at any time.
