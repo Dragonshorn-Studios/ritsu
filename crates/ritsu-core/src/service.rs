@@ -853,4 +853,25 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, crate::error::ErrorCode::InvalidUrl);
     }
+
+    #[test]
+    fn history_names_no_library_without_a_music_folder() {
+        // Nothing can be in a folder that was never chosen, whatever the
+        // list says; a download still waiting is still worth following.
+        let service = service();
+        let mut saved = Job::new("https://youtu.be/abc", JobSource::Extension);
+        saved.video_id = "abc".into();
+        saved.file_path = Some("Artist/Album/01 - Song.mp3".into());
+        saved.set_status(JobStatus::Done);
+        service.db.insert(&saved).unwrap();
+        let mut waiting = Job::new("https://www.youtube.com/shorts/abc", JobSource::Extension);
+        waiting.video_id = "abc".into();
+        let waiting = service.db.insert(&waiting).unwrap();
+
+        let found = service.history(&["https://youtu.be/abc".into()]).unwrap();
+        assert_eq!(
+            found.iter().map(|job| job.id).collect::<Vec<_>>(),
+            vec![waiting.id]
+        );
+    }
 }

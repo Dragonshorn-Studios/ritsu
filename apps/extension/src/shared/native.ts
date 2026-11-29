@@ -15,6 +15,7 @@ import {
   type EnqueueItem,
   type ErrorCode,
   type Job,
+  type NativeError,
   type Pong,
   type ProbeResult,
 } from '@ritsu/protocol';
@@ -31,7 +32,7 @@ const REQUEST_TIMEOUT_MS = 60000;
 /** An error from the app, or from the attempt to reach it. */
 export class RitsuError extends Error {
   constructor(
-    public readonly code: ErrorCode | 'host_unreachable' | 'internal',
+    public readonly code: ErrorCode | 'host_unreachable' | 'unsupported' | 'internal',
     message: string,
   ) {
     super(message);
@@ -74,7 +75,13 @@ export class RitsuConnection {
   private nextId = 1;
   private readonly pending = new Map<
     number,
-    { resolve: (data: unknown) => void; reject: (error: RitsuError) => void; timer: ReturnType<typeof setTimeout> }
+    {
+      resolve: (data: unknown) => void;
+      reject: (error: RitsuError) => void;
+      timer: ReturnType<typeof setTimeout>;
+      /** The popup can do without the answer: an older app may not know the request. */
+      optional: boolean;
+    }
   >();
   private closed = false;
 
@@ -116,7 +123,7 @@ export class RitsuConnection {
 
   /** What became of each of these videos: the job still waiting or running for it, and its newest download. */
   history(urls: string[]): Promise<Job[]> {
-    return this.request({ type: 'history', urls }, jobList);
+    return this.request({ type: 'history', urls }, jobList, { optional: true });
   }
 
   /** Brings the app's window to the front. */
@@ -136,7 +143,11 @@ export class RitsuConnection {
     this.port.disconnect();
   }
 
-  private request<T>(message: Record<string, unknown>, schema: z.ZodType<T>): Promise<T> {
+  private request<T>(
+    message: Record<string, unknown>,
+    schema: z.ZodType<T>,
+    { optional = false }: { optional?: boolean } = {},
+  ): Promise<T> {
     if (this.closed) {
       return Promise.reject(new RitsuError('host_unreachable', 'The connection to Ritsu is closed.'));
     }
@@ -149,6 +160,7 @@ export class RitsuConnection {
       }, REQUEST_TIMEOUT_MS);
       this.pending.set(id, {
         timer,
+        optional,
         resolve: (data) => {
           const parsed = schema.safeParse(data);
           if (parsed.success) {
@@ -174,9 +186,9 @@ export class RitsuConnection {
       return;
     }
     if (response.data.id === null) {
-      // Nobody asked for this: the host itself is in trouble.
+      // A failure sent under no id at all.
       if (!response.data.ok) {
-        this.onDisconnect(new RitsuError(response.data.error.code, response.data.error.message));
+        this.unsolicited(response.data.error);
       }
       return;
     }
@@ -191,6 +203,28 @@ export class RitsuConnection {
     } else {
       const { code, message: text } = response.data.error;
       waiter.reject(new RitsuError(code, text));
+    }
+  }
+
+  /**
+   * A failure sent under no id. Either the host itself is in trouble, or an
+   * older app was asked something it does not know, and cannot say which
+   * request it refused. A request the popup can do without is refused here
+   * and the rest carries on; anything else means the connection is lost.
+   */
+  private unsolicited(error: NativeError) {
+    const optional =
+      error.code === 'invalid_request'
+        ? [...this.pending].filter(([, waiter]) => waiter.optional)
+        : [];
+    if (optional.length === 0) {
+      this.onDisconnect(new RitsuError(error.code, error.message));
+      return;
+    }
+    for (const [id, waiter] of optional) {
+      this.pending.delete(id);
+      clearTimeout(waiter.timer);
+      waiter.reject(new RitsuError('unsupported', error.message));
     }
   }
 

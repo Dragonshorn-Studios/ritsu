@@ -30,44 +30,27 @@ import {
   trackLabel,
   type EnqueueItem,
   type Job,
-  type ProbeResult,
   type TrackMeta,
 } from '@ritsu/protocol';
 
 import { extension } from '../shared/browser';
 import { RitsuConnection, RitsuError, toRitsuError } from '../shared/native';
 import { classifyLink, looksLikeLink, pageKey } from '../shared/youtube';
-import { downloadsOf, settledView, singleAlbum, tagsOf, videoOf } from './page';
+import {
+  after,
+  againOf,
+  downloadsOf,
+  editOf,
+  openPage,
+  singleAlbum,
+  tagsOf,
+  type PageSource,
+  type PageState,
+  type PlaylistProbe,
+} from './page';
 import { ProbeCache } from './probeCache';
 
-type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
-type PlaylistProbe = Extract<ProbeResult, { kind: 'playlist' }>;
-
-type Paste = { kind: 'paste' };
-type Saved = { kind: 'saved'; job: Job };
-
-type State =
-  | { kind: 'loading'; message: string }
-  | Paste
-  /**
-   * Ready to download. While `checking`, the form came from what the app
-   * said last time and the app has not said yet whether this video is
-   * already waiting or in the library; the button waits for that.
-   */
-  | {
-      kind: 'form';
-      probe: TrackProbe;
-      track: TrackMeta;
-      single: boolean;
-      checking: boolean;
-      /** Where "Back" leads: to the paste box, or to the page the form was opened from. */
-      back: Paste | Saved;
-    }
-  /** A playlist, with the downloads the app already has for its entries. */
-  | { kind: 'playlist'; probe: PlaylistProbe; known: Job[] }
-  | { kind: 'working'; jobs: Job[] }
-  | Saved
-  | { kind: 'error'; error: RitsuError };
+type State = PageState | { kind: 'error'; error: RitsuError };
 
 const useStyles = makeStyles({
   // The popup is at least this tall, and the theme paints all of it.
@@ -343,93 +326,45 @@ export function App() {
 
   const fail = (error: unknown) => setState({ kind: 'error', error: toRitsuError(error) });
 
-  /** What the app already has for these links; nothing when it cannot say. */
-  const askHistory = async (urls: string[]): Promise<Job[]> => {
-    try {
-      return await connection.current!.history(urls);
-    } catch {
-      // An app that does not know the request yet only costs what it could
-      // have said; one that cannot be reached is reported by the disconnect.
-      return [];
-    }
-  };
+  /** What the popup may ask, as `openPage` needs it. */
+  const source = useMemo(
+    (): PageSource => ({
+      kept: (link) => cache.read(pageKey(link)),
+      history: async (urls) => {
+        try {
+          return await connection.current!.history(urls);
+        } catch {
+          // An app that does not know the request only costs what it could
+          // have said; one that cannot be reached is reported by the disconnect.
+          return [];
+        }
+      },
+      // The answer is kept for the next opening.
+      probe: async (link) => {
+        const probe = await connection.current!.probe(link);
+        await cache.write(pageKey(link), probe);
+        return probe;
+      },
+    }),
+    [cache],
+  );
 
-  /** Asks the app what a link is, and keeps the answer for the next opening. */
-  const lookUp = async (link: string, mine: number): Promise<ProbeResult | null> => {
-    let probe: ProbeResult;
+  /** Shows a page. The steps come from `openPage`; none arrives once another page is asked for. */
+  const open = async (link: string, { again = false }: { again?: boolean } = {}) => {
+    const mine = ++generation.current;
     try {
-      probe = await connection.current!.probe(link);
+      for await (const step of openPage(link, source, { again })) {
+        if (mine !== generation.current) {
+          break;
+        }
+        // An error already shown, such as the connection breaking off, stays.
+        setState((current) => (current.kind === 'error' ? current : after(step, current)));
+      }
     } catch (error) {
       if (mine === generation.current) {
         fail(error);
       }
-      return null;
     }
-    if (mine !== generation.current) {
-      return null;
-    }
-    await cache.write(pageKey(link), probe);
-    return mine === generation.current ? probe : null;
-  };
-
-  /**
-   * Shows a page. What the app already knows about it comes first, then what
-   * it said last time; only a page never seen before is looked up afresh.
-   * `again` skips what was said last time.
-   */
-  const open = async (link: string, { again = false } = {}) => {
-    const mine = ++generation.current;
-    const cached = again ? null : await cache.read(pageKey(link));
-    if (mine !== generation.current) {
-      return;
-    }
-    if (cached?.kind === 'track') {
-      setState({
-        kind: 'form',
-        probe: cached,
-        track: cached.track,
-        single: false,
-        checking: true,
-        back: { kind: 'paste' },
-      });
-    } else if (cached) {
-      setState({ kind: 'playlist', probe: cached, known: [] });
-    } else {
-      setState({ kind: 'loading', message: 'Looking up the video…' });
-    }
-
-    // A video being downloaded right now, or already in the library, is
-    // shown as that; its tags need no lookup.
-    const settled = settledView(await askHistory([link]));
-    if (mine !== generation.current) {
-      return;
-    }
-    if (settled) {
-      setState(settled);
-      return;
-    }
-    const probe = cached ?? (await lookUp(link, mine));
-    if (!probe || mine !== generation.current) {
-      return;
-    }
-    if (probe.kind === 'track') {
-      // Whatever the user typed into the cached form meanwhile is kept.
-      setState((current) =>
-        current.kind === 'form' && current.probe.url === probe.url
-          ? { ...current, checking: false }
-          : { kind: 'form', probe, track: probe.track, single: false, checking: false, back: { kind: 'paste' } },
-      );
-      return;
-    }
-    const known = await askHistory(probe.entries.map((entry) => entry.url));
-    if (mine !== generation.current) {
-      return;
-    }
-    setState((current) =>
-      current.kind === 'playlist' && current.probe.url === probe.url
-        ? { ...current, known }
-        : { kind: 'playlist', probe, known },
-    );
   };
 
   /** Shows another page, so that nothing still loading for this one arrives later. */
@@ -648,27 +583,8 @@ export function App() {
         {state.kind === 'saved' && (
           <SavedView
             job={state.job}
-            onEdit={() =>
-              leave({
-                kind: 'form',
-                probe: videoOf(state.job),
-                track: state.job.track,
-                single: false,
-                checking: false,
-                back: state,
-              })
-            }
-            onDownloadAgain={() =>
-              void download([
-                {
-                  url: state.job.url,
-                  track: state.job.track,
-                  title: state.job.title,
-                  thumbnail: state.job.thumbnail,
-                  durationSec: state.job.durationSec,
-                },
-              ])
-            }
+            onEdit={() => leave(editOf(state.job))}
+            onDownloadAgain={() => void download(againOf(state.job))}
           />
         )}
 

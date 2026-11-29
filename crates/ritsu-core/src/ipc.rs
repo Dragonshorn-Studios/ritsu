@@ -104,10 +104,21 @@ pub fn respond(service: &Service, frame: &[u8]) -> Option<NativeResponse> {
                 Err(error) => NativeResponse::failure(id, &error),
             }
         }
-        Err(error) => NativeResponse::failure(
-            None,
-            &Error::invalid_request(format!("Ritsu did not understand that request ({error}).")),
-        ),
+        Err(error) => {
+            // A request this app does not know still names itself. Refusing
+            // it under that id answers the caller; an id of null would tell
+            // it the host itself is in trouble, and a newer extension would
+            // give up on an app that is merely older.
+            let id = serde_json::from_slice::<serde_json::Value>(frame)
+                .ok()
+                .and_then(|value| value.get("id").and_then(serde_json::Value::as_u64));
+            NativeResponse::failure(
+                id,
+                &Error::invalid_request(format!(
+                    "Ritsu did not understand that request ({error})."
+                )),
+            )
+        }
     })
 }
 
@@ -270,5 +281,24 @@ mod tests {
         let reply = respond(&service, br#"{"id":3,"type":"show"}"#).unwrap();
         assert!(reply.ok);
         assert_eq!(reply.id, Some(3));
+    }
+
+    #[test]
+    fn a_request_this_app_does_not_know_is_refused_under_its_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = Service::idle(crate::paths::AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        })
+        .unwrap();
+
+        let reply = respond(&service, br#"{"id":8,"type":"nonsense"}"#).unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.id, Some(8));
+
+        // With no id to go by, there is nobody to answer.
+        let reply = respond(&service, b"not a request").unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.id, None);
     }
 }

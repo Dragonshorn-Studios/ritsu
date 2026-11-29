@@ -268,7 +268,7 @@ impl Db {
                  ) AS newest
                  FROM jobs
                  WHERE status IN ('queued', 'probing', 'downloading', 'tagging', 'done')
-                   AND {}
+                   AND ({})
              )
              WHERE newest = 1
              ORDER BY id DESC",
@@ -545,14 +545,69 @@ mod tests {
         db.update(&plain).unwrap();
         db.insert(&job("https://youtu.be/unrelated")).unwrap();
 
+        // Asked for by address as well as by id, as the extension does.
         let found = db
             .newest_per_video(
                 &["abc".into(), "def".into()],
-                &["https://example.com/other-site".into()],
+                &[
+                    "https://example.com/other-site".into(),
+                    "https://youtu.be/def".into(),
+                ],
             )
             .unwrap();
         let ids: Vec<i64> = found.iter().map(|job| job.id).collect();
         assert_eq!(ids, vec![plain.id, waiting.id, second.id]);
         assert!(db.newest_per_video(&[], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn newest_jobs_per_video_leave_out_failed_attempts_matched_by_address() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let url = "https://www.youtube.com/watch?v=abc";
+        let video = || {
+            let mut job = job(url);
+            job.video_id = "abc".into();
+            job
+        };
+
+        let mut saved = db.insert(&video()).unwrap();
+        saved.set_status(JobStatus::Done);
+        db.update(&saved).unwrap();
+        // Later attempts at the same address failed, and were cancelled; the
+        // file from the first is still there.
+        let mut failed = db.insert(&video()).unwrap();
+        failed.set_status(JobStatus::Failed);
+        db.update(&failed).unwrap();
+        let mut cancelled = db.insert(&video()).unwrap();
+        cancelled.set_status(JobStatus::Cancelled);
+        db.update(&cancelled).unwrap();
+
+        // Asked for the way the extension asks: by id and by address at once.
+        let found = db.newest_per_video(&["abc".into()], &[url.into()]).unwrap();
+        assert_eq!(
+            found.iter().map(|job| job.id).collect::<Vec<_>>(),
+            vec![saved.id]
+        );
+    }
+
+    #[test]
+    fn a_video_waiting_and_downloaded_at_once_is_reported_twice() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let mut saved = db.insert(&job("https://youtu.be/abc")).unwrap();
+        saved.set_status(JobStatus::Done);
+        db.update(&saved).unwrap();
+        let queued = db.insert(&job("https://youtu.be/abc")).unwrap();
+
+        let found = db
+            .newest_per_video(&[], &["https://youtu.be/abc".into()])
+            .unwrap();
+        let mut ids: Vec<i64> = found.iter().map(|job| job.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![saved.id, queued.id]);
+        let status = |id: i64| found.iter().find(|job| job.id == id).map(|job| job.status);
+        assert_eq!(status(queued.id), Some(JobStatus::Queued));
+        assert_eq!(status(saved.id), Some(JobStatus::Done));
     }
 }
