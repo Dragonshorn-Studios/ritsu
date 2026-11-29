@@ -554,6 +554,14 @@ export function App() {
           <>
             <PlaylistBody probe={state.probe} known={state.known} />
             <div className={styles.actions}>
+              <Button
+                appearance="subtle"
+                size="small"
+                icon={<ArrowClockwise20Regular />}
+                title="Ask the app again what this playlist holds"
+                aria-label="Look the playlist up again"
+                onClick={() => void open(state.probe.url, { again: true })}
+              />
               <Button appearance="secondary" size="small" onClick={() => leave({ kind: 'paste' })}>
                 Back
               </Button>

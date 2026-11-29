@@ -209,23 +209,24 @@ export class RitsuConnection {
   /**
    * A failure sent under no id. Either the host itself is in trouble, or an
    * older app was asked something it does not know, and cannot say which
-   * request it refused. A request the popup can do without is refused here
-   * and the rest carries on; anything else means the connection is lost.
+   * request it refused. Such a refusal is not trouble: it is answered by
+   * refusing the oldest request the popup can do without, one refusal for
+   * one request, and the rest carries on. Anything else under no id means
+   * the connection is lost.
    */
   private unsolicited(error: NativeError) {
-    const optional =
-      error.code === 'invalid_request'
-        ? [...this.pending].filter(([, waiter]) => waiter.optional)
-        : [];
-    if (optional.length === 0) {
+    if (error.code !== 'invalid_request') {
       this.onDisconnect(new RitsuError(error.code, error.message));
       return;
     }
-    for (const [id, waiter] of optional) {
-      this.pending.delete(id);
-      clearTimeout(waiter.timer);
-      waiter.reject(new RitsuError('unsupported', error.message));
+    const oldest = [...this.pending].find(([, waiter]) => waiter.optional);
+    if (!oldest) {
+      return;
     }
+    const [id, waiter] = oldest;
+    this.pending.delete(id);
+    clearTimeout(waiter.timer);
+    waiter.reject(new RitsuError('unsupported', error.message));
   }
 
   private brokeOff() {
