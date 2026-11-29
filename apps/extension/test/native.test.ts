@@ -163,16 +163,43 @@ describe('RitsuConnection', () => {
     connection.close();
   });
 
-  it('still reports trouble when nothing optional is waiting', async () => {
+  it('answers each refusal under no id with one optional request, however many wait', async () => {
     const { connection, disconnects } = await connect();
-    connection.ping();
+    const first = connection.history(['https://youtu.be/x']);
+    const ping = connection.ping();
+    const second = connection.history(['https://youtu.be/y']);
+    // What an app from before the history request answers, once per request.
+    const refusal = {
+      id: null,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown variant `history`).',
+      },
+    };
+    listeners.message[0]?.(refusal);
+    await expect(first).rejects.toMatchObject({ code: 'unsupported' });
+    // The second refusal is not taken for trouble either.
+    listeners.message[0]?.(refusal);
+    await expect(second).rejects.toMatchObject({ code: 'unsupported' });
+    expect(disconnects).toEqual([]);
+    reply(2, { version: '0.1.0', accent: null, dev: false });
+    await expect(ping).resolves.toMatchObject({ version: '0.1.0' });
+    connection.close();
+  });
+
+  it('does not take a refusal under no id for trouble when nothing optional waits', async () => {
+    const { connection, disconnects } = await connect();
+    const ping = connection.ping();
     listeners.message[0]?.({
       id: null,
       ok: false,
       error: { code: 'invalid_request', message: 'Ritsu did not understand that request.' },
     });
-    expect(disconnects).toHaveLength(1);
-    expect(disconnects[0]).toMatchObject({ code: 'invalid_request' });
+    expect(disconnects).toEqual([]);
+    // The connection is as good as before.
+    reply(1, { version: '0.1.0', accent: null, dev: false });
+    await expect(ping).resolves.toMatchObject({ version: '0.1.0' });
     connection.close();
   });
 

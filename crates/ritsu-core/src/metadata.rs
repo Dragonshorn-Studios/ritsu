@@ -173,7 +173,8 @@ fn is_junk(inner: &str) -> bool {
     let words: Vec<String> = inner
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(str::to_ascii_lowercase)
+        // Not only the ASCII letters: "ESPAÑOL" is "español" too.
+        .map(str::to_lowercase)
         .collect();
     if words.is_empty() {
         return false;
@@ -409,6 +410,14 @@ mod tests {
         assert_eq!(clean_title("Song (Lyrics/Tradução)"), "Song");
         assert_eq!(clean_title("Song (M/V)"), "Song");
         assert_eq!(clean_title("Song (Official MV)"), "Song");
+    }
+
+    #[test]
+    fn strips_them_in_capitals_too() {
+        assert_eq!(clean_title("Song (SUB ESPAÑOL)"), "Song");
+        assert_eq!(clean_title("Song [LEGENDADO]"), "Song");
+        assert_eq!(clean_title("Song (TRADUÇÃO)"), "Song");
+        assert_eq!(clean_title("Song [COVER]"), "Song");
     }
 
     #[test]
