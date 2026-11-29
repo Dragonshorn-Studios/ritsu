@@ -125,7 +125,7 @@ function publish(release: Release) {
     .split(/\r?\n/)
     .filter(Boolean)
     .map((line) => line.split('\t'));
-  return { status: result.status, stderr: result.stderr, dir, calls };
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, dir, calls };
 }
 
 /** A scenario that must succeed. Any error output, or an exit code other than zero, fails the test. */
@@ -268,6 +268,23 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     ]);
     expect(withoutFiles(dir, calls[4])).toEqual(['release', 'edit', 'app-v0.1.0', '--latest=false']);
     expect(withoutFiles(dir, calls[5])).toEqual(['release', 'edit', 'app-v0.1.1', '--latest']);
+  });
+
+  it('does not fail an older release when the newest one can no longer be given back "Latest"', () => {
+    // Its work is done by then. The newest plain release may have been
+    // deleted since; that is said out loud, and is no reason to fail the run.
+    const run = publish({
+      kind: 'app',
+      version: '0.1.0',
+      existing: ['app-v0.1.0', MANIFEST_TAG],
+      published: '0.1.1',
+      failOn: 'release edit app-v0.1.1',
+      ...installer,
+    });
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toMatch(/Could not give the 'Latest' mark back to app-v0\.1\.1/);
+    expect(steps(run.calls).slice(-2)).toEqual(['release edit app-v0.1.0', 'release edit app-v0.1.1']);
   });
 
   it('leaves the shared manifest alone for an older app release it has to make itself', () => {

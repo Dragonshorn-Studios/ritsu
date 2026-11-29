@@ -183,9 +183,15 @@ if (-not $Manifest -or $preRelease) {
 if ($older) {
     Write-Host "$Tag is older than the published release. The shared manifest stays where it is."
     if ($Kind -eq 'app') {
-        # "Latest" belongs to the newest plain release, which is the published one.
+        # "Latest" belongs to the newest plain release, which is the published
+        # one. That release may have been deleted since. Nothing is left to
+        # give the mark back to then, and the work of this run is done, so it
+        # is said and not failed.
         $newest = (Get-Content -LiteralPath $published -Raw | ConvertFrom-Json).version
-        Invoke-Gh @('release', 'edit', "app-v$newest", '--latest')
+        & gh release edit "app-v$newest" --latest *> $null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "Could not give the 'Latest' mark back to app-v$newest, the newest plain release. It may have been deleted; the releases page may show another release as latest."
+        }
     }
     return
 }

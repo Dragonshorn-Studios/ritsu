@@ -209,6 +209,27 @@ describe('written down once', () => {
     expect(publish).not.toMatch(/\bapp-latest\b/);
   });
 
+  it('both workflows set right where the release stands, before anything is built', () => {
+    // The only callers of that mode of the publish script. It has to run
+    // before the build, so that a failed build cannot leave a release made on
+    // GitHub as the "Latest" one.
+    for (const [file, kind] of [
+      ['release-app.yml', 'app'],
+      ['release-extension.yml', 'extension'],
+    ] as const) {
+      const workflow = readFileSync(resolve(root, `.github/workflows/${file}`), 'utf8');
+      // One step per block that starts with "- name:" or "- uses:".
+      const blocks = workflow.split(/(?=^      - (?:name|uses):)/m);
+      const names = blocks.map((step) => (step.match(/^\s+- name: (.+)$|^\s+- uses: (.+)$/m) ?? []).slice(1, 3).filter(Boolean).join(' '));
+      const at = names.indexOf('Set right where the release stands');
+
+      expect(names[at - 1], `${file}: right after the checkout`).toBe('actions/checkout@v7');
+      expect(at, `${file}: before the build`).toBeLessThan(names.findIndex((name) => /^Build/.test(name)));
+      expect(blocks[at]).toContain("if: github.event_name == 'push'");
+      expect(blocks[at]).toContain(`./scripts/publish-release.ps1 -PrepareOnly -Kind ${kind} -Tag $env:TAG -Repository $env:REPOSITORY`);
+    }
+  });
+
   it('the key reaches the signer as a file, and only in the step that signs', () => {
     const workflow = readFileSync(resolve(root, '.github/workflows/release-app.yml'), 'utf8');
     // One step per block that starts with "- name:" or "- uses:".
