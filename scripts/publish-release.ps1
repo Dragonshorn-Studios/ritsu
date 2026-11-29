@@ -88,6 +88,12 @@ if ($LASTEXITCODE -ne 0 -or -not $sharedTag) {
 # published as a pre-release, is never "Latest", and does not replace the
 # shared manifest: installed copies read that, and they are not offered
 # anything but a plain release.
+# A release makes its tag when the tag is not there yet. Left alone, gh puts
+# that tag on the main branch, whatever this run built. It belongs on the
+# commit this run built from, which GitHub names in GITHUB_SHA. A run started
+# by pushing the tag finds the tag there already, and this changes nothing.
+$target = if ($env:GITHUB_SHA) { @('--target', $env:GITHUB_SHA) } else { @() }
+
 $preRelease = $Tag -match '^(app|ext)-v\d+\.\d+\.\d+-'
 $sharedExists = $false
 if ($Manifest -and -not $preRelease) {
@@ -127,7 +133,7 @@ if (Test-Release $Tag) {
     if ($GenerateNotes) {
         $create += '--generate-notes'
     }
-    Invoke-Gh $create
+    Invoke-Gh ($create + $target)
 }
 
 # 2. The shared manifest, at the address installed copies read. Only forward,
@@ -152,7 +158,7 @@ if ($sharedExists) {
         app       = @('Ritsu updates', 'This is not a release to download. It only holds latest.json, which tells installed copies of Ritsu which version is the newest; those are the releases named app-v*.')
         extension = @('Ritsu extension updates', 'This is not a release to download. It only holds updates.json, which tells Firefox where the newest version of the Ritsu extension is; those are the releases named ext-v*.')
     }[$Kind]
-    Invoke-Gh (@('release', 'create', $sharedTag, $Manifest, '--title', $shared[0], '--notes', $shared[1], '--prerelease', '--latest=false'))
+    Invoke-Gh (@('release', 'create', $sharedTag, $Manifest, '--title', $shared[0], '--notes', $shared[1], '--prerelease', '--latest=false') + $target)
 }
 # Only when there was a published manifest to fetch.
 if ($published) {

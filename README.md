@@ -160,6 +160,12 @@ The app and the extension have versions of their own and are released on
 their own. Both releases are made the same way: set the version, get it onto
 `main`, push a tag.
 
+Both workflows start on their own when the tag is pushed, and build the
+commit the tag is on. Run by hand from the Actions tab, they build whatever
+is picked under "Use workflow from", a branch or a tag; that is for trying a
+release. A by-hand run that publishes makes the tag if it is not there yet,
+and puts it on the commit it built.
+
 ### The app
 
 1. Set the version. One command changes every file that holds it:
@@ -203,9 +209,11 @@ version moves it.
 
 Mozilla signs each version of an add-on exactly once. A tag push signs
 without asking; a run started by hand signs only when "sign" is checked, so
-the pipeline can be rehearsed without spending a version. When signing fails
-because that version exists already, Ritsu needs the next version number: a
-signed version cannot be signed again, even if its release here was deleted.
+the pipeline can be rehearsed without spending a version. A run started by
+hand publishes the zips to the release named after the version either way.
+When signing fails because that version exists already, Ritsu needs the next
+version number: a signed version cannot be signed again, even if its release
+here was deleted.
 
 ### How the updater finds a release
 
