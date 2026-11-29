@@ -48,9 +48,11 @@ on:
 permissions:
   contents: write
 
-# Never two signings at once: they would race for the same version.
+# One release at a time, of either kind. Two of a kind would race for the
+# same version, or overwrite each other's manifest; one of each kind would
+# race for the "Latest" mark. Both release workflows share this group.
 concurrency:
-  group: release-extension
+  group: release
   cancel-in-progress: false
 
 jobs:

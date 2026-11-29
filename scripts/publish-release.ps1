@@ -27,10 +27,12 @@
 # Without -Manifest, only the release of the tag is published: that is an
 # extension release without a signed build in it.
 #
-# Reading the published manifest and then replacing it is not one step. That
-# is safe only because no two releases of a kind run at once: both workflows
-# hold a concurrency group of their own. Run it from anywhere else, and two
-# releases could each decide the other is the older one.
+# Reading the published manifest and then replacing it is not one step, and
+# neither is taking the "Latest" mark off one release and putting it on
+# another. That is safe only because no two releases run at once: both
+# workflows share one concurrency group. Run it from anywhere else, and two
+# releases could each decide the other is the older one, or leave the mark on
+# the wrong release.
 #
 # gh is read by its exit code, never by whether it printed anything. In a
 # PowerShell condition a command that prints nothing reads as false even when
@@ -104,6 +106,10 @@ function Give-LatestBack {
     Remove-Item -LiteralPath $newestFile -ErrorAction SilentlyContinue
     & gh release download $appShared --pattern latest.json --output $newestFile *> $null
     if (-not ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $newestFile))) {
+        if (Test-Release $appShared) {
+            # Not the same as the app not being released yet, which is quiet.
+            Write-Host "The release $appShared exists, but the app's manifest could not be fetched. So it is not known where the 'Latest' mark belongs, and the releases page may show no release as latest."
+        }
         return
     }
     $newest = (Get-Content -LiteralPath $newestFile -Raw | ConvertFrom-Json).version

@@ -253,6 +253,34 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     expect(withoutFiles(dir, calls[7])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest']);
   });
 
+  it('keeps "Latest" on the same release when a run is repeated for the newest one', () => {
+    // The same release again, for example after a failed attempt: the mark
+    // comes off, goes back on the release the manifest names (this very one),
+    // and stays there.
+    const { calls, dir } = publishOk({
+      kind: 'app',
+      version: '0.1.2',
+      existing: ['app-v0.1.2', MANIFEST_TAG],
+      published: '0.1.2',
+      ...installer,
+    });
+
+    expect(steps(calls)).toEqual([
+      `release view ${MANIFEST_TAG}`,
+      `release download ${MANIFEST_TAG}`,
+      'release view app-v0.1.2',
+      'release upload app-v0.1.2',
+      'release edit app-v0.1.2',
+      `release download ${MANIFEST_TAG}`,
+      'release edit app-v0.1.2',
+      'release edit app-v0.1.2',
+      `release upload ${MANIFEST_TAG}`,
+    ]);
+    expect(withoutFiles(dir, calls[4])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest=false']);
+    expect(withoutFiles(dir, calls[6])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest']);
+    expect(withoutFiles(dir, calls[7])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest']);
+  });
+
   it('leaves the shared manifest alone for an app release older than the published one, made on GitHub', () => {
     // GitHub made this older release the "Latest" one. It must not stay so.
     const { calls, dir } = publishOk({
@@ -553,8 +581,10 @@ describe.skipIf(pwsh.status !== 0)('setting right where a release stands, before
     ]);
   });
 
-  it('before the app has any release, only takes the mark off', () => {
-    const { calls } = publishOk({
+  it('before the app has any release, only takes the mark off, and says nothing', () => {
+    // The download finds no manifest release, and there is none: that is
+    // looked at once, to tell it from a manifest that cannot be read.
+    const { calls, stdout } = publishOk({
       prepare: true,
       kind: 'extension',
       version: '0.1.1',
@@ -562,12 +592,33 @@ describe.skipIf(pwsh.status !== 0)('setting right where a release stands, before
       ...none,
     });
 
-    expect(steps(calls)).toEqual(['release view ext-v0.1.1', 'release edit ext-v0.1.1', `release download ${MANIFEST_TAG}`]);
+    expect(steps(calls)).toEqual([
+      'release view ext-v0.1.1',
+      'release edit ext-v0.1.1',
+      `release download ${MANIFEST_TAG}`,
+      `release view ${MANIFEST_TAG}`,
+    ]);
+    expect(stdout).not.toMatch(/could not be fetched/);
   });
 
   it('does nothing when there is no release yet, and touches nothing else', () => {
     const { calls } = publishOk({ prepare: true, kind: 'app', version: '0.1.1', existing: [MANIFEST_TAG], ...none });
 
     expect(calls).toEqual([['release', 'view', 'app-v0.1.1']]);
+  });
+
+  it('says so when the app has a manifest release but it cannot be read', () => {
+    // Then it is not known where "Latest" belongs. That is worth a line in
+    // the log; the app not being released at all is not.
+    const { calls, stdout } = publishOk({
+      prepare: true,
+      kind: 'extension',
+      version: '0.1.1',
+      existing: ['ext-v0.1.1', MANIFEST_TAG],
+      ...none,
+    });
+
+    expect(steps(calls)).toEqual(['release view ext-v0.1.1', 'release edit ext-v0.1.1', `release download ${MANIFEST_TAG}`, `release view ${MANIFEST_TAG}`]);
+    expect(stdout).toMatch(/exists, but the app's manifest could not be fetched/);
   });
 });

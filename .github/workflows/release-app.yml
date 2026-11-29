@@ -36,9 +36,11 @@ on:
 permissions:
   contents: write
 
-# Never two releases at once: they would overwrite each other's manifest.
+# One release at a time, of either kind. Two of a kind would overwrite each
+# other's manifest, or race for the same version; one of each kind would race
+# for the "Latest" mark. Both release workflows share this group.
 concurrency:
-  group: release-app
+  group: release
   cancel-in-progress: false
 
 jobs:
