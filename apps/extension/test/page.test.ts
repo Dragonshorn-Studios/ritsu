@@ -1,0 +1,304 @@
+import { describe, expect, it } from 'vitest';
+
+import { trackMetaSchema, type Job, type ProbeResult } from '@ritsu/protocol';
+
+import {
+  after,
+  againOf,
+  downloadsOf,
+  editOf,
+  openPage,
+  settledView,
+  singleAlbum,
+  tagsOf,
+  videoOf,
+  type PageSource,
+  type PageState,
+  type PageStep,
+  type PlaylistProbe,
+  type TrackProbe,
+} from '../src/popup/page';
+
+const job = (overrides: Partial<Job>): Job => ({
+  id: 1,
+  url: 'https://youtu.be/dQw4w9WgXcQ',
+  videoId: 'dQw4w9WgXcQ',
+  title: 'Rick Astley - Never Gonna Give You Up',
+  track: {
+    title: 'Never Gonna Give You Up',
+    artist: 'Rick Astley',
+    album: '',
+    albumArtist: '',
+    trackNumber: null,
+    year: null,
+    genre: '',
+  },
+  status: 'done',
+  progress: 1,
+  speedBps: null,
+  etaSec: null,
+  error: null,
+  filePath: 'Rick Astley/01 - Never Gonna Give You Up.mp3',
+  source: 'extension',
+  batchId: null,
+  batchTitle: null,
+  thumbnail: null,
+  durationSec: 213,
+  createdAt: 1790000000,
+  updatedAt: 1790000213,
+  finishedAt: 1790000213,
+  ...overrides,
+});
+
+describe('a single', () => {
+  it('is filed under its title, without touching the tags it was given', () => {
+    const track = job({}).track;
+    const tags = tagsOf(track, true);
+    expect(tags.album).toBe('Never Gonna Give You Up (Single)');
+    expect(track.album).toBe('');
+    expect(tagsOf(track, false)).toBe(track);
+    expect(singleAlbum('  Song  ')).toBe('Song (Single)');
+  });
+
+  it('stays within the album length the app accepts', () => {
+    const fits = 'x'.repeat(491);
+    expect(singleAlbum(fits)).toBe(`${fits} (Single)`);
+    for (const title of ['x'.repeat(492), 'x'.repeat(500), '𝄞'.repeat(400)]) {
+      const track = tagsOf({ ...job({}).track, title }, true);
+      expect(track.album.length).toBeLessThanOrEqual(500);
+      expect(track.album.endsWith(' (Single)')).toBe(true);
+      // Whole characters only: no half of one is left where the title gave way.
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(track.album)).toBe(false);
+      expect(trackMetaSchema.safeParse(track).success).toBe(true);
+    }
+  });
+});
+
+describe('settledView', () => {
+  it('prefers a download that is still running', () => {
+    const downloading = job({ id: 2, status: 'downloading', progress: 0.4 });
+    expect(settledView([job({}), downloading])).toEqual({ kind: 'working', jobs: [downloading] });
+  });
+
+  it('shows a finished download, and nothing for one that failed', () => {
+    const saved = job({});
+    expect(settledView([saved])).toEqual({ kind: 'saved', job: saved });
+    expect(settledView([job({ status: 'failed', error: 'nope' })])).toBeNull();
+    expect(settledView([])).toBeNull();
+  });
+});
+
+describe('downloadsOf', () => {
+  it('finds a playlist entry’s download through any spelling of its link, preferring one still running', () => {
+    const entries = [
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3', title: 'A', channel: null, durationSec: null },
+      { url: 'https://www.youtube.com/watch?v=abc123DEF-_', title: 'B', channel: null, durationSec: null },
+      { url: 'https://example.com/other', title: 'C', channel: null, durationSec: null },
+    ];
+    const downloads = downloadsOf(
+      entries,
+      [job({}), job({ id: 3, url: 'https://example.com/other', videoId: '' })],
+    );
+    expect([...downloads.keys()]).toEqual(['https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3', 'https://example.com/other']);
+
+    const running = job({ id: 4, url: 'https://youtu.be/dQw4w9WgXcQ', status: 'queued', progress: 0 });
+    expect(downloadsOf(entries, [job({}), running]).get(entries[0]!.url)?.id).toBe(4);
+  });
+});
+
+describe('videoOf', () => {
+  it('describes the video a download came from', () => {
+    expect(videoOf(job({}))).toMatchObject({
+      kind: 'track',
+      url: 'https://youtu.be/dQw4w9WgXcQ',
+      videoId: 'dQw4w9WgXcQ',
+      title: 'Rick Astley - Never Gonna Give You Up',
+      durationSec: 213,
+      channel: null,
+    });
+  });
+});
+
+describe('a video already in the library', () => {
+  const saved = job({ thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg' });
+
+  it('downloads again with the tags it was saved with', () => {
+    expect(againOf(saved)).toEqual([
+      {
+        url: saved.url,
+        track: saved.track,
+        title: saved.title,
+        thumbnail: saved.thumbnail,
+        durationSec: 213,
+      },
+    ]);
+  });
+
+  it('opens a form that starts from those tags and goes back to where it came from', () => {
+    const form = editOf(saved);
+    expect(form).toMatchObject({
+      kind: 'form',
+      track: saved.track,
+      single: false,
+      checking: false,
+      back: { kind: 'saved', job: saved },
+    });
+    expect(form.kind === 'form' && form.probe).toMatchObject({ kind: 'track', url: saved.url, title: saved.title });
+  });
+});
+
+const watch = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+const track = (id = 'dQw4w9WgXcQ'): TrackProbe => ({
+  kind: 'track',
+  url: `https://www.youtube.com/watch?v=${id}`,
+  videoId: id,
+  title: 'Rick Astley - Never Gonna Give You Up (Official Video)',
+  track: job({}).track,
+  durationSec: 213,
+  thumbnail: null,
+  channel: 'Rick Astley',
+});
+const playlist: PlaylistProbe = {
+  kind: 'playlist',
+  url: 'https://www.youtube.com/playlist?list=PL1',
+  title: 'An album',
+  count: 2,
+  truncated: false,
+  entries: [
+    { url: watch, title: 'First', channel: null, durationSec: null },
+    { url: 'https://youtu.be/abc123DEF-_', title: 'Second', channel: null, durationSec: null },
+  ],
+};
+
+/** What the popup may ask, with answers set by the test and a record of what it was asked. */
+function fake(answers: { kept?: ProbeResult | null; history?: Job[]; probe?: ProbeResult }) {
+  const asked: string[] = [];
+  const source: PageSource = {
+    kept: async (link) => {
+      asked.push(`kept ${link}`);
+      return answers.kept ?? null;
+    },
+    history: async (urls) => {
+      asked.push(`history ${urls.join(', ')}`);
+      // As the app answers: only the jobs about the links asked for.
+      return (answers.history ?? []).filter((job) => urls.includes(job.url));
+    },
+    probe: async (link) => {
+      asked.push(`probe ${link}`);
+      if (!answers.probe) {
+        throw new Error('looked up afresh');
+      }
+      return answers.probe;
+    },
+  };
+  return { source, asked };
+}
+
+async function show(link: string, source: PageSource, options: { again?: boolean } = {}) {
+  const steps: PageStep[] = [];
+  for await (const step of openPage(link, source, options)) {
+    steps.push(step);
+  }
+  return steps;
+}
+
+describe('openPage', () => {
+  it('looks up a page never seen before, after asking what the app has for it', async () => {
+    const { source, asked } = fake({ probe: track() });
+    expect(await show(watch, source)).toEqual([{ step: 'looking' }, { step: 'form', probe: track() }]);
+    expect(asked).toEqual([`kept ${watch}`, `history ${watch}`, `probe ${watch}`]);
+  });
+
+  it('shows a page seen before at once, without looking it up again', async () => {
+    const { source, asked } = fake({ kept: track(), probe: track() });
+    expect(await show(watch, source)).toEqual([{ step: 'kept', probe: track() }, { step: 'form', probe: track() }]);
+    expect(asked).toEqual([`kept ${watch}`, `history ${watch}`]);
+  });
+
+  it('needs no lookup for a video the app is downloading or has in the library', async () => {
+    const downloading = job({ id: 2, url: watch, status: 'downloading', progress: 0.4 });
+    expect(await show(watch, fake({ history: [downloading] }).source)).toEqual([
+      { step: 'looking' },
+      { step: 'settled', view: { kind: 'working', jobs: [downloading] } },
+    ]);
+
+    const saved = job({ url: watch });
+    expect(await show(watch, fake({ kept: track(), history: [saved] }).source)).toEqual([
+      { step: 'kept', probe: track() },
+      { step: 'settled', view: { kind: 'saved', job: saved } },
+    ]);
+  });
+
+  it('asks about the entries of a playlist', async () => {
+    const first = job({ id: 3, url: watch, status: 'done' });
+    const { source, asked } = fake({ probe: playlist, history: [first] });
+    expect(await show(playlist.url, source)).toEqual([{ step: 'looking' }, { step: 'playlist', probe: playlist, known: [first] }]);
+    expect(asked).toEqual([
+      `kept ${playlist.url}`,
+      `history ${playlist.url}`,
+      `probe ${playlist.url}`,
+      `history ${watch}, https://youtu.be/abc123DEF-_`,
+    ]);
+  });
+
+  it('asks again what a video is when told to, skipping what was kept', async () => {
+    const { source, asked } = fake({ kept: track(), probe: track('abc123DEF-_') });
+    expect(await show(watch, source, { again: true })).toEqual([
+      { step: 'looking' },
+      { step: 'form', probe: track('abc123DEF-_') },
+    ]);
+    expect(asked).toEqual([`history ${watch}`, `probe ${watch}`]);
+  });
+
+  it('leaves a failed lookup to the caller to show', async () => {
+    await expect(show(watch, fake({}).source)).rejects.toThrow('looked up afresh');
+  });
+});
+
+describe('after', () => {
+  it('shows a kept answer as a form whose button waits for the app', () => {
+    const state: PageState = after({ step: 'kept', probe: track() }, { kind: 'loading', message: '' });
+    expect(state).toMatchObject({ kind: 'form', checking: true, back: { kind: 'paste' } });
+  });
+
+  it('keeps what was typed into that form once the app has nothing to say', () => {
+    const typed: PageState = {
+      kind: 'form',
+      probe: track(),
+      track: { ...job({}).track, title: 'Typed meanwhile' },
+      single: true,
+      checking: true,
+      back: { kind: 'paste' },
+    };
+    expect(after({ step: 'form', probe: track() }, typed)).toEqual({ ...typed, checking: false });
+    // A fresh answer replaces whatever was on screen.
+    expect(after({ step: 'form', probe: track('abc123DEF-_') }, typed)).toMatchObject({
+      kind: 'form',
+      checking: false,
+      track: job({}).track,
+      single: false,
+    });
+  });
+
+  it('shows a lookup in progress, and what the app already has', () => {
+    const saved = job({});
+    expect(after({ step: 'looking' }, { kind: 'paste' })).toEqual({
+      kind: 'loading',
+      message: 'Looking up the video…',
+    });
+    expect(after({ step: 'settled', view: { kind: 'saved', job: saved } }, { kind: 'paste' })).toEqual({
+      kind: 'saved',
+      job: saved,
+    });
+  });
+
+  it('fills a kept playlist with what the app has for its entries', () => {
+    const kept = after({ step: 'kept', probe: playlist }, { kind: 'paste' });
+    expect(kept).toMatchObject({ kind: 'playlist', known: [] });
+    const known = job({});
+    expect(after({ step: 'playlist', probe: playlist, known: [known] }, kept)).toMatchObject({
+      kind: 'playlist',
+      known: [known],
+    });
+  });
+});

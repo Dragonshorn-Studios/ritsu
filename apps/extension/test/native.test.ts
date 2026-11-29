@@ -129,6 +129,53 @@ describe('RitsuConnection', () => {
     connection.close();
   });
 
+  it('asks for the history of links and gets jobs back', async () => {
+    const { connection } = await connect();
+    const history = connection.history(['https://youtu.be/x', 'https://youtu.be/y']);
+    expect(fakePort.postMessage).toHaveBeenCalledWith({
+      id: 1,
+      type: 'history',
+      urls: ['https://youtu.be/x', 'https://youtu.be/y'],
+    });
+    reply(1, [job({ id: 9, status: 'done', progress: 1 })]);
+    await expect(history).resolves.toMatchObject([{ id: 9, status: 'done' }]);
+    connection.close();
+  });
+
+  it('takes a refusal under no id as "the app does not know that request" while only an optional request waits', async () => {
+    const { connection, disconnects } = await connect();
+    const history = connection.history(['https://youtu.be/x']);
+    const ping = connection.ping();
+    // What an app from before the history request answers: it cannot say which request it refused.
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown variant `history`).',
+      },
+    });
+    await expect(history).rejects.toMatchObject({ code: 'unsupported' });
+    expect(disconnects).toEqual([]);
+    // Everything else carries on.
+    reply(2, { version: '0.1.0', accent: null, dev: false });
+    await expect(ping).resolves.toMatchObject({ version: '0.1.0' });
+    connection.close();
+  });
+
+  it('still reports trouble when nothing optional is waiting', async () => {
+    const { connection, disconnects } = await connect();
+    connection.ping();
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: { code: 'invalid_request', message: 'Ritsu did not understand that request.' },
+    });
+    expect(disconnects).toHaveLength(1);
+    expect(disconnects[0]).toMatchObject({ code: 'invalid_request' });
+    connection.close();
+  });
+
   it('hands job events to the listener', async () => {
     const { connection, events } = await connect();
     listeners.message[0]?.({ event: 'jobs', data: [job({ status: 'downloading', progress: 0.5 })] });

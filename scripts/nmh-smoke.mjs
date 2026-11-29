@@ -108,6 +108,16 @@ try {
   clearTimeout(timer);
   console.log(`result  ${result.status}${result.filePath ? ` -> ${result.filePath}` : ''}`);
   if (result.status !== 'done') process.exitCode = 1;
+
+  // What the popup is told when it opens on this video again.
+  const history = await request({ type: 'history', urls: [url] });
+  for (const known of history) {
+    console.log(`history #${known.id} ${known.status.padEnd(12)} ${known.filePath ?? ''}`);
+  }
+  if (result.status === 'done' && !history.some((known) => known.status === 'done')) {
+    console.error('the history does not list the download that just finished');
+    process.exitCode = 1;
+  }
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

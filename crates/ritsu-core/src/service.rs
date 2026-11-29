@@ -35,6 +35,14 @@ use crate::util::{classify_url, validate_http_url, youtube_video_id, UrlKind};
 /// Cap on how many videos one playlist enqueue submits.
 pub const MAX_PLAYLIST_ENTRIES: usize = 500;
 
+/// YouTube's video id for a link, or empty when the link carries none.
+fn video_id_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|parsed| youtube_video_id(&parsed))
+        .unwrap_or_default()
+}
+
 /// Brings the main window to the front.
 pub type WindowHook = Arc<dyn Fn() + Send + Sync>;
 /// Receives a job that just finished.
@@ -334,10 +342,7 @@ impl Service {
     fn draft(&self, raw_url: &str, track: Option<&TrackMeta>, source: JobSource) -> Result<Job> {
         let url = validate_http_url(raw_url)?;
         let mut job = Job::new(url.clone(), source);
-        job.video_id = Url::parse(&url)
-            .ok()
-            .and_then(|parsed| youtube_video_id(&parsed))
-            .unwrap_or_default();
+        job.video_id = video_id_of(&url);
         if let Some(track) = track {
             let track = track.normalized();
             track.validate()?;
@@ -384,6 +389,40 @@ impl Service {
     pub fn jobs_by_ids(&self, ids: &[i64]) -> Result<Vec<Job>> {
         self.db
             .get_many(&ids.iter().copied().take(500).collect::<Vec<_>>())
+    }
+
+    /// What became of each of these videos, for the browser extension: the
+    /// job waiting or running for it, if any, and the newest download whose
+    /// file is still in the music folder. A download whose file has been
+    /// deleted or moved out since does not count.
+    pub fn history(&self, urls: &[String]) -> Result<Vec<Job>> {
+        let mut video_ids = Vec::new();
+        let mut addresses = Vec::new();
+        for raw in urls.iter().take(MAX_PLAYLIST_ENTRIES) {
+            let url = validate_http_url(raw)?;
+            let id = video_id_of(&url);
+            if !id.is_empty() {
+                video_ids.push(id);
+            }
+            addresses.push(url);
+        }
+        video_ids.sort_unstable();
+        video_ids.dedup();
+        addresses.sort_unstable();
+        addresses.dedup();
+
+        let library = self.library().ok();
+        let mut jobs = self.db.newest_per_video(&video_ids, &addresses)?;
+        jobs.retain(|job| {
+            job.status != JobStatus::Done
+                || library.as_ref().is_some_and(|library| {
+                    job.file_path
+                        .as_deref()
+                        .and_then(|file| library.resolve(file).ok())
+                        .is_some_and(|path| path.exists())
+                })
+        });
+        Ok(jobs)
     }
 
     pub fn job(&self, id: i64) -> Result<Job> {
@@ -635,6 +674,7 @@ impl Service {
                 self.enqueue(&items, JobSource::Extension)?,
             )?),
             NativeRequest::Jobs { ids, .. } => Ok(serde_json::to_value(self.jobs_by_ids(&ids)?)?),
+            NativeRequest::History { urls, .. } => Ok(serde_json::to_value(self.history(&urls)?)?),
             NativeRequest::Cancel { job_id, .. } => Ok(serde_json::to_value(self.cancel(job_id)?)?),
             NativeRequest::Show { .. } => {
                 self.request_show_window();
@@ -747,9 +787,91 @@ mod tests {
             .unwrap();
         assert_eq!(jobs.as_array().unwrap().len(), 0);
 
+        let history = service
+            .handle_native(NativeRequest::History {
+                id: 4,
+                urls: vec!["https://youtu.be/abc".into()],
+            })
+            .unwrap();
+        assert_eq!(history.as_array().unwrap().len(), 0);
+
         let error = service
             .handle_native(NativeRequest::Cancel { id: 3, job_id: 99 })
             .unwrap_err();
         assert_eq!(error.code, crate::error::ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn history_counts_a_download_while_its_file_is_there() {
+        let service = service();
+        let music = TempDir::new().unwrap();
+        std::fs::create_dir_all(music.path().join("Artist/Album")).unwrap();
+        std::fs::write(music.path().join("Artist/Album/01 - Song.mp3"), b"ID3").unwrap();
+        service
+            .save_settings(Settings {
+                library_dir: Some(music.path().to_string_lossy().into_owned()),
+                ..Settings::default()
+            })
+            .unwrap();
+
+        let video = |url: &str, id: &str| {
+            let mut job = Job::new(url, JobSource::Extension);
+            job.video_id = id.into();
+            job
+        };
+        let mut kept = video("https://youtu.be/abc", "abc");
+        kept.file_path = Some("Artist/Album/01 - Song.mp3".into());
+        kept.set_status(JobStatus::Done);
+        let kept = service.db.insert(&kept).unwrap();
+
+        // Its file was deleted from the library since.
+        let mut gone = video("https://youtu.be/def", "def");
+        gone.file_path = Some("Artist/Album/Deleted.mp3".into());
+        gone.set_status(JobStatus::Done);
+        service.db.insert(&gone).unwrap();
+
+        // Not downloaded before, but waiting right now.
+        let waiting = service
+            .db
+            .insert(&video("https://www.youtube.com/shorts/ghi", "ghi"))
+            .unwrap();
+
+        // Asked through other spellings of the same links.
+        let found = service
+            .history(&[
+                "https://www.youtube.com/watch?v=abc&t=10s".into(),
+                "https://youtu.be/def".into(),
+                "https://youtu.be/ghi".into(),
+            ])
+            .unwrap();
+        let mut ids: Vec<i64> = found.iter().map(|job| job.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![kept.id, waiting.id]);
+
+        let error = service
+            .history(&["file:///C:/Windows/notepad.exe".into()])
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidUrl);
+    }
+
+    #[test]
+    fn history_names_no_library_without_a_music_folder() {
+        // Nothing can be in a folder that was never chosen, whatever the
+        // list says; a download still waiting is still worth following.
+        let service = service();
+        let mut saved = Job::new("https://youtu.be/abc", JobSource::Extension);
+        saved.video_id = "abc".into();
+        saved.file_path = Some("Artist/Album/01 - Song.mp3".into());
+        saved.set_status(JobStatus::Done);
+        service.db.insert(&saved).unwrap();
+        let mut waiting = Job::new("https://www.youtube.com/shorts/abc", JobSource::Extension);
+        waiting.video_id = "abc".into();
+        let waiting = service.db.insert(&waiting).unwrap();
+
+        let found = service.history(&["https://youtu.be/abc".into()]).unwrap();
+        assert_eq!(
+            found.iter().map(|job| job.id).collect::<Vec<_>>(),
+            vec![waiting.id]
+        );
     }
 }

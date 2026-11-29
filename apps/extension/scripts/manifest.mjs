@@ -73,7 +73,9 @@ export function buildManifest({ target, version, description, publicKey, firefox
       128: 'icons/128.png',
     },
     action: { default_popup: 'popup.html', default_title: 'Send to Ritsu' },
-    permissions: ['nativeMessaging', 'contextMenus'],
+    // `storage` is for what the app said about a page last time, kept in the
+    // session storage so that opening the popup again is instant.
+    permissions: ['nativeMessaging', 'contextMenus', 'storage'],
     // Enough to read the address of the tab the popup opens on, and of the
     // links the context menu is offered for.
     host_permissions: ['*://*.youtube.com/*', '*://youtu.be/*'],

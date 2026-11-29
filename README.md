@@ -83,6 +83,15 @@ same place.
   `about:debugging` → This Firefox → "Load Temporary Add-on" → any file in
   `apps/extension/dist/firefox`.
 
+The popup asks the app first what it already has for the video in the tab. One
+that is downloading right now shows its progress; one that is in the library
+says so, with a "Download again" button. Only otherwise does it look the video
+up, and what the app answered is kept for an hour, for the twenty pages seen
+last, so opening the popup again on the same page is instant. An app too old
+to know the question costs only that. A **Single** checkbox files a
+track under its own title, as `<Title> (Single)`. Titles lose decorations such
+as "(Official Video)", "[Cover]" or "「Cover」", in the popup as in the app.
+
 The app registers itself with both browsers on every start (the registry
 entries under `HKEY_CURRENT_USER` only; no administrator rights needed), so
 the extension works after the app has run once. If the app is not running

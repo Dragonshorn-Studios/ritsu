@@ -13,7 +13,7 @@ use crate::model::{PlaylistEntry, ProbeResult, TrackMeta};
 use crate::util::collapse_ws;
 
 /// Bracketed groups made only of these words say nothing about the song and
-/// are stripped from titles: "(Official Video)", "[4K]", "(Lyrics)", "(Audio)".
+/// are stripped from titles: "(Official Video)", "[4K]", "(Cover)", "(Lyrics)".
 const JUNK_WORDS: &[&str] = &[
     "official",
     "music",
@@ -26,14 +26,41 @@ const JUNK_WORDS: &[&str] = &[
     "visualiser",
     "hd",
     "hq",
+    "hdr",
+    "fps",
     "4k",
     "8k",
     "mv",
     "videoclip",
+    "videoclipe",
     "oficial",
     "videooclip",
     "only",
     "lyrical",
+    "cover",
+    "covers",
+    "remaster",
+    "remastered",
+    "remasterizado",
+    "sub",
+    "subtitulado",
+    "subtitulada",
+    "subtitulos",
+    "legendado",
+    "legendada",
+    "traducao",
+    "tradução",
+    "traduction",
+    "translation",
+    "translated",
+    "espanol",
+    "español",
+    "spanish",
+    "english",
+    "ingles",
+    "inglés",
+    "portugues",
+    "português",
 ];
 
 /// A group is junk only if it contains at least one of these; "(Music)" alone
@@ -53,33 +80,96 @@ const JUNK_MARKERS: &[&str] = &[
     "8k",
     "mv",
     "videoclip",
+    "videoclipe",
     "oficial",
     "videooclip",
     "lyrical",
+    "cover",
+    "covers",
+    "remaster",
+    "remastered",
+    "remasterizado",
+    "sub",
+    "subtitulado",
+    "subtitulada",
+    "subtitulos",
+    "legendado",
+    "legendada",
+    "traducao",
+    "tradução",
+    "traduction",
+    "translation",
+    "translated",
 ];
 
-static BRACKET_GROUP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\(\[\{][^\)\]\}]{0,80}[\)\]\}]").expect("valid regex"));
+/// "1080p", "60fps", "320kbps": a quality, never part of a song's name.
+static QUALITY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+(?:p|fps|k|kbps|bit|khz|hz)$").expect("valid regex"));
+
+/// "M/V" is written "M/V", and reads as one word.
+static SLASHED_MV: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bm\s*[/.,]\s*v\b").expect("valid regex"));
+
+/// The brackets YouTube titles put decorations in: the ASCII ones, the
+/// full-width ones and the CJK ones.
+const BRACKETS: [(&str, &str); 10] = [
+    ("(", ")"),
+    ("[", "]"),
+    ("{", "}"),
+    ("（", "）"),
+    ("「", "」"),
+    ("『", "』"),
+    ("【", "】"),
+    ("〈", "〉"),
+    ("《", "》"),
+    ("〔", "〕"),
+];
+
+static BRACKET_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+    let alternatives: Vec<String> = BRACKETS
+        .iter()
+        .map(|(open, close)| {
+            format!(
+                r"{open}[^{open}{close}]{{0,80}}{close}",
+                open = regex::escape(open),
+                close = regex::escape(close)
+            )
+        })
+        .collect();
+    Regex::new(&alternatives.join("|")).expect("valid regex")
+});
 
 static EDGE_SEPARATORS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:\s*[-–—|/]\s*)|(?:\s*[-–—|/]\s*)$").expect("valid regex"));
 
-/// Removes "[Official Video]"-style decorations from a video title.
+/// Removes "[Official Video]"-style decorations from a video title. A title
+/// that is nothing but decorations is kept as it is: something to edit beats
+/// nothing.
 pub fn clean_title(title: &str) -> String {
     let mut out = String::new();
     let mut last = 0;
     for group in BRACKET_GROUP.find_iter(title) {
-        if is_junk(&group.as_str()[1..group.as_str().len() - 1]) {
+        let text = group.as_str();
+        // The brackets may take more than one byte each, as the CJK ones do.
+        let open = text.chars().next().map_or(0, char::len_utf8);
+        let close = text.chars().next_back().map_or(0, char::len_utf8);
+        if is_junk(&text[open..text.len() - close]) {
             out.push_str(&title[last..group.start()]);
             last = group.end();
         }
     }
     out.push_str(&title[last..]);
     let out = EDGE_SEPARATORS.replace_all(&out, "");
-    collapse_ws(&out)
+    let cleaned = collapse_ws(&out);
+    if cleaned.is_empty() {
+        collapse_ws(title)
+    } else {
+        cleaned
+    }
 }
 
 fn is_junk(inner: &str) -> bool {
+    let inner = SLASHED_MV.replace_all(inner, "mv");
     let words: Vec<String> = inner
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -88,8 +178,13 @@ fn is_junk(inner: &str) -> bool {
     if words.is_empty() {
         return false;
     }
-    words.iter().all(|w| JUNK_WORDS.contains(&w.as_str()))
-        && words.iter().any(|w| JUNK_MARKERS.contains(&w.as_str()))
+    words.iter().all(|w| {
+        JUNK_WORDS.contains(&w.as_str())
+            || w.chars().all(|c| c.is_ascii_digit())
+            || QUALITY.is_match(w)
+    }) && words
+        .iter()
+        .any(|w| JUNK_MARKERS.contains(&w.as_str()) || QUALITY.is_match(w))
 }
 
 /// Lower-cases and keeps only letters and digits, so "AC/DC" and "ACDC"
@@ -300,20 +395,50 @@ mod tests {
     }
 
     #[test]
+    fn strips_covers_remasters_and_subtitles_in_any_bracket() {
+        assert_eq!(clean_title("Song [Cover]"), "Song");
+        assert_eq!(clean_title("Song「Cover」"), "Song");
+        assert_eq!(clean_title("【Cover】Song"), "Song");
+        assert_eq!(clean_title("Song（Official Video）"), "Song");
+        assert_eq!(clean_title("Song 『Cover』"), "Song");
+        assert_eq!(clean_title("Song [4K Remaster]"), "Song");
+        assert_eq!(clean_title("Song (Remastered 2009)"), "Song");
+        assert_eq!(clean_title("Song (Official Video) (1080p, 60 FPS)"), "Song");
+        assert_eq!(clean_title("Song (Sub Español)"), "Song");
+        assert_eq!(clean_title("Song (Legendado)"), "Song");
+        assert_eq!(clean_title("Song (Lyrics/Tradução)"), "Song");
+        assert_eq!(clean_title("Song (M/V)"), "Song");
+        assert_eq!(clean_title("Song (Official MV)"), "Song");
+    }
+
+    #[test]
+    fn keeps_a_title_that_is_only_decorations() {
+        assert_eq!(clean_title("「Cover」"), "「Cover」");
+        assert_eq!(clean_title("[Official Video]"), "[Official Video]");
+    }
+
+    #[test]
     fn keeps_meaningful_brackets() {
         assert_eq!(
             clean_title("Song (Live at Wembley)"),
             "Song (Live at Wembley)"
-        );
-        assert_eq!(
-            clean_title("Song (Remastered 2009)"),
-            "Song (Remastered 2009)"
         );
         assert_eq!(clean_title("Song (feat. Someone)"), "Song (feat. Someone)");
         assert_eq!(clean_title("Song (Acoustic)"), "Song (Acoustic)");
         assert_eq!(
             clean_title("Song (Slowed + Reverb)"),
             "Song (Slowed + Reverb)"
+        );
+        assert_eq!(
+            clean_title("Song (Spanish Version)"),
+            "Song (Spanish Version)"
+        );
+        assert_eq!(clean_title("Song (Karaoke)"), "Song (Karaoke)");
+        assert_eq!(clean_title("Song (Instrumental)"), "Song (Instrumental)");
+        assert_eq!(clean_title("Song (8D Audio)"), "Song (8D Audio)");
+        assert_eq!(
+            clean_title("YOASOBI「アイドル」(Official Video)"),
+            "YOASOBI「アイドル」"
         );
         assert_eq!(clean_title("Bohemian Rhapsody"), "Bohemian Rhapsody");
     }
@@ -331,6 +456,15 @@ mod tests {
 
         let split = split_artist_title("Artist - Song (Official Video)", "artist");
         assert_eq!(split, Some(("Artist".into(), "Song".into())));
+
+        let split = split_artist_title(
+            "Rick Astley - Never Gonna Give You Up (Official Video) [4K Remaster]",
+            "Rick Astley",
+        );
+        assert_eq!(
+            split,
+            Some(("Rick Astley".into(), "Never Gonna Give You Up".into()))
+        );
     }
 
     #[test]
