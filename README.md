@@ -190,6 +190,12 @@ published. Pushing the tag from the command line works just as well
 (`git tag app-v0.1.1 && git push origin app-v0.1.1`): a run that finds the
 release there already adds to it.
 
+GitHub makes a new release the "Latest" one by default. Only the app's newest
+plain release is meant to be that, so the workflow takes the mark off the
+release as its first step and gives it back at the end, to whichever release
+has earned it. A pre-release made on GitHub without being ticked as one is
+marked as a pre-release the same way.
+
 The same workflow can be run by hand from the Actions tab. It builds whatever
 is picked under "Use workflow from", a branch or a tag. Without "Publish"
 checked, it only attaches the installer, its signature and the manifest to
@@ -207,9 +213,8 @@ Mozilla, and adds all of them to the release. A signed release also gets an
 update manifest, `updates.json`, which the workflow publishes in a release
 of its own as well, named `ext-latest`: that is the address the add-on
 carries, where Firefox looks for a newer version. Do not delete it. As with
-the app, only a newer version moves it. A release made on GitHub is the
-latest one by default; for the extension the workflow takes that off, so
-"Latest" stays with the app.
+the app, only a newer version moves it. An extension release is never
+"Latest"; the workflow takes that mark off as above.
 
 Mozilla signs each version of an add-on exactly once. A release made this way
 signs without asking. A run started by hand from the Actions tab signs only

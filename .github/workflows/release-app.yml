@@ -48,6 +48,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # A release is usually made on GitHub before this run: making it makes
+      # the tag, and the tag starts the run. GitHub makes such a release the
+      # "Latest" one, which only the app's newest plain release may be. Take
+      # that off now, first thing, so that nothing that fails later leaves the
+      # releases page pointing the wrong way. Publishing gives "Latest" back
+      # to the release that has earned it.
+      - name: Set right where the release stands
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: ./scripts/publish-release.ps1 -PrepareOnly -Kind app -Tag $env:TAG -Repository $env:REPOSITORY
+
       - uses: actions/setup-node@v7
         with:
           node-version: 24
