@@ -118,12 +118,20 @@ if ($Manifest -and $sharedExists) {
     }
 }
 
-# 1. The release of the tag, with all of its files. It may exist already,
-#    from an earlier run: then the files replace the old ones. It is never
-#    marked "Latest" before the comparison above has had its say.
+# 1. The release of the tag, with all of its files. It usually exists already:
+#    it was made on GitHub, which made the tag with it and so started this
+#    run. Then the files are added to it, and its title and notes stay as
+#    they were written. It may also be left over from an earlier run: then the
+#    files replace the old ones. It is never marked "Latest" before the
+#    comparison above has had its say.
 if (Test-Release $Tag) {
     if ($files.Count -gt 0) {
         Invoke-Gh (@('release', 'upload', $Tag) + $files + @('--clobber'))
+    }
+    if ($Kind -eq 'extension') {
+        # On GitHub a new release is the latest one unless that is unticked.
+        # For the extension it must not be: "Latest" stays with the app.
+        Invoke-Gh @('release', 'edit', $Tag, '--latest=false')
     }
 } else {
     $create = @('release', 'create', $Tag) + $files + @('--title', $Title, '--notes', $Notes, '--latest=false')

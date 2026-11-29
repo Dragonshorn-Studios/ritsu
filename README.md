@@ -157,14 +157,10 @@ apart unnoticed.
 ## Releasing
 
 The app and the extension have versions of their own and are released on
-their own. Both releases are made the same way: set the version, get it onto
-`main`, push a tag.
-
-Both workflows start on their own when the tag is pushed, and build the
-commit the tag is on. Run by hand from the Actions tab, they build whatever
-is picked under "Use workflow from", a branch or a tag; that is for trying a
-release. A by-hand run that publishes makes the tag if it is not there yet,
-and puts it on the commit it built.
+their own. Both are released the same way: set the version, get it onto
+`main`, then make the release on GitHub. No tag is pushed by hand: making the
+release makes the tag, and making the tag starts the workflow, which builds
+that commit and adds its files to the release.
 
 ### The app
 
@@ -178,42 +174,49 @@ and puts it on the commit it built.
    with an optional pre-release, such as `1.0.0-beta.1`. Build metadata after
    a plus is refused, because a release tag cannot carry it.
 2. Commit, open a pull request, and wait until it is merged and CI is green.
-3. Tag the commit on `main` and push the tag:
+3. On GitHub, under Releases, choose "Draft a new release". Pick the tag
+   `app-v0.1.1`: GitHub offers to create it. Write the title and the notes,
+   and publish the release.
 
-   ```sh
-   git switch main && git pull
-   git tag app-v0.1.1
-   git push origin app-v0.1.1
-   ```
+"Release app" starts as soon as the tag exists. It builds the installer on
+Windows, signs it, writes the update manifest, and adds all three to that
+release. The title and the notes stay as they were written. Every installed
+copy of Ritsu finds the release the next time it starts.
 
-"Release app" then builds the installer on Windows, signs it, writes the
-update manifest, and publishes all three as the release `app-v0.1.1`. Every
-installed copy of Ritsu finds it the next time it starts.
+If the tag does not match the version, the run stops with a message and the
+release stays empty. Delete that release and its tag, then make one with the
+right name. A draft makes no tag, so nothing runs until the draft is
+published. Pushing the tag from the command line works just as well
+(`git tag app-v0.1.1 && git push origin app-v0.1.1`): a run that finds the
+release there already adds to it.
 
-The same workflow can be run by hand from the Actions tab. Without "Publish"
-checked, it only attaches the installer, its signature and the manifest to the
-run: a way to try a release without publishing one.
+The same workflow can be run by hand from the Actions tab. It builds whatever
+is picked under "Use workflow from", a branch or a tag. Without "Publish"
+checked, it only attaches the installer, its signature and the manifest to
+the run: a way to try a release without publishing one. A by-hand run that
+publishes makes the tag if it is not there yet, on the commit it built.
 
 ### The extension
 
 1. Set the version: `npm run bump -- extension 0.1.1`
 2. Commit, open a pull request, and wait until it is merged.
-3. Tag and push: `git tag ext-v0.1.1 && git push origin ext-v0.1.1`
+3. Make the release on GitHub as above, with the tag `ext-v0.1.1`.
 
 "Release extension" builds the three zips, has the Firefox build signed by
-Mozilla, and publishes them as the release `ext-v0.1.1`. A signed release
-also publishes an update manifest, `updates.json`, in a release of its own
-named `ext-latest`: that is the address the add-on carries, where Firefox
-looks for a newer version. Do not delete it. As with the app, only a newer
-version moves it.
+Mozilla, and adds all of them to the release. A signed release also gets an
+update manifest, `updates.json`, which the workflow publishes in a release
+of its own as well, named `ext-latest`: that is the address the add-on
+carries, where Firefox looks for a newer version. Do not delete it. As with
+the app, only a newer version moves it. A release made on GitHub is the
+latest one by default; for the extension the workflow takes that off, so
+"Latest" stays with the app.
 
-Mozilla signs each version of an add-on exactly once. A tag push signs
-without asking; a run started by hand signs only when "sign" is checked, so
-the pipeline can be rehearsed without spending a version. A run started by
-hand publishes the zips to the release named after the version either way.
-When signing fails because that version exists already, Ritsu needs the next
-version number: a signed version cannot be signed again, even if its release
-here was deleted.
+Mozilla signs each version of an add-on exactly once. A release made this way
+signs without asking. A run started by hand from the Actions tab signs only
+when "sign" is checked, and publishes the zips to the release named after the
+version either way. When signing fails because that version exists already,
+Ritsu needs the next version number: a signed version cannot be signed again,
+even if its release here was deleted.
 
 ### How the updater finds a release
 

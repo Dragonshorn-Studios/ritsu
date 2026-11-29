@@ -341,6 +341,26 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     expect(files(dir, calls[1])).toEqual(['ritsu-0.1.1-chrome.zip', 'ritsu-0.1.1-firefox.zip']);
   });
 
+  it('adds its files to an extension release that was made on GitHub, and takes "Latest" off it', () => {
+    // That is how a release usually starts: it is made on GitHub, the tag is
+    // made with it, and that starts the run. The release keeps its title and
+    // notes. But a release made there is the latest one unless that is
+    // unticked, and for the extension it must not be: "Latest" stays with
+    // the app.
+    const { calls, dir } = publishOk({
+      kind: 'extension',
+      version: '0.1.1',
+      existing: ['ext-v0.1.1'],
+      assets: ['ritsu-0.1.1-chrome.zip', 'ritsu-0.1.1-firefox.zip'],
+      withManifest: false,
+    });
+
+    expect(steps(calls)).toEqual(['release view ext-v0.1.1', 'release upload ext-v0.1.1', 'release edit ext-v0.1.1']);
+    expect(withoutFiles(dir, calls[1])).toEqual(['release', 'upload', 'ext-v0.1.1', '--clobber']);
+    expect(files(dir, calls[1])).toEqual(['ritsu-0.1.1-chrome.zip', 'ritsu-0.1.1-firefox.zip']);
+    expect(calls[2]).toEqual(['release', 'edit', 'ext-v0.1.1', '--latest=false']);
+  });
+
   it('gives an extension release with a signed build its update manifest, the same way as the app', () => {
     const { calls, dir } = publishOk({
       kind: 'extension',

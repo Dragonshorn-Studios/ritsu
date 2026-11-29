@@ -4,9 +4,15 @@ name: Release extension
 # release. The Firefox build is additionally signed by Mozilla, which is what
 # lets Firefox install it permanently.
 #
-#   Push a tag named after the extension's version to release it:
+#   Make the release on GitHub with a new tag named after the extension's
+#   version:
 #
 #     ext-v0.1.0
+#
+#   Making the release makes the tag, and that starts this workflow, which
+#   signs and adds the files to that release and leaves its title and notes
+#   alone. A tag pushed by hand does the same. (A release made on GitHub sets
+#   off three events for its tag; this listens to one, so it runs once.)
 #
 #   Or run it by hand with "Run workflow", where signing is opt-in, so the
 #   pipeline can be rehearsed without spending a version number: Mozilla

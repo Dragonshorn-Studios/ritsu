@@ -5,9 +5,14 @@ name: Release app
 # (scripts/gen-updater-key.mjs), separate from Windows code signing, which is
 # not set up.
 #
-#   Push a tag named after the app's version to release it:
+#   Make the release on GitHub with a new tag named after the app's version:
 #
 #     app-v0.1.0
+#
+#   Making the release makes the tag, and that starts this workflow, which
+#   adds the files to that release and leaves its title and notes alone. A
+#   tag pushed by hand does the same. (A release made on GitHub sets off
+#   three events for its tag; this listens to one, so it runs once.)
 #
 #   Or run it by hand with "Run workflow". Without "Publish" checked, the run
 #   only attaches the installer, its signature and the update manifest to
