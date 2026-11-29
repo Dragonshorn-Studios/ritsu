@@ -205,7 +205,8 @@ describe('written down once', () => {
     expect(workflow).toMatch(/\.\/scripts\/publish-release\.ps1 -Kind app /);
     expect(workflow).not.toMatch(/\bapp-latest\b/);
     // Both ask the script that owns the name.
-    expect(publish).toContain('node $manifestScript tag');
+    expect(publish).toContain('Get-SharedTag $manifestScript');
+    expect(publish).toContain('& node $Script tag');
     expect(publish).not.toMatch(/\bapp-latest\b/);
   });
 
