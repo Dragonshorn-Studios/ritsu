@@ -39,9 +39,24 @@ export type Working = { kind: 'working'; jobs: Job[] };
 /** What the popup shows for a page. */
 export type PageState = Loading | Paste | Form | Playlist | Working | Saved;
 
-/** The album a single is filed under. */
+/** The longest album the app accepts, as for a title. */
+const MAX_ALBUM = 500;
+const SINGLE = ' (Single)';
+
+/**
+ * The album a single is filed under. A title right at the cap leaves no
+ * room for the addition, so the title gives way: the app would refuse the
+ * lot otherwise.
+ */
 export function singleAlbum(title: string): string {
-  return `${title.trim()} (Single)`;
+  const name = title.trim();
+  if (name.length + SINGLE.length <= MAX_ALBUM) {
+    return name + SINGLE;
+  }
+  const room = MAX_ALBUM - SINGLE.length;
+  // Not through the middle of a character that takes two units.
+  const cut = /[\uD800-\uDBFF]/.test(name.charAt(room - 1)) ? room - 1 : room;
+  return name.slice(0, cut).trimEnd() + SINGLE;
 }
 
 /** The tags that will be downloaded. For a single, the album follows the title. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { Job, ProbeResult } from '@ritsu/protocol';
+import { trackMetaSchema, type Job, type ProbeResult } from '@ritsu/protocol';
 
 import {
   after,
@@ -58,6 +58,19 @@ describe('a single', () => {
     expect(track.album).toBe('');
     expect(tagsOf(track, false)).toBe(track);
     expect(singleAlbum('  Song  ')).toBe('Song (Single)');
+  });
+
+  it('stays within the album length the app accepts', () => {
+    const fits = 'x'.repeat(491);
+    expect(singleAlbum(fits)).toBe(`${fits} (Single)`);
+    for (const title of ['x'.repeat(492), 'x'.repeat(500), '𝄞'.repeat(400)]) {
+      const track = tagsOf({ ...job({}).track, title }, true);
+      expect(track.album.length).toBeLessThanOrEqual(500);
+      expect(track.album.endsWith(' (Single)')).toBe(true);
+      // Whole characters only: no half of one is left where the title gave way.
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(track.album)).toBe(false);
+      expect(trackMetaSchema.safeParse(track).success).toBe(true);
+    }
   });
 });
 

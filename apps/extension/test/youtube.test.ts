@@ -94,4 +94,9 @@ describe('pageKey', () => {
     expect(pageKey('https://www.youtube.com/playlist?list=PL123')).toBe('playlist:PL123');
     expect(pageKey('https://example.com/watch?v=1')).toBe('link:https://example.com/watch?v=1');
   });
+
+  it('keeps a playlist a playlist when its link also names a video', () => {
+    // The app is asked for the playlist, so the playlist's answer is what is kept.
+    expect(pageKey('https://www.youtube.com/playlist?list=PL123&v=dQw4w9WgXcQ')).toBe('playlist:PL123');
+  });
 });

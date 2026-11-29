@@ -117,4 +117,31 @@ describe('ProbeCache', () => {
     await expect(cache.read('video:a')).resolves.toBeNull();
     await expect(cache.write('video:a', answer('a'))).resolves.toBeUndefined();
   });
+
+  it('keeps to twenty pages even when two writes overlap', async () => {
+    const area = storage();
+    // A storage that has read, then answers a moment later, as a real one
+    // does: two writes in flight then both work from what was there before either.
+    const slow: StorageArea = {
+      get: async (keys) => {
+        const snapshot = await area.get(keys);
+        await new Promise((done) => setTimeout(done, 5));
+        return snapshot;
+      },
+      set: (items) => area.set(items),
+      remove: (keys) => area.remove(keys),
+    };
+    const cache = new ProbeCache(slow);
+    for (let index = 0; index < MAX_ENTRIES; index += 1) {
+      area.advance(1);
+      await cache.write(`video:${index}`, answer(String(index)));
+    }
+    // Each write, pruning on its own view, would spare a different old page.
+    area.advance(1);
+    await Promise.all([cache.write('video:new', answer('new')), cache.write('video:newer', answer('newer'))]);
+    const kept = [...area.data.keys()].filter((key) => key.startsWith('probe:'));
+    expect(kept).toHaveLength(MAX_ENTRIES);
+    expect(kept).toContain('probe:video:new');
+    expect(kept).toContain('probe:video:newer');
+  });
 });

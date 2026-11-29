@@ -27,6 +27,9 @@ export interface StorageArea {
 }
 
 export class ProbeCache {
+  /** Writes wait for one another: two that overlapped would each prune without seeing the other's entry. */
+  private writing: Promise<void> = Promise.resolve();
+
   constructor(private readonly area: StorageArea) {}
 
   /** The answer kept for this page, when it is recent enough. */
@@ -38,12 +41,22 @@ export class ProbeCache {
     return entry.result;
   }
 
-  async write(key: string, result: ProbeResult): Promise<void> {
+  write(key: string, result: ProbeResult): Promise<void> {
+    this.writing = this.writing.then(() => this.writeNow(key, result));
+    return this.writing;
+  }
+
+  private async writeNow(key: string, result: ProbeResult): Promise<void> {
     try {
       const entries = await this.entries();
-      entries[PREFIX + key] = { probedAt: Date.now(), result };
+      const current = PREFIX + key;
+      entries[current] = { probedAt: Date.now(), result };
+      // The entry being written first, so that it is never the one pruned
+      // when two carry the same time.
       const newest = Object.entries(entries)
-        .sort(([, a], [, b]) => b.probedAt - a.probedAt)
+        .sort(
+          ([aKey, a], [bKey, b]) => Number(bKey === current) - Number(aKey === current) || b.probedAt - a.probedAt,
+        )
         .slice(0, MAX_ENTRIES);
       await this.area.set(Object.fromEntries(newest));
       await this.area.remove(Object.keys(entries).filter((name) => !newest.some(([kept]) => kept === name)));
