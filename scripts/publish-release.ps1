@@ -76,11 +76,41 @@ $older = $false
 # anything but a plain release.
 $preRelease = $Tag -match '^(app|ext)-v\d+\.\d+\.\d+-'
 
+function Get-GhExitCode {
+    # Runs gh and shows nothing of it; returns its exit code. For looking
+    # something up that may not be there, where "not found" is an answer and
+    # not an error. The error preference is relaxed for the call, so that
+    # nothing the command prints can end the script: on GitHub's runners a
+    # muted command that failed ended it once, without a word.
+    param([string[]] $Arguments)
+    $preference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & gh @Arguments *> $null
+        return $LASTEXITCODE
+    } catch {
+        return 1
+    } finally {
+        $ErrorActionPreference = $preference
+    }
+}
+
+function Get-SharedTag {
+    # Asks the script that owns the name of the release that holds the shared
+    # manifest. Nothing, when it says nothing: a failed command prints
+    # nothing, and calling a method on that would be an error of its own.
+    param([string] $Script)
+    $said = & node $Script tag
+    if ($null -eq $said) {
+        return ''
+    }
+    return ([string]$said).Trim()
+}
+
 function Test-Release {
     # Whether a release with that tag exists.
     param([string] $ReleaseTag)
-    & gh release view $ReleaseTag *> $null
-    return $LASTEXITCODE -eq 0
+    return (Get-GhExitCode @('release', 'view', $ReleaseTag)) -eq 0
 }
 
 function Invoke-Gh {
@@ -98,24 +128,40 @@ function Give-LatestBack {
     # hand it to anyone, so this follows every time it is taken off, and the
     # releases page never shows an extension release or a pre-release as the
     # latest one. Until the first release of the app there is nothing to give.
-    $appShared = ([string](& node 'scripts/release-manifest.mjs' tag)).Trim()
+    $appShared = Get-SharedTag 'scripts/release-manifest.mjs'
     if ($LASTEXITCODE -ne 0 -or -not $appShared) {
         throw "Could not learn which release holds the app's shared manifest."
     }
-    $newestFile = Join-Path ([IO.Path]::GetTempPath()) "ritsu-newest.json"
+    # A file name of this run's own: nothing else on the machine writes to it.
+    # The file itself is removed again, because gh will not write over one
+    # that is there.
+    $newestFile = (New-TemporaryFile).FullName
     Remove-Item -LiteralPath $newestFile -ErrorAction SilentlyContinue
-    & gh release download $appShared --pattern latest.json --output $newestFile *> $null
-    if (-not ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $newestFile))) {
+    $fetched = (Get-GhExitCode @('release', 'download', $appShared, '--pattern', 'latest.json', '--output', $newestFile)) -eq 0
+    if (-not ($fetched -and (Test-Path -LiteralPath $newestFile))) {
+        # Whatever a failed download left behind goes.
+        Remove-Item -LiteralPath $newestFile -ErrorAction SilentlyContinue
         if (Test-Release $appShared) {
             # Not the same as the app not being released yet, which is quiet.
             Write-Host "The release $appShared exists, but the app's manifest could not be fetched. So it is not known where the 'Latest' mark belongs, and the releases page may show no release as latest."
         }
         return
     }
-    $newest = (Get-Content -LiteralPath $newestFile -Raw | ConvertFrom-Json).version
+    # A manifest that is not what it should be is no reason to fail a run
+    # whose files may already be out: said, not failed, like the rest here.
+    $newest = $null
+    try {
+        $newest = (Get-Content -LiteralPath $newestFile -Raw | ConvertFrom-Json -ErrorAction Stop).version
+    } catch {
+        $newest = $null
+    }
     Remove-Item -LiteralPath $newestFile -ErrorAction SilentlyContinue
-    & gh release edit "app-v$newest" --latest *> $null
-    if ($LASTEXITCODE -ne 0) {
+    if (-not $newest) {
+        Write-Host "The app's manifest in $appShared does not name a version. So it is not known where the 'Latest' mark belongs; the releases page may show another release as latest."
+        return
+    }
+    $given = (Get-GhExitCode @('release', 'edit', "app-v$newest", '--latest')) -eq 0
+    if (-not $given) {
         # The release may have been deleted since. Nothing is left to give the
         # mark to then, and the work of the run is done: said, not failed.
         Write-Host "Could not give the 'Latest' mark back to app-v$newest, the newest plain release. It may have been deleted; the releases page may show another release as latest."
@@ -139,7 +185,10 @@ if ($PrepareOnly) {
     if (Test-Release $Tag) {
         Set-ReleasePlace
     }
-    return
+    # An exit code of its own: in the way GitHub runs a step, a script that
+    # just ends reports the exit code of the last external command, and the
+    # last one here failed on purpose (the lookup of a release not made yet).
+    exit 0
 }
 
 # Nothing is published with a file missing, and nothing is published at all
@@ -150,7 +199,7 @@ foreach ($file in $files) {
         throw "There is no file `"$file`" to publish."
     }
 }
-$sharedTag = ([string](& node $manifestScript tag)).Trim()
+$sharedTag = Get-SharedTag $manifestScript
 if ($LASTEXITCODE -ne 0 -or -not $sharedTag) {
     throw "Could not learn which release holds the shared manifest."
 }
@@ -170,10 +219,12 @@ if ($Manifest -and $sharedExists) {
     # not the same thing. The first lets this release say what is newest; the
     # second has to stop it, or a failed download would let an older release
     # through as though it were the first.
-    $published = Join-Path ([IO.Path]::GetTempPath()) "ritsu-published-$Kind.json"
+    # A file name of this run's own, and no file: gh will not write over one.
+    $published = (New-TemporaryFile).FullName
     Remove-Item -LiteralPath $published -ErrorAction SilentlyContinue
-    & gh release download $sharedTag --pattern (Split-Path -Leaf $Manifest) --output $published *> $null
-    if (-not ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $published))) {
+    $fetched = (Get-GhExitCode @('release', 'download', $sharedTag, '--pattern', (Split-Path -Leaf $Manifest), '--output', $published)) -eq 0
+    if (-not ($fetched -and (Test-Path -LiteralPath $published))) {
+        Remove-Item -LiteralPath $published -ErrorAction SilentlyContinue
         throw "The release $sharedTag exists, but its manifest could not be fetched. Nothing is published until that is seen to."
     }
     & node $manifestScript compare --published $published --candidate $Manifest
@@ -211,13 +262,13 @@ if (-not $Manifest -or $preRelease) {
     if ($Manifest) {
         Write-Host "$Tag is a pre-release: published as one, and offered to nobody through the shared manifest."
     }
-    return
+    exit 0
 }
 if ($older) {
     # "Latest" was given back to the published one when it was taken off this
     # release above.
     Write-Host "$Tag is older than the published release. The shared manifest stays where it is."
-    return
+    exit 0
 }
 if ($Kind -eq 'app') {
     Invoke-Gh @('release', 'edit', $Tag, '--latest')
@@ -235,3 +286,7 @@ if ($sharedExists) {
 if ($published) {
     Remove-Item -LiteralPath $published -ErrorAction SilentlyContinue
 }
+
+# For the same reason as above: the exit code is this script's own, not that
+# of the last external command it ran.
+exit 0

@@ -2,7 +2,7 @@
 // stand-in for gh that writes down every call. That is the only way to test
 // the publishing: on GitHub it runs for a real release and nowhere else.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,7 +30,9 @@ function gh {
     if ($Arguments[1] -eq 'download') {
         if ($scenario.published) {
             $at = [Array]::IndexOf($Arguments, '--output')
-            Copy-Item -LiteralPath $scenario.published -Destination $Arguments[$at + 1]
+            $target = $Arguments[$at + 1]
+            # Like gh: it will not write over a file that is there.
+            if (Test-Path -LiteralPath $target) { $code = 1 } else { Copy-Item -LiteralPath $scenario.published -Destination $target }
         } else {
             $code = 1
         }
@@ -68,6 +70,10 @@ interface Release {
   sha?: string;
   /** Only set right where the release stands, as the workflows do before they build. */
   prepare?: boolean;
+  /** The published manifest is not what it should be. */
+  manifestCorrupt?: boolean;
+  /** A `node` ahead of the real one on the PATH: one that fails, or one that says nothing. */
+  node?: 'fails' | 'silent';
   assets: string[];
   withManifest: boolean;
 }
@@ -92,7 +98,7 @@ function publish(release: Release) {
   }
   const publishedFile = join(dir, 'published.json');
   if (release.published) {
-    writeFileSync(publishedFile, JSON.stringify(manifestFor(release.kind, release.published)));
+    writeFileSync(publishedFile, release.manifestCorrupt ? 'this is not a manifest' : JSON.stringify(manifestFor(release.kind, release.published)));
   }
   const record = join(dir, 'calls.txt');
   const scenario = join(dir, 'scenario.json');
@@ -113,12 +119,45 @@ function publish(release: Release) {
       + (release.withManifest ? `-Manifest "${join(dir, manifestName)}" ` : '')
       + `-Assets @(${assets.map((file) => `"${file}"`).join(', ')})`
       + (release.kind === 'app' ? ' -GenerateNotes' : '');
-  writeFileSync(join(dir, 'run.ps1'), ['$ErrorActionPreference = "Stop"', `. "${join(dir, 'gh.ps1')}"`, call].join('\n') + '\n');
+  writeFileSync(
+    join(dir, 'run.ps1'),
+    [
+      '$ErrorActionPreference = "Stop"',
+      `. "${join(dir, 'gh.ps1')}"`,
+      call,
+      // The way GitHub runs a step: `pwsh -command ". 'script.ps1'"`, with
+      // this line appended to the script. It is this line that turned a
+      // leftover failing exit code into a failed first step once, after an
+      // expected "not found".
+      'if ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE } else { exit 0 }',
+    ].join('\n') + '\n',
+  );
 
-  const result = spawnSync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(dir, 'run.ps1')], {
+  // A `node` of the scenario's own, ahead of the real one on the PATH. On
+  // Windows the variable may be spelled `Path`; the key that is already
+  // there is the one to change.
+  const bin = join(dir, 'bin');
+  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
+  if (release.node) {
+    const code = release.node === 'fails' ? 1 : 0;
+    mkdirSync(bin);
+    if (process.platform === 'win32') {
+      writeFileSync(join(bin, 'node.cmd'), `@echo off\r\nexit /b ${code}\r\n`);
+    } else {
+      // These tests run on Linux too, in CI.
+      writeFileSync(join(bin, 'node'), `#!/bin/sh\nexit ${code}\n`, { mode: 0o755 });
+    }
+  }
+  const result = spawnSync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `. '${join(dir, 'run.ps1')}'`], {
     encoding: 'utf8',
     // GITHUB_SHA is what GitHub sets for a run; a scenario says whether it is there.
-    env: { ...withoutGitHubSha, ...(release.sha ? { GITHUB_SHA: release.sha } : {}), GH_RECORD: record, GH_SCENARIO: scenario },
+    env: {
+      ...withoutGitHubSha,
+      ...(release.sha ? { GITHUB_SHA: release.sha } : {}),
+      ...(release.node ? { [pathKey]: `${bin}${process.platform === 'win32' ? ';' : ':'}${process.env[pathKey]}` } : {}),
+      GH_RECORD: record,
+      GH_SCENARIO: scenario,
+    },
   });
   // Add-Content ends lines with a carriage return too, on Windows.
   const calls = readFileSync(record, 'utf8')
@@ -387,6 +426,28 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     expect(calls.some((call) => call.includes('upload') && call.includes(MANIFEST_TAG))).toBe(false);
   });
 
+  it('ends well after a lookup that found nothing, as a pre-release run does', () => {
+    // The app's manifest release is there but cannot be read: the last
+    // external command of this run fails, by design. The run must still end
+    // with its own exit code, or GitHub's step reports that failure instead
+    // (the way the first real release run failed).
+    const { calls, stdout } = publishOk({
+      kind: 'app',
+      version: '1.0.0-beta.1',
+      existing: ['app-v1.0.0-beta.1', MANIFEST_TAG],
+      ...installer,
+    });
+
+    expect(steps(calls)).toEqual([
+      'release view app-v1.0.0-beta.1',
+      'release upload app-v1.0.0-beta.1',
+      'release edit app-v1.0.0-beta.1',
+      `release download ${MANIFEST_TAG}`,
+      `release view ${MANIFEST_TAG}`,
+    ]);
+    expect(stdout).toMatch(/could not be fetched/);
+  });
+
   it('publishes nothing when the published manifest exists but cannot be fetched', () => {
     // That is not the same as "nothing published yet". Taken for it, a failed
     // download would let an older release through as though it were the first.
@@ -497,6 +558,28 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     expect(files(dir, calls[3])).toEqual(['updates.json']);
   });
 
+  it('adds a signed build to an extension release that was made on GitHub, with its update manifest', () => {
+    const { calls, dir } = publishOk({
+      kind: 'extension',
+      version: '0.1.1',
+      existing: ['ext-v0.1.1'],
+      assets: ['ritsu-0.1.1-chrome.zip', 'ritsu-0.1.1.xpi'],
+      withManifest: true,
+    });
+
+    expect(steps(calls)).toEqual([
+      `release view ${EXTENSION_MANIFEST_TAG}`, // nothing published yet
+      'release view ext-v0.1.1',
+      'release upload ext-v0.1.1', // the zips, the signed build and the manifest
+      'release edit ext-v0.1.1', // off "Latest"
+      `release download ${MANIFEST_TAG}`, // nothing of the app published yet, so nothing to give the mark back to
+      `release view ${MANIFEST_TAG}`,
+      `release create ${EXTENSION_MANIFEST_TAG}`,
+    ]);
+    expect(files(dir, calls[2])).toEqual(['ritsu-0.1.1-chrome.zip', 'ritsu-0.1.1.xpi', 'updates.json']);
+    expect(files(dir, calls[6])).toEqual(['updates.json']);
+  });
+
   it('publishes nothing while a file is missing', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ritsu-publish-'));
     dirs.push(dir);
@@ -511,10 +594,11 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
         '$ErrorActionPreference = "Stop"',
         `. "${join(dir, 'gh.ps1')}"`,
         `& "${script}" -Kind app -Tag app-v0.1.1 -Repository someone/ritsu -Assets @("${join(dir, 'missing.exe')}")`,
+        'if ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE } else { exit 0 }',
       ].join('\n') + '\n',
     );
 
-    const run = spawnSync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(dir, 'run.ps1')], {
+    const run = spawnSync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `. '${join(dir, 'run.ps1')}'`], {
       encoding: 'utf8',
       env: { ...withoutGitHubSha, GH_RECORD: record, GH_SCENARIO: scenario },
     });
@@ -620,5 +704,49 @@ describe.skipIf(pwsh.status !== 0)('setting right where a release stands, before
 
     expect(steps(calls)).toEqual(['release view ext-v0.1.1', 'release edit ext-v0.1.1', `release download ${MANIFEST_TAG}`, `release view ${MANIFEST_TAG}`]);
     expect(stdout).toMatch(/exists, but the app's manifest could not be fetched/);
+  });
+
+  it('says so when the app\'s manifest is not what it should be, and does not fail', () => {
+    // The files of the release may already be out by then; a broken manifest
+    // is no reason to fail the run.
+    const { calls, stdout } = publishOk({
+      prepare: true,
+      kind: 'extension',
+      version: '0.1.1',
+      existing: ['ext-v0.1.1', MANIFEST_TAG],
+      published: '0.1.1',
+      manifestCorrupt: true,
+      ...none,
+    });
+
+    expect(steps(calls)).toEqual(['release view ext-v0.1.1', 'release edit ext-v0.1.1', `release download ${MANIFEST_TAG}`]);
+    expect(stdout).toMatch(/does not name a version/);
+  });
+
+  it('stops when it cannot learn where the app keeps its manifest', () => {
+    // The one failure here that is not talked over: without that name the
+    // script cannot say where "Latest" belongs, now or at the end of the run.
+    const fails = publish({ prepare: true, kind: 'extension', version: '0.1.1', existing: ['ext-v0.1.1'], node: 'fails', ...none });
+
+    expect(fails.status).not.toBe(0);
+    expect(fails.stderr).toMatch(/Could not learn which release holds the app's shared manifest/);
+    expect(steps(fails.calls)).toEqual(['release view ext-v0.1.1', 'release edit ext-v0.1.1']);
+
+    // A command that ends well but says nothing is no answer either.
+    const silent = publish({ prepare: true, kind: 'extension', version: '0.1.1', existing: ['ext-v0.1.1'], node: 'silent', ...none });
+
+    expect(silent.status).not.toBe(0);
+    expect(silent.stderr).toMatch(/Could not learn which release holds the app's shared manifest/);
+    expect(steps(silent.calls)).toEqual(['release view ext-v0.1.1', 'release edit ext-v0.1.1']);
+  });
+
+  it('stops a publish too when it cannot learn which release holds the shared manifest', () => {
+    // Before anything is asked of GitHub: without that name the run could
+    // not tell an older release from a newer one.
+    const { status, stderr, calls } = publish({ kind: 'extension', version: '0.1.1', existing: [], node: 'fails', ...none });
+
+    expect(status).not.toBe(0);
+    expect(stderr).toMatch(/Could not learn which release holds the shared manifest\./);
+    expect(calls).toEqual([]);
   });
 });
