@@ -61,11 +61,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
       # A release is usually made on GitHub before this run: making it makes
       # the tag, and the tag starts the run. GitHub makes such a release the
       # "Latest" one, which only the app's newest plain release may be. Take
-      # that off now, first thing, so that nothing that fails later leaves the
-      # releases page pointing the wrong way.
+      # that off now, before anything is built, and put it back on the release
+      # it belongs to, so that nothing that fails later leaves the releases
+      # page pointing the wrong way, or at nothing.
       - name: Set right where the release stands
         if: github.event_name == 'push'
         shell: pwsh
@@ -74,12 +81,6 @@ jobs:
           TAG: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
         run: ./scripts/publish-release.ps1 -PrepareOnly -Kind extension -Tag $env:TAG -Repository $env:REPOSITORY
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: package-lock.json
 
       - run: npm ci
 

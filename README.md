@@ -191,10 +191,11 @@ published. Pushing the tag from the command line works just as well
 release there already adds to it.
 
 GitHub makes a new release the "Latest" one by default. Only the app's newest
-plain release is meant to be that, so the workflow takes the mark off the
-release as its first step and gives it back at the end, to whichever release
-has earned it. A pre-release made on GitHub without being ticked as one is
-marked as a pre-release the same way.
+plain release is meant to be that. So each workflow's first step takes the
+mark off the release and puts it straight back on the app's newest plain
+release; at the end of an app release it moves the mark to that release if it
+is the newest now. A pre-release made on GitHub without being ticked as one
+is marked as a pre-release the same way.
 
 The same workflow can be run by hand from the Actions tab. It builds whatever
 is picked under "Use workflow from", a branch or a tag. Without "Publish"

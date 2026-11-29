@@ -90,16 +90,43 @@ function Invoke-Gh {
     }
 }
 
+function Give-LatestBack {
+    # "Latest" belongs to the app's newest plain release. Which one that is,
+    # the app's shared manifest says. Taking the mark off a release does not
+    # hand it to anyone, so this follows every time it is taken off, and the
+    # releases page never shows an extension release or a pre-release as the
+    # latest one. Until the first release of the app there is nothing to give.
+    $appShared = ([string](& node 'scripts/release-manifest.mjs' tag)).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $appShared) {
+        throw "Could not learn which release holds the app's shared manifest."
+    }
+    $newestFile = Join-Path ([IO.Path]::GetTempPath()) "ritsu-newest.json"
+    Remove-Item -LiteralPath $newestFile -ErrorAction SilentlyContinue
+    & gh release download $appShared --pattern latest.json --output $newestFile *> $null
+    if (-not ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $newestFile))) {
+        return
+    }
+    $newest = (Get-Content -LiteralPath $newestFile -Raw | ConvertFrom-Json).version
+    Remove-Item -LiteralPath $newestFile -ErrorAction SilentlyContinue
+    & gh release edit "app-v$newest" --latest *> $null
+    if ($LASTEXITCODE -ne 0) {
+        # The release may have been deleted since. Nothing is left to give the
+        # mark to then, and the work of the run is done: said, not failed.
+        Write-Host "Could not give the 'Latest' mark back to app-v$newest, the newest plain release. It may have been deleted; the releases page may show another release as latest."
+    }
+}
+
 function Set-ReleasePlace {
     # Where the release of the tag stands among the others, for a release
     # that exists. "Latest" belongs to the app's newest plain release alone,
     # and a pre-release is marked as one even when it was not made that way.
-    # The publish below gives "Latest" back to a release that has earned it.
+    # The publish below moves "Latest" to this release if it has earned it.
     if ($preRelease) {
         Invoke-Gh @('release', 'edit', $Tag, '--prerelease', '--latest=false')
     } else {
         Invoke-Gh @('release', 'edit', $Tag, '--latest=false')
     }
+    Give-LatestBack
 }
 
 if ($PrepareOnly) {
@@ -181,18 +208,9 @@ if (-not $Manifest -or $preRelease) {
     return
 }
 if ($older) {
+    # "Latest" was given back to the published one when it was taken off this
+    # release above.
     Write-Host "$Tag is older than the published release. The shared manifest stays where it is."
-    if ($Kind -eq 'app') {
-        # "Latest" belongs to the newest plain release, which is the published
-        # one. That release may have been deleted since. Nothing is left to
-        # give the mark back to then, and the work of this run is done, so it
-        # is said and not failed.
-        $newest = (Get-Content -LiteralPath $published -Raw | ConvertFrom-Json).version
-        & gh release edit "app-v$newest" --latest *> $null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Could not give the 'Latest' mark back to app-v$newest, the newest plain release. It may have been deleted; the releases page may show another release as latest."
-        }
-    }
     return
 }
 if ($Kind -eq 'app') {

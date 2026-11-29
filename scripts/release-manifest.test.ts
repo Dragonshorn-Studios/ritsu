@@ -218,13 +218,17 @@ describe('written down once', () => {
       ['release-extension.yml', 'extension'],
     ] as const) {
       const workflow = readFileSync(resolve(root, `.github/workflows/${file}`), 'utf8');
-      // One step per block that starts with "- name:" or "- uses:".
-      const blocks = workflow.split(/(?=^      - (?:name|uses):)/m);
+      // One step per block that starts with "- name:", "- uses:" or "- run:".
+      const blocks = workflow.split(/(?=^      - (?:name|uses|run):)/m);
       const names = blocks.map((step) => (step.match(/^\s+- name: (.+)$|^\s+- uses: (.+)$/m) ?? []).slice(1, 3).filter(Boolean).join(' '));
       const at = names.indexOf('Set right where the release stands');
 
-      expect(names[at - 1], `${file}: right after the checkout`).toBe('actions/checkout@v7');
-      expect(at, `${file}: before the build`).toBeLessThan(names.findIndex((name) => /^Build/.test(name)));
+      // The step asks a script where "Latest" belongs, so it needs Node; and
+      // it runs before any third-party code does (npm ci), let alone a build.
+      expect(names[at - 1], `${file}: right after Node is set up`).toBe('actions/setup-node@v7');
+      const installs = blocks.findIndex((block) => /^\s+- run: npm ci$/m.test(block));
+      expect(installs, `${file}: npm ci is a step of its own`).toBeGreaterThan(0);
+      expect(at, `${file}: before anything is installed or built`).toBeLessThan(installs);
       expect(blocks[at]).toContain("if: github.event_name == 'push'");
       expect(blocks[at]).toContain(`./scripts/publish-release.ps1 -PrepareOnly -Kind ${kind} -Tag $env:TAG -Repository $env:REPOSITORY`);
     }
