@@ -56,31 +56,32 @@ interface Release {
   kind: 'app' | 'extension';
   /** The version this release is for. */
   version: string;
-  /** The commit the run built from, as GitHub reports it in GITHUB_SHA; left out when not on GitHub. */
-  sha?: string;
   /** Tags of the releases that exist already. */
   existing: string[];
-  /** The version the shared manifest names already; left out when it cannot be fetched. */
+  /** The version the published manifest names already; left out when there is none. */
   published?: string;
-  /** Whether the shared manifest is handed out on download; it can fail. */
+  /** Whether the published manifest is handed out on download; it can fail. */
   downloadable?: boolean;
   /** The start of a call to gh that fails, when one does. */
   failOn?: string;
+  /** The commit the run built from, as GitHub reports it in GITHUB_SHA; left out when not on GitHub. */
+  sha?: string;
+  /** Only set right where the release stands, as the workflows do before they build. */
+  prepare?: boolean;
   assets: string[];
   withManifest: boolean;
 }
 
-function manifestFor(kind: 'app' | 'extension', version: string) {
-  return kind === 'app'
-    ? { version }
-    : { addons: { 'ritsu@dragonshorn.info': { updates: [{ version }] } } };
+// A manifest that reads as either kind, so that the stand-in's one published
+// file serves the app's manifest and the extension's alike.
+function manifestFor(_kind: 'app' | 'extension', version: string) {
+  return { version, addons: { 'ritsu@dragonshorn.info': { updates: [{ version }] } } };
 }
 
-/** Runs the script once; returns its exit status, its error output and the calls gh received. */
+/** Runs the script once; returns its exit status, its output and the calls gh received. */
 function publish(release: Release) {
   const dir = mkdtempSync(join(tmpdir(), 'ritsu-publish-'));
   dirs.push(dir);
-  const sharedTag = release.kind === 'app' ? MANIFEST_TAG : EXTENSION_MANIFEST_TAG;
   const manifestName = release.kind === 'app' ? 'latest.json' : 'updates.json';
   const assets = release.assets.map((name) => {
     writeFileSync(join(dir, name), 'not really');
@@ -105,17 +106,14 @@ function publish(release: Release) {
     }),
   );
   writeFileSync(join(dir, 'gh.ps1'), GH_STAND_IN);
-  writeFileSync(
-    join(dir, 'run.ps1'),
-    [
-      '$ErrorActionPreference = "Stop"',
-      `. "${join(dir, 'gh.ps1')}"`,
-      `& "${script}" -Kind ${release.kind} -Tag ${tagFor(release.kind, release.version)} -Repository someone/ritsu -Title "A title" -Notes "the notes" `
-        + (release.withManifest ? `-Manifest "${join(dir, manifestName)}" ` : '')
-        + `-Assets @(${assets.map((file) => `"${file}"`).join(', ')})`
-        + (release.kind === 'app' ? ' -GenerateNotes' : ''),
-    ].join('\n') + '\n',
-  );
+  const tag = tagFor(release.kind, release.version);
+  const call = release.prepare
+    ? `& "${script}" -PrepareOnly -Kind ${release.kind} -Tag ${tag} -Repository someone/ritsu`
+    : `& "${script}" -Kind ${release.kind} -Tag ${tag} -Repository someone/ritsu -Title "A title" -Notes "the notes" `
+      + (release.withManifest ? `-Manifest "${join(dir, manifestName)}" ` : '')
+      + `-Assets @(${assets.map((file) => `"${file}"`).join(', ')})`
+      + (release.kind === 'app' ? ' -GenerateNotes' : '');
+  writeFileSync(join(dir, 'run.ps1'), ['$ErrorActionPreference = "Stop"', `. "${join(dir, 'gh.ps1')}"`, call].join('\n') + '\n');
 
   const result = spawnSync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(dir, 'run.ps1')], {
     encoding: 'utf8',
@@ -127,7 +125,7 @@ function publish(release: Release) {
     .split(/\r?\n/)
     .filter(Boolean)
     .map((line) => line.split('\t'));
-  return { status: result.status, stderr: result.stderr, dir, calls };
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr, dir, calls };
 }
 
 /** A scenario that must succeed. Any error output, or an exit code other than zero, fails the test. */
@@ -151,8 +149,12 @@ const withoutFiles = (dir: string, call: string[]) => call.filter((argument) => 
 const files = (dir: string, call: string[]) =>
   call.filter((argument) => argument.startsWith(dir)).map((argument) => argument.slice(dir.length + 1));
 
+/** What follows taking "Latest" off a release: the mark goes straight back to the app's newest plain release. */
+const LATEST_BACK = [`release download ${MANIFEST_TAG}`, 'release edit app-v0.1.1'];
+
 describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
   const installer = { assets: ['Ritsu_0.1.1_x64-setup.exe', 'Ritsu_0.1.1_x64-setup.exe.sig'], withManifest: true };
+  const installerFiles = ['Ritsu_0.1.1_x64-setup.exe', 'Ritsu_0.1.1_x64-setup.exe.sig', 'latest.json'];
 
   it('makes a first app release, and gives the shared manifest a release of its own', () => {
     const { calls, dir } = publishOk({ kind: 'app', version: '0.1.1', existing: [], ...installer });
@@ -176,7 +178,7 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
       '--generate-notes',
     ]);
     // The installer with its signature, and this release's own copy of the manifest.
-    expect(files(dir, calls[2])).toEqual(['Ritsu_0.1.1_x64-setup.exe', 'Ritsu_0.1.1_x64-setup.exe.sig', 'latest.json']);
+    expect(files(dir, calls[2])).toEqual(installerFiles);
     expect(withoutFiles(dir, calls[3])).toEqual(['release', 'edit', 'app-v0.1.1', '--latest']);
     expect(withoutFiles(dir, calls[4])).toEqual([
       'release',
@@ -223,6 +225,123 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     expect(files(dir, calls[5])).toEqual(['latest.json']);
   });
 
+  it('adds its files to an app release that was made on GitHub, which keeps its title and notes', () => {
+    // That is how a release usually starts: it is made on GitHub, the tag is
+    // made with it, and that starts the run. It is not made anew.
+    const { calls, dir } = publishOk({
+      kind: 'app',
+      version: '0.1.2',
+      existing: ['app-v0.1.2', MANIFEST_TAG],
+      published: '0.1.1',
+      ...installer,
+    });
+
+    expect(steps(calls)).toEqual([
+      `release view ${MANIFEST_TAG}`,
+      `release download ${MANIFEST_TAG}`,
+      'release view app-v0.1.2',
+      'release upload app-v0.1.2', // added to, with the files replacing any older ones
+      'release edit app-v0.1.2', // off "Latest" while it is not known to be the newest...
+      ...LATEST_BACK, // ...with the mark back on the release that was the newest until now
+      'release edit app-v0.1.2', // and onto this one once it is
+      `release upload ${MANIFEST_TAG}`,
+    ]);
+    expect(files(dir, calls[3])).toEqual(installerFiles);
+    expect(withoutFiles(dir, calls[3])).toEqual(['release', 'upload', 'app-v0.1.2', '--clobber']);
+    expect(withoutFiles(dir, calls[4])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest=false']);
+    expect(withoutFiles(dir, calls[6])).toEqual(['release', 'edit', 'app-v0.1.1', '--latest']);
+    expect(withoutFiles(dir, calls[7])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest']);
+  });
+
+  it('keeps "Latest" on the same release when a run is repeated for the newest one', () => {
+    // The same release again, for example after a failed attempt: the mark
+    // comes off, goes back on the release the manifest names (this very one),
+    // and stays there.
+    const { calls, dir } = publishOk({
+      kind: 'app',
+      version: '0.1.2',
+      existing: ['app-v0.1.2', MANIFEST_TAG],
+      published: '0.1.2',
+      ...installer,
+    });
+
+    expect(steps(calls)).toEqual([
+      `release view ${MANIFEST_TAG}`,
+      `release download ${MANIFEST_TAG}`,
+      'release view app-v0.1.2',
+      'release upload app-v0.1.2',
+      'release edit app-v0.1.2',
+      `release download ${MANIFEST_TAG}`,
+      'release edit app-v0.1.2',
+      'release edit app-v0.1.2',
+      `release upload ${MANIFEST_TAG}`,
+    ]);
+    expect(withoutFiles(dir, calls[4])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest=false']);
+    expect(withoutFiles(dir, calls[6])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest']);
+    expect(withoutFiles(dir, calls[7])).toEqual(['release', 'edit', 'app-v0.1.2', '--latest']);
+  });
+
+  it('leaves the shared manifest alone for an app release older than the published one, made on GitHub', () => {
+    // GitHub made this older release the "Latest" one. It must not stay so.
+    const { calls, dir } = publishOk({
+      kind: 'app',
+      version: '0.1.0',
+      existing: ['app-v0.1.0', MANIFEST_TAG],
+      published: '0.1.1',
+      ...installer,
+    });
+
+    expect(steps(calls)).toEqual([
+      `release view ${MANIFEST_TAG}`,
+      `release download ${MANIFEST_TAG}`,
+      'release view app-v0.1.0',
+      'release upload app-v0.1.0', // its files are still added
+      'release edit app-v0.1.0', // off "Latest"...
+      ...LATEST_BACK, // ...and back on the newest plain release
+    ]);
+    expect(withoutFiles(dir, calls[4])).toEqual(['release', 'edit', 'app-v0.1.0', '--latest=false']);
+  });
+
+  it('does not fail an older release when the newest one can no longer be given back "Latest"', () => {
+    // Its work is done by then. The newest plain release may have been
+    // deleted since; that is said out loud, and is no reason to fail the run.
+    const run = publish({
+      kind: 'app',
+      version: '0.1.0',
+      existing: ['app-v0.1.0', MANIFEST_TAG],
+      published: '0.1.1',
+      failOn: 'release edit app-v0.1.1',
+      ...installer,
+    });
+
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toMatch(/Could not give the 'Latest' mark back to app-v0\.1\.1/);
+    expect(steps(run.calls).slice(-3)).toEqual([
+      'release edit app-v0.1.0',
+      `release download ${MANIFEST_TAG}`,
+      'release edit app-v0.1.1',
+    ]);
+  });
+
+  it('leaves the shared manifest alone for an older app release it has to make itself', () => {
+    // Made with "Latest" off, so the newest plain release keeps the mark.
+    const { calls, dir } = publishOk({
+      kind: 'app',
+      version: '0.1.0',
+      existing: [MANIFEST_TAG],
+      published: '0.1.1',
+      ...installer,
+    });
+
+    expect(steps(calls)).toEqual([
+      `release view ${MANIFEST_TAG}`,
+      `release download ${MANIFEST_TAG}`,
+      'release view app-v0.1.0',
+      'release create app-v0.1.0',
+    ]);
+    expect(files(dir, calls[3])).toEqual(installerFiles);
+  });
+
   it('publishes a pre-release as one, and offers it to nobody', () => {
     // 1.0.0-beta.1 is for those who go and get it. Installed copies read the
     // shared manifest, and it keeps naming the plain release.
@@ -245,45 +364,27 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     expect(calls.some((call) => call.includes(MANIFEST_TAG))).toBe(false);
   });
 
-  it('replaces the files when the release of the tag exists already', () => {
+  it('marks a pre-release made on GitHub as one, takes "Latest" off it, and offers it to nobody', () => {
+    // A release made there is the latest one unless that is unticked, and is
+    // not a pre-release unless that is ticked, whatever its version says.
     const { calls, dir } = publishOk({
       kind: 'app',
-      version: '0.1.2',
-      existing: ['app-v0.1.2', MANIFEST_TAG],
-      published: '0.1.2',
-      ...installer,
-    });
-
-    expect(steps(calls)).toEqual([
-      `release view ${MANIFEST_TAG}`,
-      `release download ${MANIFEST_TAG}`,
-      'release view app-v0.1.2',
-      'release upload app-v0.1.2', // the same release again: the files are replaced
-      'release edit app-v0.1.2',
-      `release upload ${MANIFEST_TAG}`,
-    ]);
-    expect(files(dir, calls[3])).toEqual(['Ritsu_0.1.1_x64-setup.exe', 'Ritsu_0.1.1_x64-setup.exe.sig', 'latest.json']);
-    expect(withoutFiles(dir, calls[3])).toEqual(['release', 'upload', 'app-v0.1.2', '--clobber']);
-  });
-
-  it('leaves the shared manifest and the Latest mark alone for a release older than the published one', () => {
-    const { calls, dir } = publishOk({
-      kind: 'app',
-      version: '0.1.0',
-      existing: [MANIFEST_TAG],
+      version: '1.0.0-beta.1',
+      existing: ['app-v1.0.0-beta.1', MANIFEST_TAG],
       published: '0.1.1',
       ...installer,
     });
 
-    // The published manifest is there and is newer. The release of the tag
-    // gets its files, and that is all.
     expect(steps(calls)).toEqual([
-      `release view ${MANIFEST_TAG}`,
-      `release download ${MANIFEST_TAG}`,
-      'release view app-v0.1.0',
-      'release create app-v0.1.0',
+      'release view app-v1.0.0-beta.1',
+      'release upload app-v1.0.0-beta.1',
+      'release edit app-v1.0.0-beta.1',
+      ...LATEST_BACK,
     ]);
-    expect(files(dir, calls[3])).toEqual(['Ritsu_0.1.1_x64-setup.exe', 'Ritsu_0.1.1_x64-setup.exe.sig', 'latest.json']);
+    expect(files(dir, calls[1])).toEqual(installerFiles);
+    expect(calls[2]).toEqual(['release', 'edit', 'app-v1.0.0-beta.1', '--prerelease', '--latest=false']);
+    // The shared manifest is not touched: it is read, to know where "Latest" belongs, and not written.
+    expect(calls.some((call) => call.includes('upload') && call.includes(MANIFEST_TAG))).toBe(false);
   });
 
   it('publishes nothing when the published manifest exists but cannot be fetched', () => {
@@ -341,6 +442,31 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
     expect(files(dir, calls[1])).toEqual(['ritsu-0.1.1-chrome.zip', 'ritsu-0.1.1-firefox.zip']);
   });
 
+  it('adds its files to an extension release that was made on GitHub, and keeps "Latest" with the app', () => {
+    // The release keeps its title and notes. But a release made there is the
+    // latest one unless that is unticked, and for the extension it must not
+    // be: "Latest" goes straight back to the app's newest plain release.
+    const { calls, dir } = publishOk({
+      kind: 'extension',
+      version: '0.1.1',
+      existing: ['ext-v0.1.1', MANIFEST_TAG],
+      published: '0.1.1',
+      assets: ['ritsu-0.1.1-chrome.zip', 'ritsu-0.1.1-firefox.zip'],
+      withManifest: false,
+    });
+
+    expect(steps(calls)).toEqual([
+      'release view ext-v0.1.1',
+      'release upload ext-v0.1.1',
+      'release edit ext-v0.1.1',
+      ...LATEST_BACK,
+    ]);
+    expect(withoutFiles(dir, calls[1])).toEqual(['release', 'upload', 'ext-v0.1.1', '--clobber']);
+    expect(files(dir, calls[1])).toEqual(['ritsu-0.1.1-chrome.zip', 'ritsu-0.1.1-firefox.zip']);
+    expect(calls[2]).toEqual(['release', 'edit', 'ext-v0.1.1', '--latest=false']);
+    expect(calls[4]).toEqual(['release', 'edit', 'app-v0.1.1', '--latest']);
+  });
+
   it('gives an extension release with a signed build its update manifest, the same way as the app', () => {
     const { calls, dir } = publishOk({
       kind: 'extension',
@@ -390,11 +516,109 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
 
     const run = spawnSync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(dir, 'run.ps1')], {
       encoding: 'utf8',
-      env: { ...process.env, GH_RECORD: record, GH_SCENARIO: scenario },
+      env: { ...withoutGitHubSha, GH_RECORD: record, GH_SCENARIO: scenario },
     });
 
     expect(run.status).not.toBe(0);
     expect(run.stderr).toMatch(/There is no file ".*missing\.exe" to publish/);
     expect(readFileSync(record, 'utf8')).toBe('');
+  });
+});
+
+describe.skipIf(pwsh.status !== 0)('setting right where a release stands, before anything is built', () => {
+  // The workflows run this first thing. A release made on GitHub is the
+  // "Latest" one by default, and nothing that fails later may leave it so;
+  // nor may anything leave the repository without a "Latest" release.
+  const none = { assets: [], withManifest: false };
+
+  it('takes "Latest" off a release made on GitHub, and puts it back on the app\'s newest plain release', () => {
+    const app = publishOk({
+      prepare: true,
+      kind: 'app',
+      version: '0.1.2',
+      existing: ['app-v0.1.2', MANIFEST_TAG],
+      published: '0.1.1',
+      ...none,
+    });
+    expect(app.calls).toEqual([
+      ['release', 'view', 'app-v0.1.2'],
+      ['release', 'edit', 'app-v0.1.2', '--latest=false'],
+      ['release', 'download', MANIFEST_TAG, '--pattern', 'latest.json', '--output', expect.any(String)],
+      ['release', 'edit', 'app-v0.1.1', '--latest'],
+    ]);
+
+    const extension = publishOk({
+      prepare: true,
+      kind: 'extension',
+      version: '0.1.1',
+      existing: ['ext-v0.1.1', MANIFEST_TAG],
+      published: '0.1.1',
+      ...none,
+    });
+    expect(extension.calls).toEqual([
+      ['release', 'view', 'ext-v0.1.1'],
+      ['release', 'edit', 'ext-v0.1.1', '--latest=false'],
+      ['release', 'download', MANIFEST_TAG, '--pattern', 'latest.json', '--output', expect.any(String)],
+      ['release', 'edit', 'app-v0.1.1', '--latest'],
+    ]);
+  });
+
+  it('marks a pre-release made on GitHub as one', () => {
+    const { calls } = publishOk({
+      prepare: true,
+      kind: 'extension',
+      version: '1.0.0-beta.1',
+      existing: ['ext-v1.0.0-beta.1', MANIFEST_TAG],
+      published: '0.1.1',
+      ...none,
+    });
+
+    expect(calls).toEqual([
+      ['release', 'view', 'ext-v1.0.0-beta.1'],
+      ['release', 'edit', 'ext-v1.0.0-beta.1', '--prerelease', '--latest=false'],
+      ['release', 'download', MANIFEST_TAG, '--pattern', 'latest.json', '--output', expect.any(String)],
+      ['release', 'edit', 'app-v0.1.1', '--latest'],
+    ]);
+  });
+
+  it('before the app has any release, only takes the mark off, and says nothing', () => {
+    // The download finds no manifest release, and there is none: that is
+    // looked at once, to tell it from a manifest that cannot be read.
+    const { calls, stdout } = publishOk({
+      prepare: true,
+      kind: 'extension',
+      version: '0.1.1',
+      existing: ['ext-v0.1.1'],
+      ...none,
+    });
+
+    expect(steps(calls)).toEqual([
+      'release view ext-v0.1.1',
+      'release edit ext-v0.1.1',
+      `release download ${MANIFEST_TAG}`,
+      `release view ${MANIFEST_TAG}`,
+    ]);
+    expect(stdout).not.toMatch(/could not be fetched/);
+  });
+
+  it('does nothing when there is no release yet, and touches nothing else', () => {
+    const { calls } = publishOk({ prepare: true, kind: 'app', version: '0.1.1', existing: [MANIFEST_TAG], ...none });
+
+    expect(calls).toEqual([['release', 'view', 'app-v0.1.1']]);
+  });
+
+  it('says so when the app has a manifest release but it cannot be read', () => {
+    // Then it is not known where "Latest" belongs. That is worth a line in
+    // the log; the app not being released at all is not.
+    const { calls, stdout } = publishOk({
+      prepare: true,
+      kind: 'extension',
+      version: '0.1.1',
+      existing: ['ext-v0.1.1', MANIFEST_TAG],
+      ...none,
+    });
+
+    expect(steps(calls)).toEqual(['release view ext-v0.1.1', 'release edit ext-v0.1.1', `release download ${MANIFEST_TAG}`, `release view ${MANIFEST_TAG}`]);
+    expect(stdout).toMatch(/exists, but the app's manifest could not be fetched/);
   });
 });

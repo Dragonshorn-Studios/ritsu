@@ -5,9 +5,14 @@ name: Release app
 # (scripts/gen-updater-key.mjs), separate from Windows code signing, which is
 # not set up.
 #
-#   Push a tag named after the app's version to release it:
+#   Make the release on GitHub with a new tag named after the app's version:
 #
 #     app-v0.1.0
+#
+#   Making the release makes the tag, and that starts this workflow, which
+#   adds the files to that release and leaves its title and notes alone. A
+#   tag pushed by hand does the same. (A release made on GitHub sets off
+#   three events for its tag; this listens to one, so it runs once.)
 #
 #   Or run it by hand with "Run workflow". Without "Publish" checked, the run
 #   only attaches the installer, its signature and the update manifest to
@@ -31,9 +36,11 @@ on:
 permissions:
   contents: write
 
-# Never two releases at once: they would overwrite each other's manifest.
+# One release at a time, of either kind. Two of a kind would overwrite each
+# other's manifest, or race for the same version; one of each kind would race
+# for the "Latest" mark. Both release workflows share this group.
 concurrency:
-  group: release-app
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -48,6 +55,22 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: package-lock.json
+
+      # A release is usually made on GitHub before this run: making it makes
+      # the tag, and the tag starts the run. GitHub makes such a release the
+      # "Latest" one, which only the app's newest plain release may be. Take
+      # that off now, before anything is built, and put it back on the release
+      # it belongs to, so that nothing that fails later leaves the releases
+      # page pointing the wrong way, or at nothing. Publishing then moves
+      # "Latest" to this release if it has earned it.
+      - name: Set right where the release stands
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: ./scripts/publish-release.ps1 -PrepareOnly -Kind app -Tag $env:TAG -Repository $env:REPOSITORY
 
       - uses: dtolnay/rust-toolchain@stable
 

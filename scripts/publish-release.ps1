@@ -5,6 +5,7 @@
 #     -Notes "..." -GenerateNotes
 #   ./scripts/publish-release.ps1 -Kind extension -Tag ext-v0.1.1 -Repository owner/name `
 #     -Assets a.zip,b.zip,c.xpi [-Manifest updates.json] -Title "..." -Notes "..."
+#   ./scripts/publish-release.ps1 -PrepareOnly -Kind extension -Tag ext-v0.1.1 -Repository owner/name
 #
 # A release has two homes. The release of its tag holds all of its files. A
 # release with a fixed tag holds only the manifest that installed copies read:
@@ -13,13 +14,25 @@
 # older than the published one repairs that release's own files and leaves
 # the shared manifest alone.
 #
+# A release is usually made on GitHub before the run: making it makes the tag,
+# and the tag starts the workflow. The run then adds the files to that release
+# and leaves its title and notes alone.
+#
+# -PrepareOnly sets right where the release stands among the others, and does
+# nothing else. The workflows run that first thing, before anything is built:
+# a release made on GitHub is the "Latest" one by default, which is wrong for
+# everything but the app's newest plain release, and a failed build must not
+# leave the releases page pointing the wrong way.
+#
 # Without -Manifest, only the release of the tag is published: that is an
 # extension release without a signed build in it.
 #
-# Reading the published manifest and then replacing it is not one step. That
-# is safe only because no two releases of a kind run at once: both workflows
-# hold a concurrency group of their own. Run it from anywhere else, and two
-# releases could each decide the other is the older one.
+# Reading the published manifest and then replacing it is not one step, and
+# neither is taking the "Latest" mark off one release and putting it on
+# another. That is safe only because no two releases run at once: both
+# workflows share one concurrency group. Run it from anywhere else, and two
+# releases could each decide the other is the older one, or leave the mark on
+# the wrong release.
 #
 # gh is read by its exit code, never by whether it printed anything. In a
 # PowerShell condition a command that prints nothing reads as false even when
@@ -44,7 +57,8 @@ param(
 
     [string] $Title = '',
     [string] $Notes = '',
-    [switch] $GenerateNotes
+    [switch] $GenerateNotes,
+    [switch] $PrepareOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,6 +69,12 @@ Set-StrictMode -Version Latest
 $manifestScript = if ($Kind -eq 'app') { 'scripts/release-manifest.mjs' } else { 'scripts/extension-updates.mjs' }
 $published = ''
 $older = $false
+
+# A pre-release, such as 1.0.0-beta.1, is for those who go and get it. It is
+# published as a pre-release, is never "Latest", and does not replace the
+# shared manifest: installed copies read that, and they are not offered
+# anything but a plain release.
+$preRelease = $Tag -match '^(app|ext)-v\d+\.\d+\.\d+-'
 
 function Test-Release {
     # Whether a release with that tag exists.
@@ -72,6 +92,56 @@ function Invoke-Gh {
     }
 }
 
+function Give-LatestBack {
+    # "Latest" belongs to the app's newest plain release. Which one that is,
+    # the app's shared manifest says. Taking the mark off a release does not
+    # hand it to anyone, so this follows every time it is taken off, and the
+    # releases page never shows an extension release or a pre-release as the
+    # latest one. Until the first release of the app there is nothing to give.
+    $appShared = ([string](& node 'scripts/release-manifest.mjs' tag)).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $appShared) {
+        throw "Could not learn which release holds the app's shared manifest."
+    }
+    $newestFile = Join-Path ([IO.Path]::GetTempPath()) "ritsu-newest.json"
+    Remove-Item -LiteralPath $newestFile -ErrorAction SilentlyContinue
+    & gh release download $appShared --pattern latest.json --output $newestFile *> $null
+    if (-not ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $newestFile))) {
+        if (Test-Release $appShared) {
+            # Not the same as the app not being released yet, which is quiet.
+            Write-Host "The release $appShared exists, but the app's manifest could not be fetched. So it is not known where the 'Latest' mark belongs, and the releases page may show no release as latest."
+        }
+        return
+    }
+    $newest = (Get-Content -LiteralPath $newestFile -Raw | ConvertFrom-Json).version
+    Remove-Item -LiteralPath $newestFile -ErrorAction SilentlyContinue
+    & gh release edit "app-v$newest" --latest *> $null
+    if ($LASTEXITCODE -ne 0) {
+        # The release may have been deleted since. Nothing is left to give the
+        # mark to then, and the work of the run is done: said, not failed.
+        Write-Host "Could not give the 'Latest' mark back to app-v$newest, the newest plain release. It may have been deleted; the releases page may show another release as latest."
+    }
+}
+
+function Set-ReleasePlace {
+    # Where the release of the tag stands among the others, for a release
+    # that exists. "Latest" belongs to the app's newest plain release alone,
+    # and a pre-release is marked as one even when it was not made that way.
+    # The publish below moves "Latest" to this release if it has earned it.
+    if ($preRelease) {
+        Invoke-Gh @('release', 'edit', $Tag, '--prerelease', '--latest=false')
+    } else {
+        Invoke-Gh @('release', 'edit', $Tag, '--latest=false')
+    }
+    Give-LatestBack
+}
+
+if ($PrepareOnly) {
+    if (Test-Release $Tag) {
+        Set-ReleasePlace
+    }
+    return
+}
+
 # Nothing is published with a file missing, and nothing is published at all
 # with the wrong version of a manifest, so all of it is looked at first.
 $files = @($Assets | Where-Object { $_ }) + @($Manifest | Where-Object { $_ })
@@ -84,17 +154,13 @@ $sharedTag = ([string](& node $manifestScript tag)).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $sharedTag) {
     throw "Could not learn which release holds the shared manifest."
 }
-# A pre-release, such as 1.0.0-beta.1, is for those who go and get it. It is
-# published as a pre-release, is never "Latest", and does not replace the
-# shared manifest: installed copies read that, and they are not offered
-# anything but a plain release.
+
 # A release makes its tag when the tag is not there yet. Left alone, gh puts
 # that tag on the main branch, whatever this run built. It belongs on the
 # commit this run built from, which GitHub names in GITHUB_SHA. A run started
 # by pushing the tag finds the tag there already, and this changes nothing.
 $target = if ($env:GITHUB_SHA) { @('--target', $env:GITHUB_SHA) } else { @() }
 
-$preRelease = $Tag -match '^(app|ext)-v\d+\.\d+\.\d+-'
 $sharedExists = $false
 if ($Manifest -and -not $preRelease) {
     $sharedExists = Test-Release $sharedTag
@@ -118,13 +184,16 @@ if ($Manifest -and $sharedExists) {
     }
 }
 
-# 1. The release of the tag, with all of its files. It may exist already,
-#    from an earlier run: then the files replace the old ones. It is never
-#    marked "Latest" before the comparison above has had its say.
+# 1. The release of the tag, with all of its files. It usually exists already:
+#    it was made on GitHub, which made the tag with it and so started this
+#    run. Then the files are added to it, and its title and notes stay as
+#    they were written. It may also be left over from an earlier run: then the
+#    files replace the old ones.
 if (Test-Release $Tag) {
     if ($files.Count -gt 0) {
         Invoke-Gh (@('release', 'upload', $Tag) + $files + @('--clobber'))
     }
+    Set-ReleasePlace
 } else {
     $create = @('release', 'create', $Tag) + $files + @('--title', $Title, '--notes', $Notes, '--latest=false')
     if ($preRelease) {
@@ -145,6 +214,8 @@ if (-not $Manifest -or $preRelease) {
     return
 }
 if ($older) {
+    # "Latest" was given back to the published one when it was taken off this
+    # release above.
     Write-Host "$Tag is older than the published release. The shared manifest stays where it is."
     return
 }
