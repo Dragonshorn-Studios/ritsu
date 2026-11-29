@@ -42,6 +42,9 @@ function gh {
 
 const pwsh = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { stdio: 'ignore' });
 
+// Not on GitHub here: a scenario adds it when it wants it.
+const { GITHUB_SHA: _unusedSha, ...withoutGitHubSha } = process.env;
+
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) {
@@ -53,6 +56,8 @@ interface Release {
   kind: 'app' | 'extension';
   /** The version this release is for. */
   version: string;
+  /** The commit the run built from, as GitHub reports it in GITHUB_SHA; left out when not on GitHub. */
+  sha?: string;
   /** Tags of the releases that exist already. */
   existing: string[];
   /** The version the shared manifest names already; left out when it cannot be fetched. */
@@ -114,7 +119,8 @@ function publish(release: Release) {
 
   const result = spawnSync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(dir, 'run.ps1')], {
     encoding: 'utf8',
-    env: { ...process.env, GH_RECORD: record, GH_SCENARIO: scenario },
+    // GITHUB_SHA is what GitHub sets for a run; a scenario says whether it is there.
+    env: { ...withoutGitHubSha, ...(release.sha ? { GITHUB_SHA: release.sha } : {}), GH_RECORD: record, GH_SCENARIO: scenario },
   });
   // Add-Content ends lines with a carriage return too, on Windows.
   const calls = readFileSync(record, 'utf8')
@@ -184,6 +190,16 @@ describe.skipIf(pwsh.status !== 0)('publishing a release', () => {
       '--latest=false',
     ]);
     expect(files(dir, calls[4])).toEqual(['latest.json']);
+  });
+
+  it('puts the tag of a release it makes on the commit the run built from', () => {
+    // Left to itself, gh puts a new tag on the main branch, whatever this run
+    // built. A release made by hand from a branch would carry files from the
+    // branch and a tag on something else.
+    const { calls } = publishOk({ kind: 'app', version: '0.1.1', existing: [], sha: '9f2c4e7', ...installer });
+
+    expect(calls[2].slice(-2)).toEqual(['--target', '9f2c4e7']);
+    expect(calls[4].slice(-2)).toEqual(['--target', '9f2c4e7']);
   });
 
   it('moves the shared manifest on for a newer release', () => {
