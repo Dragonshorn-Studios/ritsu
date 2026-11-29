@@ -43,6 +43,17 @@ describe('fixtures decode on the TypeScript side', () => {
     expect(first && pongSchema.safeParse(first.data).success).toBe(true);
     const jobs = responses[2]?.data;
     expect(Array.isArray(jobs) && jobs.every((job) => jobSchema.safeParse(job).success)).toBe(true);
+    // The history answer is a list of jobs as well.
+    const history = responses.find((response) => response.id === 7)?.data;
+    expect(Array.isArray(history) && history.every((job) => jobSchema.safeParse(job).success)).toBe(true);
+  });
+
+  it('history takes a bounded list of links', () => {
+    const urls = ['https://youtu.be/dQw4w9WgXcQ'];
+    expect(nativeRequestSchema.safeParse({ id: 1, type: 'history', urls }).success).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 1, type: 'history', urls: [] }).success).toBe(false);
+    expect(nativeRequestSchema.safeParse({ id: 1, type: 'history', urls: [''] }).success).toBe(false);
+    expect(nativeRequestSchema.safeParse({ id: 1, type: 'history' }).success).toBe(false);
   });
 
   it('probe results', () => {

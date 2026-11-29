@@ -337,6 +337,12 @@ pub enum NativeRequest {
         id: u64,
         ids: Vec<i64>,
     },
+    /// What became of each of these videos: the download waiting or running
+    /// for it, if any, and the newest one whose file is still there.
+    History {
+        id: u64,
+        urls: Vec<String>,
+    },
     #[serde(rename_all = "camelCase")]
     Cancel {
         id: u64,
@@ -354,6 +360,7 @@ impl NativeRequest {
             | Self::Probe { id, .. }
             | Self::Enqueue { id, .. }
             | Self::Jobs { id, .. }
+            | Self::History { id, .. }
             | Self::Cancel { id, .. }
             | Self::Show { id } => *id,
         }
@@ -466,6 +473,10 @@ mod tests {
                     assert!(items[1].track.is_none());
                 }
                 NativeRequest::Cancel { job_id, .. } => assert_eq!(*job_id, 7),
+                NativeRequest::History { urls, .. } => {
+                    assert_eq!(urls.len(), 2);
+                    assert!(urls[0].starts_with("https://"));
+                }
                 _ => {}
             }
         }

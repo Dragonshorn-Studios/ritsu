@@ -68,5 +68,40 @@
     "id": 6,
     "ok": true,
     "data": null
+  },
+  {
+    "id": 7,
+    "ok": true,
+    "data": [
+      {
+        "id": 9,
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "videoId": "dQw4w9WgXcQ",
+        "title": "Rick Astley - Never Gonna Give You Up (Official Video) [4K Remaster]",
+        "track": {
+          "title": "Never Gonna Give You Up",
+          "artist": "Rick Astley",
+          "album": "Whenever You Need Somebody",
+          "albumArtist": "Rick Astley",
+          "trackNumber": 1,
+          "year": 1987,
+          "genre": "Pop"
+        },
+        "status": "done",
+        "progress": 1.0,
+        "speedBps": null,
+        "etaSec": null,
+        "error": null,
+        "filePath": "Rick Astley/Whenever You Need Somebody/01 - Never Gonna Give You Up.mp3",
+        "source": "extension",
+        "batchId": null,
+        "batchTitle": null,
+        "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
+        "durationSec": 213,
+        "createdAt": 1790000000,
+        "updatedAt": 1790000213,
+        "finishedAt": 1790000213
+      }
+    ]
   }
 ]

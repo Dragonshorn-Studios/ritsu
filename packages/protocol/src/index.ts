@@ -150,6 +150,16 @@ export const nativeRequestSchema = z.discriminatedUnion('type', [
     items: z.array(enqueueItemSchema).min(1).max(500),
   }),
   z.object({ id: z.number().int().nonnegative(), type: z.literal('jobs'), ids: z.array(z.number().int().positive()).max(500) }),
+  /**
+   * What became of each of these videos. Answered with jobs: for a video, the
+   * one waiting or running for it, if any, and the newest download whose file
+   * is still in the music folder.
+   */
+  z.object({
+    id: z.number().int().nonnegative(),
+    type: z.literal('history'),
+    urls: z.array(z.string().min(1).max(4000)).min(1).max(500),
+  }),
   z.object({ id: z.number().int().nonnegative(), type: z.literal('cancel'), jobId: z.number().int().positive() }),
   z.object({ id: z.number().int().nonnegative(), type: z.literal('show') }),
 ]);

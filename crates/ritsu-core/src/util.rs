@@ -161,7 +161,7 @@ pub fn youtube_video_id(url: &Url) -> Option<String> {
     }
     let path = url.path();
     if host.eq_ignore_ascii_case("youtu.be") || host.eq_ignore_ascii_case("www.youtu.be") {
-        let id = path.trim_start_matches('/');
+        let id = path.trim_matches('/');
         return (!id.is_empty() && !id.contains('/')).then(|| id.to_string());
     }
     for (key, value) in url.query_pairs() {
@@ -250,6 +250,8 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(id("https://youtu.be/abc123").as_deref(), Some("abc123"));
+        assert_eq!(id("https://youtu.be/abc123/").as_deref(), Some("abc123"));
+        assert_eq!(id("https://youtu.be/abc123/extra").as_deref(), None);
         assert_eq!(
             id("https://www.youtube.com/shorts/abc123").as_deref(),
             Some("abc123")
