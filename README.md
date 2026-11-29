@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="apps/desktop/src-tauri/icons/icon.png" alt="Ritsu" width="112" height="112">
+  <img src="docs/icon.png" alt="Ritsu" width="112" height="112">
 </p>
 
 <h1 align="center">Ritsu</h1>
@@ -217,7 +217,7 @@ and Firefox looks there about once a day. A copy loaded unpacked never
 updates; build it again. The Chrome build reaches people only through the
 Web Store, and uploading there is not part of the release yet (issue #6).
 
-## 🏗️ How it works
+## 🧠 How it works
 
 ```mermaid
 flowchart LR
@@ -241,7 +241,7 @@ the host for the extensions whose ids the app has allowed.
 | `packages/protocol` | The messages and shapes both sides share, with fixtures that tests in Rust and TypeScript both check |
 | `packages/ui-theme` | The Fluent themes, colored by the Windows accent color |
 
-## 🛠️ Development
+## 🔧 Development
 
 Needs Node 22 or later, Rust (stable, MSVC) and the Visual Studio "Desktop
 development with C++" workload.
@@ -310,7 +310,8 @@ those have to be installed from a release by hand.
 
 Issues and pull requests are welcome. Every change goes through a pull
 request that CI checks: formatting, clippy and the tests for Rust; typecheck,
-tests and the extension build for TypeScript; and the installer builds.
+tests and the extension build for TypeScript. The installer is built on every
+push to `main`, not on pull requests.
 
 ## 📄 License
 
