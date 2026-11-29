@@ -37,7 +37,7 @@ describe('buildManifest', () => {
       expect(manifest.name).toBe('Ritsu');
       expect(manifest.version).toBe(pkg.version);
       expect(manifest.action.default_popup).toBe('popup.html');
-      expect(manifest.permissions).toEqual(['nativeMessaging', 'contextMenus']);
+      expect(manifest.permissions).toEqual(['nativeMessaging', 'contextMenus', 'storage']);
       expect(manifest.host_permissions).toEqual(['*://*.youtube.com/*', '*://youtu.be/*']);
       for (const size of [16, 32, 48, 128]) {
         expect(manifest.icons[size]).toBe(`icons/${size}.png`);

@@ -129,6 +129,19 @@ describe('RitsuConnection', () => {
     connection.close();
   });
 
+  it('asks for the history of links and gets jobs back', async () => {
+    const { connection } = await connect();
+    const history = connection.history(['https://youtu.be/x', 'https://youtu.be/y']);
+    expect(fakePort.postMessage).toHaveBeenCalledWith({
+      id: 1,
+      type: 'history',
+      urls: ['https://youtu.be/x', 'https://youtu.be/y'],
+    });
+    reply(1, [job({ id: 9, status: 'done', progress: 1 })]);
+    await expect(history).resolves.toMatchObject([{ id: 9, status: 'done' }]);
+    connection.close();
+  });
+
   it('hands job events to the listener', async () => {
     const { connection, events } = await connect();
     listeners.message[0]?.({ event: 'jobs', data: [job({ status: 'downloading', progress: 0.5 })] });

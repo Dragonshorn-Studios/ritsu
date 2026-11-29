@@ -1,6 +1,7 @@
 /**
- * Recognising YouTube links. Mirrors `classify_url` in the Rust core
- * (`crates/ritsu-core/src/util.rs`), which has the matching tests.
+ * Recognising YouTube links. Mirrors `classify_url` and `youtube_video_id` in
+ * the Rust core (`crates/ritsu-core/src/util.rs`), which has the matching
+ * tests.
  */
 
 export type LinkKind = 'video' | 'playlist' | 'other';
@@ -24,15 +25,19 @@ export function looksLikeLink(text: string): boolean {
   return /^https?:\/\/\S+$/i.test(text.trim());
 }
 
+function parse(raw: string): URL | null {
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 /** What a link points at, decided from the address alone. */
 export function classifyLink(raw: string): LinkKind {
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return 'other';
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+  const url = parse(raw);
+  if (!url) {
     return 'other';
   }
   const host = url.hostname.toLowerCase().replace(/\.$/, '');
@@ -48,4 +53,47 @@ export function classifyLink(raw: string): LinkKind {
   }
   const pages = ['/watch', '/shorts', '/embed', '/live', '/clip'];
   return pages.some((page) => path === page || path.startsWith(`${page}/`)) ? 'video' : 'other';
+}
+
+/** YouTube's video id from a link, when it has one. */
+export function videoId(raw: string): string | null {
+  const url = parse(raw);
+  if (!url) {
+    return null;
+  }
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (!HOSTS.includes(host)) {
+    return null;
+  }
+  const path = url.pathname;
+  if (host === 'youtu.be' || host === 'www.youtu.be') {
+    const id = path.replace(/^\/+|\/+$/g, '');
+    return id !== '' && !id.includes('/') ? id : null;
+  }
+  const watched = url.searchParams.get('v');
+  if (watched) {
+    return watched.replace(/\/+$/, '');
+  }
+  for (const prefix of ['/shorts/', '/embed/', '/live/', '/clip/']) {
+    if (path.startsWith(prefix)) {
+      const id = path.slice(prefix.length).split('/')[0];
+      if (id) {
+        return id;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * The key a page's answers are kept under: the same video is recognised
+ * through any spelling of its link, and a playlist through its id.
+ */
+export function pageKey(link: string): string {
+  const id = videoId(link);
+  if (id) {
+    return `video:${id}`;
+  }
+  const list = parse(link)?.searchParams.get('list');
+  return list ? `playlist:${list}` : `link:${link.trim()}`;
 }

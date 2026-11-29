@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ChangeEvent } from 'react';
 import {
+  ArrowClockwise20Regular,
   ArrowDownload20Regular,
   CheckmarkCircle16Filled,
   DismissCircle16Filled,
@@ -11,6 +12,7 @@ import {
   Body1,
   Button,
   Caption1,
+  Checkbox,
   Field,
   FluentProvider,
   Input,
@@ -34,22 +36,42 @@ import {
 
 import { extension } from '../shared/browser';
 import { RitsuConnection, RitsuError, toRitsuError } from '../shared/native';
-import { classifyLink, looksLikeLink } from '../shared/youtube';
+import { classifyLink, looksLikeLink, pageKey } from '../shared/youtube';
+import { downloadsOf, settledView, singleAlbum, tagsOf, videoOf } from './page';
+import { ProbeCache } from './probeCache';
 
 type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
 type PlaylistProbe = Extract<ProbeResult, { kind: 'playlist' }>;
 
+type Paste = { kind: 'paste' };
+type Saved = { kind: 'saved'; job: Job };
+
 type State =
   | { kind: 'loading'; message: string }
-  /** The active tab is not a YouTube page: offer to paste a link. */
-  | { kind: 'paste' }
-  | { kind: 'form'; probe: TrackProbe; track: TrackMeta }
-  | { kind: 'playlist'; probe: PlaylistProbe }
+  | Paste
+  /**
+   * Ready to download. While `checking`, the form came from what the app
+   * said last time and the app has not said yet whether this video is
+   * already waiting or in the library; the button waits for that.
+   */
+  | {
+      kind: 'form';
+      probe: TrackProbe;
+      track: TrackMeta;
+      single: boolean;
+      checking: boolean;
+      /** Where "Back" leads: to the paste box, or to the page the form was opened from. */
+      back: Paste | Saved;
+    }
+  /** A playlist, with the downloads the app already has for its entries. */
+  | { kind: 'playlist'; probe: PlaylistProbe; known: Job[] }
   | { kind: 'working'; jobs: Job[] }
+  | Saved
   | { kind: 'error'; error: RitsuError };
 
 const useStyles = makeStyles({
-  page: { display: 'flex', flexDirection: 'column', maxHeight: '560px', color: 'inherit' },
+  // The popup is at least this tall, and the theme paints all of it.
+  page: { display: 'flex', flexDirection: 'column', minHeight: '220px', maxHeight: '560px', color: 'inherit' },
   header: {
     display: 'flex',
     alignItems: 'center',
@@ -69,7 +91,7 @@ const useStyles = makeStyles({
     ...shorthands.padding('28px', '20px'),
     textAlign: 'center',
   },
-  video: { display: 'flex', ...shorthands.gap('12px'), alignItems: 'center', minWidth: '0' },
+  video: { display: 'flex', ...shorthands.gap('12px'), alignItems: 'center', minWidth: 0 },
   thumb: {
     width: '128px',
     aspectRatio: '16 / 9',
@@ -79,16 +101,21 @@ const useStyles = makeStyles({
     backgroundColor: 'rgba(128, 128, 128, 0.2)',
   },
   videoTitle: { fontSize: '13px', fontWeight: 600, overflowWrap: 'anywhere' },
+  saved: { display: 'flex', alignItems: 'center', flexShrink: 0, ...shorthands.gap('6px'), fontWeight: 600 },
+  path: { display: 'block', marginTop: '12px', overflowWrap: 'anywhere' },
   fields: { display: 'grid', gridTemplateColumns: '1fr 1fr', ...shorthands.gap('8px', '10px'), marginTop: '12px' },
   wide: { gridColumn: '1 / -1' },
+  stack: { display: 'flex', flexDirection: 'column', ...shorthands.gap('2px') },
   entries: {
     maxHeight: '240px',
     overflowY: 'auto',
+    marginTop: '10px',
     borderRadius: '6px',
     ...shorthands.padding('6px', '10px'),
     backgroundColor: 'rgba(128, 128, 128, 0.12)',
   },
   entry: { display: 'flex', ...shorthands.gap('8px'), ...shorthands.padding('3px', '0'), fontSize: '12px' },
+  entryIndex: { width: '18px', flexShrink: 0, display: 'flex', justifyContent: 'center', alignItems: 'center' },
   entryTitle: { flex: '1', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   actions: { display: 'flex', flexShrink: 0, ...shorthands.gap('8px'), ...shorthands.padding('12px', '16px', '14px') },
   grow: { flex: '1' },
@@ -108,7 +135,17 @@ function count(s: string): number | null {
 }
 
 /** The tags of the video, compact enough for a popup. */
-function TrackFields({ value, onChange }: { value: TrackMeta; onChange: (track: TrackMeta) => void }) {
+function TrackFields({
+  value,
+  single,
+  onChange,
+  onSingleChange,
+}: {
+  value: TrackMeta;
+  single: boolean;
+  onChange: (track: TrackMeta) => void;
+  onSingleChange: (single: boolean) => void;
+}) {
   const styles = useStyles();
   const text = (field: 'title' | 'artist' | 'album') => (
     _event: ChangeEvent<HTMLInputElement>,
@@ -136,7 +173,13 @@ function TrackFields({ value, onChange }: { value: TrackMeta; onChange: (track: 
         <Input size="small" value={value.artist} onChange={text('artist')} />
       </Field>
       <Field className={styles.wide} size="small" label="Album">
-        <Input size="small" value={value.album} onChange={text('album')} />
+        {/* A single's album follows its title, so there is nothing to type. */}
+        <Input
+          size="small"
+          value={single ? singleAlbum(value.title) : value.album}
+          onChange={text('album')}
+          disabled={single}
+        />
       </Field>
       <Field size="small" label="Track #">
         <Input
@@ -158,6 +201,15 @@ function TrackFields({ value, onChange }: { value: TrackMeta; onChange: (track: 
           onChange={(_, data) => onChange({ ...value, year: count(data.value) })}
         />
       </Field>
+      <Checkbox
+        className={styles.wide}
+        size="medium"
+        label="Single"
+        title="Files the track under its own title, as “Title (Single)”"
+        checked={single}
+        // The checkbox is never "mixed"; anything but checked is off.
+        onChange={(_, data) => onSingleChange(data.checked === true)}
+      />
     </div>
   );
 }
@@ -173,7 +225,7 @@ function StatusIcon({ job }: { job: Job }) {
   return <Spinner size="tiny" />;
 }
 
-/** What became of the jobs this popup started. */
+/** What became of the jobs this popup follows. */
 function Working({ jobs, onCancel }: { jobs: Job[]; onCancel: (job: Job) => void }) {
   const styles = useStyles();
   const finished = jobs.filter((job) => !isActive(job.status)).length;
@@ -221,13 +273,61 @@ function Working({ jobs, onCancel }: { jobs: Job[]; onCancel: (job: Job) => void
   );
 }
 
+/** A video the app has in the library already. */
+function SavedView({ job, onEdit, onDownloadAgain }: { job: Job; onEdit: () => void; onDownloadAgain: () => void }) {
+  const styles = useStyles();
+  return (
+    <>
+      <div className={styles.body}>
+        <div className={styles.video}>
+          {job.thumbnail ? (
+            <img src={job.thumbnail} alt="" className={styles.thumb} />
+          ) : (
+            <div className={styles.thumb} />
+          )}
+          <div>
+            <Caption1 className={mergeClasses(styles.ok, styles.saved)}>
+              <CheckmarkCircle16Filled />
+              Already in your library
+            </Caption1>
+            <div className={styles.videoTitle}>{job.track.title}</div>
+            <Caption1 className={styles.muted}>
+              {[job.track.artist, job.track.album || job.track.year].filter(Boolean).join('  ·  ')}
+            </Caption1>
+          </div>
+        </div>
+        {job.filePath && (
+          <Caption1 className={mergeClasses(styles.muted, styles.path)}>Saved to {job.filePath}</Caption1>
+        )}
+      </div>
+      <div className={styles.actions}>
+        <Button appearance="secondary" size="small" onClick={onEdit}>
+          Edit…
+        </Button>
+        <Button
+          appearance="primary"
+          className={styles.grow}
+          size="small"
+          icon={<ArrowDownload20Regular />}
+          onClick={onDownloadAgain}
+        >
+          Download again
+        </Button>
+      </div>
+    </>
+  );
+}
+
 export function App() {
   const styles = useStyles();
   const [dark, setDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
   const [accent, setAccent] = useState<string | null>(null);
   const [state, setState] = useState<State>({ kind: 'loading', message: 'Connecting to Ritsu…' });
-  // Kept in a ref: the connection is created once and outlives renders.
+  // Kept in refs: the connection is created once and outlives renders, and
+  // `generation` tells which request for a page is the current one.
   const connection = useRef<RitsuConnection | null>(null);
+  const generation = useRef(0);
+  const cache = useMemo(() => new ProbeCache(extension.storage.session), []);
 
   useEffect(() => {
     const query = window.matchMedia('(prefers-color-scheme: dark)');
@@ -243,25 +343,111 @@ export function App() {
 
   const fail = (error: unknown) => setState({ kind: 'error', error: toRitsuError(error) });
 
-  const lookup = async (link: string) => {
-    setState({ kind: 'loading', message: 'Looking up the video…' });
+  /** What the app already has for these links; nothing when it cannot say. */
+  const askHistory = async (urls: string[]): Promise<Job[]> => {
     try {
-      const probe = await connection.current!.probe(link);
-      setState(
-        probe.kind === 'track'
-          ? { kind: 'form', probe, track: probe.track }
-          : { kind: 'playlist', probe },
-      );
-    } catch (error) {
-      fail(error);
+      return await connection.current!.history(urls);
+    } catch {
+      // An app that does not know the request yet only costs what it could
+      // have said; one that cannot be reached is reported by the disconnect.
+      return [];
     }
   };
 
+  /** Asks the app what a link is, and keeps the answer for the next opening. */
+  const lookUp = async (link: string, mine: number): Promise<ProbeResult | null> => {
+    let probe: ProbeResult;
+    try {
+      probe = await connection.current!.probe(link);
+    } catch (error) {
+      if (mine === generation.current) {
+        fail(error);
+      }
+      return null;
+    }
+    if (mine !== generation.current) {
+      return null;
+    }
+    await cache.write(pageKey(link), probe);
+    return mine === generation.current ? probe : null;
+  };
+
+  /**
+   * Shows a page. What the app already knows about it comes first, then what
+   * it said last time; only a page never seen before is looked up afresh.
+   * `again` skips what was said last time.
+   */
+  const open = async (link: string, { again = false } = {}) => {
+    const mine = ++generation.current;
+    const cached = again ? null : await cache.read(pageKey(link));
+    if (mine !== generation.current) {
+      return;
+    }
+    if (cached?.kind === 'track') {
+      setState({
+        kind: 'form',
+        probe: cached,
+        track: cached.track,
+        single: false,
+        checking: true,
+        back: { kind: 'paste' },
+      });
+    } else if (cached) {
+      setState({ kind: 'playlist', probe: cached, known: [] });
+    } else {
+      setState({ kind: 'loading', message: 'Looking up the video…' });
+    }
+
+    // A video being downloaded right now, or already in the library, is
+    // shown as that; its tags need no lookup.
+    const settled = settledView(await askHistory([link]));
+    if (mine !== generation.current) {
+      return;
+    }
+    if (settled) {
+      setState(settled);
+      return;
+    }
+    const probe = cached ?? (await lookUp(link, mine));
+    if (!probe || mine !== generation.current) {
+      return;
+    }
+    if (probe.kind === 'track') {
+      // Whatever the user typed into the cached form meanwhile is kept.
+      setState((current) =>
+        current.kind === 'form' && current.probe.url === probe.url
+          ? { ...current, checking: false }
+          : { kind: 'form', probe, track: probe.track, single: false, checking: false, back: { kind: 'paste' } },
+      );
+      return;
+    }
+    const known = await askHistory(probe.entries.map((entry) => entry.url));
+    if (mine !== generation.current) {
+      return;
+    }
+    setState((current) =>
+      current.kind === 'playlist' && current.probe.url === probe.url
+        ? { ...current, known }
+        : { kind: 'playlist', probe, known },
+    );
+  };
+
+  /** Shows another page, so that nothing still loading for this one arrives later. */
+  const leave = (next: State) => {
+    generation.current += 1;
+    setState(next);
+  };
+
   useEffect(() => {
-    let disposed = false;
+    const mine = ++generation.current;
     (async () => {
       let opened: RitsuConnection;
       try {
+        const [tab] = await extension.tabs.query({ active: true, currentWindow: true });
+        if (mine !== generation.current) {
+          return;
+        }
+        const link = tab?.url && classifyLink(tab.url) !== 'other' ? tab.url : null;
         opened = RitsuConnection.open(
           (jobs) =>
             setState((current) =>
@@ -273,45 +459,34 @@ export function App() {
                 : current,
             ),
           (error) => {
-            if (!disposed) {
-              setState((current) => (current.kind === 'error' ? current : { kind: 'error', error }));
-            }
+            // The connection is gone, and with it whatever was still loading.
+            generation.current += 1;
+            setState((current) => (current.kind === 'error' ? current : { kind: 'error', error }));
           },
         );
-      } catch (error) {
-        if (!disposed) {
-          fail(error);
-        }
-        return;
-      }
-      if (disposed) {
-        opened.close();
-        return;
-      }
-      connection.current = opened;
-      try {
-        const pong = await opened.ping();
-        if (!disposed) {
-          setAccent(pong.accent);
-        }
-        const [tab] = await extension.tabs.query({ active: true, currentWindow: true });
-        if (disposed) {
+        if (mine !== generation.current) {
+          opened.close();
           return;
         }
-        const link = tab?.url && classifyLink(tab.url) !== 'other' ? tab.url : null;
+        connection.current = opened;
+        const pong = await opened.ping();
+        if (mine !== generation.current) {
+          return;
+        }
+        setAccent(pong.accent);
         if (link) {
-          await lookup(link);
+          await open(link);
         } else {
           setState({ kind: 'paste' });
         }
       } catch (error) {
-        if (!disposed) {
+        if (mine === generation.current) {
           fail(error);
         }
       }
     })();
     return () => {
-      disposed = true;
+      generation.current += 1;
       connection.current?.close();
       connection.current = null;
     };
@@ -320,6 +495,7 @@ export function App() {
   }, []);
 
   const download = async (items: EnqueueItem[]) => {
+    generation.current += 1;
     setState({ kind: 'loading', message: 'Adding to the queue…' });
     try {
       setState({ kind: 'working', jobs: await connection.current!.enqueue(items) });
@@ -375,7 +551,9 @@ export function App() {
           </div>
         )}
 
-        {state.kind === 'paste' && <PasteView onLookUp={(link) => void lookup(link)} />}
+        {state.kind === 'paste' && (
+          <PasteView onLookUp={(link) => void open(link.trim())} />
+        )}
 
         {state.kind === 'form' && (
           <>
@@ -397,23 +575,33 @@ export function App() {
               </div>
               <TrackFields
                 value={state.track}
+                single={state.single}
                 onChange={(track) => setState({ ...state, track })}
+                onSingleChange={(single) => setState({ ...state, single })}
               />
             </div>
             <div className={styles.actions}>
-              <Button appearance="secondary" size="small" onClick={() => setState({ kind: 'paste' })}>
+              <Button
+                appearance="subtle"
+                size="small"
+                icon={<ArrowClockwise20Regular />}
+                title="Ask the app again what this video is"
+                aria-label="Look the video up again"
+                onClick={() => void open(state.probe.url, { again: true })}
+              />
+              <Button appearance="secondary" size="small" onClick={() => leave(state.back)}>
                 Back
               </Button>
               <Button
                 appearance="primary"
                 className={styles.grow}
-                icon={<ArrowDownload20Regular />}
-                disabled={!state.track.title.trim() || !state.track.artist.trim()}
+                icon={state.checking ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
+                disabled={state.checking || !state.track.title.trim() || !state.track.artist.trim()}
                 onClick={() =>
                   void download([
                     {
                       url: state.probe.url,
-                      track: state.track,
+                      track: tagsOf(state.track, state.single),
                       title: state.probe.title,
                       thumbnail: state.probe.thumbnail,
                       durationSec: state.probe.durationSec,
@@ -429,26 +617,9 @@ export function App() {
 
         {state.kind === 'playlist' && (
           <>
-            <div className={styles.body}>
-              <Subtitle2>{state.probe.title}</Subtitle2>
-              <Caption1 className={styles.muted}>
-                {state.probe.count} videos
-                {state.probe.truncated ? ` (the first ${state.probe.entries.length} are shown)` : ''}. Each one
-                is tagged from its own metadata.
-              </Caption1>
-              <div className={styles.entries}>
-                {state.probe.entries.map((entry, index) => (
-                  <div key={`${entry.url}-${index}`} className={styles.entry}>
-                    <span className={styles.muted}>{index + 1}</span>
-                    <span className={styles.entryTitle} title={entry.title}>
-                      {entry.title}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <PlaylistBody probe={state.probe} known={state.known} />
             <div className={styles.actions}>
-              <Button appearance="secondary" size="small" onClick={() => setState({ kind: 'paste' })}>
+              <Button appearance="secondary" size="small" onClick={() => leave({ kind: 'paste' })}>
                 Back
               </Button>
               <Button
@@ -474,6 +645,33 @@ export function App() {
 
         {state.kind === 'working' && <Working jobs={state.jobs} onCancel={(job) => void cancel(job)} />}
 
+        {state.kind === 'saved' && (
+          <SavedView
+            job={state.job}
+            onEdit={() =>
+              leave({
+                kind: 'form',
+                probe: videoOf(state.job),
+                track: state.job.track,
+                single: false,
+                checking: false,
+                back: state,
+              })
+            }
+            onDownloadAgain={() =>
+              void download([
+                {
+                  url: state.job.url,
+                  track: state.job.track,
+                  title: state.job.title,
+                  thumbnail: state.job.thumbnail,
+                  durationSec: state.job.durationSec,
+                },
+              ])
+            }
+          />
+        )}
+
         {state.kind === 'error' && (
           <div className={styles.center}>
             <DismissCircle16Filled className={styles.failed} fontSize="28px" />
@@ -481,13 +679,56 @@ export function App() {
             {state.error.code === 'engine_missing' && (
               <Caption1 className={styles.muted}>Ritsu is downloading its engine. Give it a moment.</Caption1>
             )}
-            <Button appearance="secondary" size="small" onClick={() => setState({ kind: 'paste' })}>
+            <Button appearance="secondary" size="small" onClick={() => leave({ kind: 'paste' })}>
               Try another link
             </Button>
           </div>
         )}
       </div>
     </FluentProvider>
+  );
+}
+
+/** A playlist, marking the entries the app already has. */
+function PlaylistBody({ probe, known }: { probe: PlaylistProbe; known: Job[] }) {
+  const styles = useStyles();
+  const downloads = downloadsOf(probe.entries, known);
+  const saved = probe.entries.filter((entry) => downloads.get(entry.url)?.status === 'done').length;
+
+  return (
+    <div className={styles.body}>
+      <div className={styles.stack}>
+        <Subtitle2>{probe.title}</Subtitle2>
+        <Caption1 className={styles.muted}>
+          {probe.count} videos{probe.truncated ? ` (the first ${probe.entries.length} are shown)` : ''}. Each one is
+          tagged from its own metadata.
+        </Caption1>
+        {saved > 0 && (
+          <Caption1 className={styles.muted}>
+            {saved === 1 ? 'One of them is already' : saved === probe.entries.length ? 'All of them are already' : `${saved} of them are already`}{' '}
+            in your library.
+          </Caption1>
+        )}
+      </div>
+      <div className={styles.entries}>
+        {probe.entries.map((entry, index) => {
+          const download = downloads.get(entry.url);
+          return (
+            <div key={`${entry.url}-${index}`} className={styles.entry}>
+              <span
+                className={mergeClasses(download ? undefined : styles.muted, styles.entryIndex)}
+                title={download ? describeJob(download) : undefined}
+              >
+                {download ? <StatusIcon job={download} /> : index + 1}
+              </span>
+              <span className={styles.entryTitle} title={entry.title}>
+                {entry.title}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 

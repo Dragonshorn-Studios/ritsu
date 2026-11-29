@@ -47,6 +47,14 @@ export interface ExtensionApi {
     onClicked: Listener<MenuClick>;
   };
   action: { setBadgeText(details: { text: string }): Promise<void> };
+  /** Storage that lasts as long as the browser runs, and no longer. */
+  storage: {
+    session: {
+      get(keys: string | string[] | null): Promise<Record<string, unknown>>;
+      set(items: Record<string, unknown>): Promise<void>;
+      remove(keys: string | string[]): Promise<void>;
+    };
+  };
 }
 
 const globals = globalThis as unknown as { browser?: ExtensionApi; chrome?: ExtensionApi };

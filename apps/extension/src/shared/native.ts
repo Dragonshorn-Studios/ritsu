@@ -114,6 +114,11 @@ export class RitsuConnection {
     return this.request({ type: 'cancel', jobId }, jobSchema);
   }
 
+  /** What became of each of these videos: the job still waiting or running for it, and its newest download. */
+  history(urls: string[]): Promise<Job[]> {
+    return this.request({ type: 'history', urls }, jobList);
+  }
+
   /** Brings the app's window to the front. */
   show(): Promise<null> {
     return this.request({ type: 'show' }, z.null());

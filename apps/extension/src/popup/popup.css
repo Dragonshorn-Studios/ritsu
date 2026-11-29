@@ -1,11 +1,26 @@
+/*
+ * The page is the theme's background colour from its first frame, before the
+ * bundle runs, and wherever the content ends. Left to the browser it would be
+ * white, which flashes in dark mode and shows beneath short screens.
+ */
+html {
+  color-scheme: light dark;
+  background-color: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  html {
+    background-color: #292929;
+  }
+}
+
 html,
 body {
   margin: 0;
-  /* Browsers size the popup to its content, within these bounds. */
   width: 100%;
-  min-height: 220px;
 }
 
+/* Browsers size the popup to its content; the app sets the minimum height. */
 body {
   width: 376px;
   max-width: 100%;
