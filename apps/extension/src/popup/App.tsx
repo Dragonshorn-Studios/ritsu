@@ -27,6 +27,7 @@ import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
   describeJob,
   isActive,
+  playlistSummary,
   trackLabel,
   type EnqueueItem,
   type Job,
@@ -579,9 +580,7 @@ function BesidePlaylist({
         <div className={styles.videoTitle}>
           {choice?.album ? 'Album' : 'Playlist'}: {playlist.title}
         </div>
-        <Caption1 className={styles.muted}>
-          {playlist.count} videos, each tagged from its own metadata
-        </Caption1>
+        <Caption1 className={styles.muted}>{playlistSummary(playlist)}</Caption1>
       </div>
       <Button
         appearance={choice?.primary === 'playlist' ? 'primary' : 'secondary'}
@@ -691,10 +690,7 @@ function PlaylistBody({ probe, known }: { probe: PlaylistProbe; known: Job[] }) 
     <div className={styles.body}>
       <div className={styles.stack}>
         <Subtitle2>{probe.title}</Subtitle2>
-        <Caption1 className={styles.muted}>
-          {probe.count} videos{probe.truncated ? ` (the first ${probe.entries.length} are shown)` : ''}. Each one is
-          tagged from its own metadata.
-        </Caption1>
+        <Caption1 className={styles.muted}>{playlistSummary(probe)}</Caption1>
         {saved > 0 && (
           <Caption1 className={styles.muted}>
             {saved === 1 ? 'One of them is already' : saved === probe.entries.length ? 'All of them are already' : `${saved} of them are already`}{' '}

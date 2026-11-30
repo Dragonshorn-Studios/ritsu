@@ -14,6 +14,7 @@ import { ArrowDownload20Regular, MusicNote220Regular } from '@fluentui/react-ico
 import {
   formatDuration,
   isAlbumPlaylist,
+  playlistSummary,
   type PlaylistEntry,
   type ProbeResult,
   type TrackMeta,
@@ -159,9 +160,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
                         {album ? 'From the album' : 'From the playlist'}{' '}
                         <span className={styles.videoTitle}>{result.playlist.title}</span>
                       </div>
-                      <div className={common.muted}>
-                        {result.playlist.count} videos. Each one is tagged from its own metadata.
-                      </div>
+                      <div className={common.muted}>{playlistSummary(result.playlist)}</div>
                     </div>
                     <Button
                       appearance={album ? 'primary' : 'secondary'}
@@ -183,10 +182,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             {result?.kind === 'playlist' && (
               <>
                 <div className={common.muted}>
-                  {result.count} videos
-                  {result.truncated ? ` (showing the first ${result.entries.length})` : ''}.
-                  Each one is tagged from its own metadata. You can edit the tags afterwards in
-                  the Library.
+                  {playlistSummary(result)} You can edit the tags afterwards in the Library.
                 </div>
                 <div className={styles.entries}>
                   {result.entries.map((entry, index) => (

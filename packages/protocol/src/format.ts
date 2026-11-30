@@ -19,6 +19,17 @@ export function isAlbumPlaylist(playlist: PlaylistInfo | null | undefined): bool
   return /[?&]list=OLAK5uy_/.test(playlist?.url ?? '');
 }
 
+/**
+ * How many videos a playlist has, and which of them are on offer. A long
+ * one is cut at what the app reads, and only those get downloaded.
+ */
+export function playlistSummary(playlist: PlaylistInfo): string {
+  const count = playlist.truncated
+    ? `${playlist.count} videos; only the first ${playlist.entries.length} are on offer`
+    : `${playlist.count} videos`;
+  return `${count}, each tagged from its own metadata.`;
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) {
     return `${bytes} B`;
