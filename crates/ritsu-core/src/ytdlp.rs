@@ -15,10 +15,14 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
+use url::Url;
 
 use crate::config::AudioQuality;
 use crate::error::{Error, Result};
+use crate::metadata;
+use crate::model::ProbeResult;
 use crate::process;
+use crate::util::{classify_url, playlist_in_link, UrlKind};
 
 /// Marks the progress lines asked for with `--progress-template`, so they
 /// cannot be confused with yt-dlp's ordinary output.
@@ -210,6 +214,58 @@ impl YtDlp {
         )?;
         serde_json::from_str(out.trim()).map_err(|_| {
             Error::probe_failed("yt-dlp returned the playlist in a shape Ritsu did not expect.")
+        })
+    }
+
+    /// What a link is: a video, a playlist, or, for a link that names both, a
+    /// video with the playlist it is in, so that either can be downloaded.
+    /// Both take a run of yt-dlp each, which go side by side.
+    pub fn lookup(&self, url: &str, max_entries: usize) -> Result<ProbeResult> {
+        let parsed =
+            Url::parse(url).map_err(|_| Error::invalid_url("That is not a valid link."))?;
+        if classify_url(&parsed) == UrlKind::Playlist {
+            let info = self.list_playlist(url, max_entries)?;
+            return Ok(ProbeResult::Playlist {
+                info: metadata::playlist_from_info(&info, url, max_entries),
+            });
+        }
+        let Some(playlist_url) = playlist_in_link(&parsed) else {
+            return self.video(url, max_entries);
+        };
+        thread::scope(|scope| {
+            let listing = scope.spawn(|| self.list_playlist(&playlist_url, max_entries));
+            let mut video = self.video(url, max_entries)?;
+            // A playlist that cannot be read, a private one for instance,
+            // costs only itself: the video is still offered.
+            let playlist = match listing.join() {
+                Ok(Ok(value)) => Some(metadata::playlist_from_info(
+                    &value,
+                    &playlist_url,
+                    max_entries,
+                )),
+                Ok(Err(error)) => {
+                    log::debug!("the playlist beside the video could not be read: {error}");
+                    None
+                }
+                Err(_) => None,
+            };
+            if let ProbeResult::Track { playlist: slot, .. } = &mut video {
+                *slot = playlist.map(Box::new);
+            }
+            Ok(video)
+        })
+    }
+
+    /// One video. Other sites answer with a playlist even for a link to a
+    /// single video; that is passed on as the playlist it is.
+    fn video(&self, url: &str, max_entries: usize) -> Result<ProbeResult> {
+        let info = self.probe(url)?;
+        Ok(if info.get("entries").is_some_and(Value::is_array) {
+            ProbeResult::Playlist {
+                info: metadata::playlist_from_info(&info, url, max_entries),
+            }
+        } else {
+            metadata::track_probe(&info, url)
         })
     }
 

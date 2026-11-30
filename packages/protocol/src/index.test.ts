@@ -5,6 +5,7 @@ import {
   IDS,
   CHROME_DEV_EXTENSION_ID,
   chromeExtensionIdSchema,
+  isAlbumPlaylist,
   jobSchema,
   nativeEventSchema,
   nativeRequestSchema,
@@ -12,6 +13,7 @@ import {
   pongSchema,
   probeResultSchema,
   trackMetaSchema,
+  type PlaylistInfo,
 } from './index';
 
 const fixture = (name: string): unknown => JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8'));
@@ -59,6 +61,31 @@ describe('fixtures decode on the TypeScript side', () => {
   it('probe results', () => {
     expect(probeResultSchema.safeParse(fixture('probe-track.json')).success).toBe(true);
     expect(probeResultSchema.safeParse(fixture('probe-playlist.json')).success).toBe(true);
+  });
+
+  it('a video carries the playlist its link named, beside it and whole', () => {
+    const track = fixture('probe-track.json') as Record<string, unknown>;
+    const playlist = fixture('probe-playlist.json');
+    // A fixture from before links carried playlists still reads.
+    expect(probeResultSchema.safeParse(track).success).toBe(true);
+    expect(probeResultSchema.safeParse({ ...track, playlist: null }).success).toBe(true);
+    const parsed = probeResultSchema.safeParse({ ...track, playlist });
+    expect(parsed.success).toBe(true);
+    if (parsed.success && parsed.data.kind === 'track') {
+      expect(parsed.data.playlist?.title).toBe('Example playlist');
+      expect(parsed.data.playlist?.entries).toHaveLength(2);
+    }
+    // The playlist itself keeps its shape, with the kind beside its own fields.
+    expect(probeResultSchema.safeParse({ ...playlist, kind: 'nonsense' }).success).toBe(false);
+  });
+
+  it('tells an album from any other playlist', () => {
+    const album = { url: 'https://www.youtube.com/playlist?list=OLAK5uy_kGs7M2gVjUJtpQZncZvMUoAtgTCej_WYU' };
+    const mix = { url: 'https://www.youtube.com/playlist?list=RDhglIP9J1wSQ' };
+    expect(isAlbumPlaylist(album as PlaylistInfo)).toBe(true);
+    expect(isAlbumPlaylist(mix as PlaylistInfo)).toBe(false);
+    expect(isAlbumPlaylist(null)).toBe(false);
+    expect(isAlbumPlaylist(undefined)).toBe(false);
   });
 
   it('jobs events', () => {

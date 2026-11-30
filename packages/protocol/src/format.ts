@@ -1,11 +1,22 @@
 /**
  * Small text formatters shared by the desktop app and the extension.
  */
-import type { Job, JobStatus } from './index';
+import type { Job, JobStatus, PlaylistInfo } from './index';
 
 /** `true` while a job is queued or being worked on. */
 export function isActive(status: JobStatus): boolean {
   return status === 'queued' || status === 'probing' || status === 'downloading' || status === 'tagging';
+}
+
+/**
+ * `true` for the playlists YouTube files as albums. A link to a video with
+ * such a list is how an album is shared, so there the whole is the main
+ * choice and the one video the other way round; for any other list, such as
+ * the "up next" mix YouTube adds to links by itself, the video stays the
+ * main choice.
+ */
+export function isAlbumPlaylist(playlist: PlaylistInfo | null | undefined): boolean {
+  return /[?&]list=OLAK5uy_/.test(playlist?.url ?? '');
 }
 
 export function formatBytes(bytes: number): string {
