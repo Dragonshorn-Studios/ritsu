@@ -89,6 +89,17 @@ export const playlistEntrySchema = z.object({
 });
 export type PlaylistEntry = z.infer<typeof playlistEntrySchema>;
 
+/** A playlist as the app read it. */
+export const playlistInfoSchema = z.object({
+  url: z.string().max(4000),
+  title: z.string().max(1000),
+  count: z.number().int().nonnegative(),
+  /** True when `entries` was capped and holds fewer items than `count`. */
+  truncated: z.boolean(),
+  entries: z.array(playlistEntrySchema).max(500),
+});
+export type PlaylistInfo = z.infer<typeof playlistInfoSchema>;
+
 export const probeResultSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('track'),
@@ -99,18 +110,17 @@ export const probeResultSchema = z.discriminatedUnion('kind', [
     durationSec: z.number().nonnegative().nullable(),
     thumbnail: z.string().max(2000).nullable(),
     channel: z.string().max(500).nullable(),
+    /**
+     * The playlist the link named besides the video, when it named one: a
+     * link to a video inside a playlist offers both to download. Null for a
+     * link to a video alone, and when the playlist could not be read.
+     */
+    playlist: playlistInfoSchema.nullish(),
   }),
-  z.object({
-    kind: z.literal('playlist'),
-    url: z.string().max(4000),
-    title: z.string().max(1000),
-    count: z.number().int().nonnegative(),
-    /** True when `entries` was capped and holds fewer items than `count`. */
-    truncated: z.boolean(),
-    entries: z.array(playlistEntrySchema).max(500),
-  }),
+  z.object({ kind: z.literal('playlist') }).extend(playlistInfoSchema.shape),
 ]);
 export type ProbeResult = z.infer<typeof probeResultSchema>;
+export type PlaylistProbe = Extract<ProbeResult, { kind: 'playlist' }>;
 
 export const enqueueItemSchema = z.object({
   url: z.string().min(1).max(4000),

@@ -18,9 +18,8 @@ use crate::error::{Error, Result};
 use crate::library::Library;
 use crate::metadata;
 use crate::paths::AppPaths;
-use crate::util::{classify_url, validate_http_url, UrlKind};
+use crate::util::validate_http_url;
 use crate::ytdlp::CancelToken;
-use url::Url;
 
 const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | download <url> --library <folder>>";
 
@@ -88,22 +87,8 @@ fn engine_status() -> Result<String> {
 fn probe(url: &str) -> Result<String> {
     let url = validate_http_url(url)?;
     let ytdlp = EngineManager::new(AppPaths::detect()?).resolve()?;
-    let is_playlist = Url::parse(&url)
-        .map(|parsed| classify_url(&parsed) == UrlKind::Playlist)
-        .unwrap_or(false);
-    let info = if is_playlist {
-        ytdlp.list_playlist(&url, 25)?
-    } else {
-        ytdlp.probe(&url)?
-    };
-    // Other sites may answer a playlist to what looks like a single video.
-    let is_list = is_playlist || info.get("entries").is_some_and(serde_json::Value::is_array);
-    let text = if is_list {
-        serde_json::to_string_pretty(&metadata::playlist_from_info(&info, &url, 25))?
-    } else {
-        serde_json::to_string_pretty(&metadata::track_probe(&info, &url))?
-    };
-    Ok(text)
+    // A video, a playlist, or a video with the playlist its link names.
+    Ok(serde_json::to_string_pretty(&ytdlp.lookup(&url, 25)?)?)
 }
 
 fn download(url: &str, rest: &[String]) -> Result<String> {

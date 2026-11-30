@@ -7,6 +7,7 @@ import {
   type EnqueueItem,
   type Job,
   type PlaylistEntry,
+  type PlaylistInfo,
   type ProbeResult,
   type TrackMeta,
 } from '@ritsu/protocol';
@@ -62,6 +63,16 @@ export function singleAlbum(title: string): string {
 /** The tags that will be downloaded. For a single, the album follows the title. */
 export function tagsOf(track: TrackMeta, single: boolean): TrackMeta {
   return single ? { ...track, album: singleAlbum(track.title) } : track;
+}
+
+/** What downloading a whole playlist asks for; each entry is tagged from its own metadata. */
+export function playlistItems(playlist: PlaylistInfo): EnqueueItem[] {
+  return playlist.entries.map((entry) => ({
+    url: entry.url,
+    track: null,
+    title: entry.title,
+    durationSec: entry.durationSec,
+  }));
 }
 
 export type SettledView = Working | Saved;

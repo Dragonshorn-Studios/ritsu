@@ -276,6 +276,18 @@ pub struct PlaylistEntry {
     pub duration_sec: Option<u64>,
 }
 
+/// A playlist someone asked about.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistInfo {
+    pub url: String,
+    pub title: String,
+    pub count: u32,
+    /// True when `entries` was capped and holds fewer items than `count`.
+    pub truncated: bool,
+    pub entries: Vec<PlaylistEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum ProbeResult {
@@ -288,15 +300,17 @@ pub enum ProbeResult {
         duration_sec: Option<u64>,
         thumbnail: Option<String>,
         channel: Option<String>,
+        /// The playlist the link named besides the video, when it named one:
+        /// a link to a video inside a playlist offers both to download. It is
+        /// `None` for a link to a video alone, and when the playlist could
+        /// not be read, as a private one cannot. Kept apart, so that the
+        /// answer for a video alone stays small.
+        #[serde(default)]
+        playlist: Option<Box<PlaylistInfo>>,
     },
-    #[serde(rename_all = "camelCase")]
     Playlist {
-        url: String,
-        title: String,
-        count: u32,
-        /// True when `entries` was capped and holds fewer items than `count`.
-        truncated: bool,
-        entries: Vec<PlaylistEntry>,
+        #[serde(flatten)]
+        info: PlaylistInfo,
     },
 }
 
@@ -513,12 +527,16 @@ mod tests {
     #[test]
     fn probe_fixtures_decode() {
         let track: ProbeResult = serde_json::from_value(fixture("probe-track.json")).unwrap();
-        assert!(matches!(track, ProbeResult::Track { .. }));
+        // A fixture from before links carried playlists: the absent field reads as none.
+        assert!(matches!(track, ProbeResult::Track { playlist: None, .. }));
 
-        let playlist: ProbeResult = serde_json::from_value(fixture("probe-playlist.json")).unwrap();
-        match playlist {
+        let raw = fixture("probe-playlist.json");
+        let playlist: ProbeResult = serde_json::from_value(raw.clone()).unwrap();
+        match &playlist {
             ProbeResult::Playlist {
-                entries, truncated, ..
+                info: PlaylistInfo {
+                    entries, truncated, ..
+                },
             } => {
                 assert_eq!(entries.len(), 2);
                 assert!(!truncated);
@@ -526,6 +544,40 @@ mod tests {
             }
             _ => panic!("expected a playlist"),
         }
+        // The playlist's own fields come out flat, beside the kind, as before.
+        assert_eq!(serde_json::to_value(&playlist).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_video_inside_a_playlist_carries_it() {
+        let entries = vec![PlaylistEntry {
+            url: "https://www.youtube.com/watch?v=bbb".into(),
+            title: "Second".into(),
+            channel: None,
+            duration_sec: None,
+        }];
+        let playlist = PlaylistInfo {
+            url: "https://www.youtube.com/playlist?list=OLAK5uy_abc".into(),
+            title: "An album".into(),
+            count: 1,
+            truncated: false,
+            entries,
+        };
+        let mut track: ProbeResult = serde_json::from_value(fixture("probe-track.json")).unwrap();
+        let ProbeResult::Track { playlist: slot, .. } = &mut track else {
+            panic!("expected a track");
+        };
+        *slot = Some(Box::new(playlist));
+        let json = serde_json::to_value(&track).unwrap();
+        assert_eq!(json["kind"], "track");
+        assert_eq!(json["playlist"]["kind"], serde_json::Value::Null);
+        assert_eq!(json["playlist"]["title"], "An album");
+        assert_eq!(
+            json["playlist"]["entries"][0]["url"],
+            "https://www.youtube.com/watch?v=bbb"
+        );
+        let back: ProbeResult = serde_json::from_value(json).unwrap();
+        assert_eq!(back, track);
     }
 
     #[test]

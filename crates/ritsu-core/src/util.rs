@@ -180,6 +180,27 @@ pub fn youtube_video_id(url: &Url) -> Option<String> {
     None
 }
 
+/// The playlist a link to a video names besides the video, at the address
+/// YouTube keeps for playlists. YouTube puts a `list` on most links to videos
+/// opened from a playlist, an album or an "up next" mix, so such a link is
+/// both: the video, and a way into the playlist.
+pub fn playlist_in_link(url: &Url) -> Option<String> {
+    if classify_url(url) != UrlKind::Track {
+        return None;
+    }
+    let is_list_id = |value: &str| {
+        !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    let id = url
+        .query_pairs()
+        .find(|(key, value)| key == "list" && is_list_id(value))
+        .map(|(_, value)| value.into_owned())?;
+    Some(format!("https://www.youtube.com/playlist?list={id}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +278,30 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(id("https://www.youtube.com/playlist?list=XYZ"), None);
+    }
+
+    #[test]
+    fn finds_the_playlist_a_video_link_names() {
+        let list = |s: &str| playlist_in_link(&Url::parse(s).unwrap());
+        assert_eq!(
+            list("https://www.youtube.com/watch?v=hglIP9J1wSQ&list=OLAK5uy_kGs7M2gVjUJtpQZncZvMUoAtgTCej_WYU").as_deref(),
+            Some("https://www.youtube.com/playlist?list=OLAK5uy_kGs7M2gVjUJtpQZncZvMUoAtgTCej_WYU")
+        );
+        assert_eq!(
+            list("https://youtu.be/abc123?list=RDabc123").as_deref(),
+            Some("https://www.youtube.com/playlist?list=RDabc123")
+        );
+        // A video on its own, a playlist page, an empty list, and anything that
+        // is not an id YouTube would use.
+        for none in [
+            "https://www.youtube.com/watch?v=abc123",
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/watch?v=abc123&list=",
+            "https://www.youtube.com/watch?v=abc123&list=a%20b",
+            "https://example.com/watch?v=abc123&list=PL123",
+        ] {
+            assert_eq!(list(none), None, "{none}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { trackMetaSchema, type Job, type ProbeResult } from '@ritsu/protocol';
+import { trackMetaSchema, type Job, type PlaylistInfo, type ProbeResult } from '@ritsu/protocol';
 
 import {
   after,
@@ -8,6 +8,7 @@ import {
   downloadsOf,
   editOf,
   openPage,
+  playlistItems,
   settledView,
   singleAlbum,
   tagsOf,
@@ -300,5 +301,25 @@ describe('after', () => {
       kind: 'playlist',
       known: [known],
     });
+  });
+});
+
+describe('downloading a whole playlist', () => {
+  it('asks for each entry to be tagged from its own metadata', () => {
+    const entries: PlaylistInfo['entries'] = [
+      { url: 'https://www.youtube.com/watch?v=aaa', title: 'First', channel: null, durationSec: 100 },
+      { url: 'https://www.youtube.com/watch?v=bbb', title: 'Second', channel: null, durationSec: null },
+    ];
+    const playlist: PlaylistInfo = {
+      url: 'https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ',
+      title: 'Mix - Rick Astley',
+      count: 25,
+      truncated: true,
+      entries,
+    };
+    expect(playlistItems(playlist)).toEqual([
+      { url: entries[0]!.url, track: null, title: 'First', durationSec: 100 },
+      { url: entries[1]!.url, track: null, title: 'Second', durationSec: null },
+    ]);
   });
 });

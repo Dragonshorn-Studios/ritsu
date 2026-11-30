@@ -30,7 +30,7 @@ use crate::paths::{is_dev_build, AppPaths};
 use crate::queue::Queue;
 use crate::registration::{self, RegistrationStatus};
 use crate::shell;
-use crate::util::{classify_url, validate_http_url, youtube_video_id, UrlKind};
+use crate::util::{validate_http_url, youtube_video_id};
 
 /// Cap on how many videos one playlist enqueue submits.
 pub const MAX_PLAYLIST_ENTRIES: usize = 500;
@@ -263,29 +263,11 @@ impl Service {
 
     // -- Starting downloads --------------------------------------------------
 
+    /// What a link is: a video, a playlist, or a video with the playlist the
+    /// link names as well.
     pub fn probe(&self, url: &str) -> Result<ProbeResult> {
         let url = validate_http_url(url)?;
-        let ytdlp = self.engine.resolve()?;
-        let parsed =
-            Url::parse(&url).map_err(|_| Error::invalid_url("That is not a valid link."))?;
-        if classify_url(&parsed) == UrlKind::Playlist {
-            let info = ytdlp.list_playlist(&url, MAX_PLAYLIST_ENTRIES)?;
-            return Ok(metadata::playlist_from_info(
-                &info,
-                &url,
-                MAX_PLAYLIST_ENTRIES,
-            ));
-        }
-        let info = ytdlp.probe(&url)?;
-        // Other sites may answer with a playlist even for a single URL.
-        if info.get("entries").is_some_and(serde_json::Value::is_array) {
-            return Ok(metadata::playlist_from_info(
-                &info,
-                &url,
-                MAX_PLAYLIST_ENTRIES,
-            ));
-        }
-        Ok(metadata::track_probe(&info, &url))
+        self.engine.resolve()?.lookup(&url, MAX_PLAYLIST_ENTRIES)
     }
 
     fn library(&self) -> Result<Library> {

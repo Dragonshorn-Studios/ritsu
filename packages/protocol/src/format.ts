@@ -1,11 +1,65 @@
 /**
  * Small text formatters shared by the desktop app and the extension.
  */
-import type { Job, JobStatus } from './index';
+import type { Job, JobStatus, PlaylistInfo } from './index';
 
 /** `true` while a job is queued or being worked on. */
 export function isActive(status: JobStatus): boolean {
   return status === 'queued' || status === 'probing' || status === 'downloading' || status === 'tagging';
+}
+
+/**
+ * `true` for the playlists YouTube files as albums. A link to a video with
+ * such a list is how an album is shared, so there the whole is the main
+ * choice and the one video the other way round; for any other list, such as
+ * the "up next" mix YouTube adds to links by itself, the video stays the
+ * main choice.
+ */
+export function isAlbumPlaylist(playlist: PlaylistInfo | null | undefined): boolean {
+  return /[?&]list=OLAK5uy_/.test(playlist?.url ?? '');
+}
+
+/**
+ * How many videos a playlist has, and which of them are on offer. A long
+ * one is cut at what the app reads, and only those get downloaded.
+ */
+export function playlistSummary(playlist: PlaylistInfo): string {
+  const count = playlist.truncated
+    ? `${playlist.count} videos; only the first ${playlist.entries.length} are on offer`
+    : `${playlist.count} videos`;
+  return `${count}, each tagged from its own metadata.`;
+}
+
+/** How a video offers the playlist its link named beside it. */
+export type PlaylistChoice = {
+  album: boolean;
+  /** The text of the button that downloads the whole playlist. */
+  whole: string;
+  /** The text of the button that downloads the video alone. */
+  video: string;
+  /** Which of the two is the main button. */
+  primary: 'playlist' | 'video';
+};
+
+/**
+ * The choice a link to a video inside a playlist gives: the video, or the
+ * whole playlist. For an album, which is what such a link usually shares,
+ * the whole is the main button and the one video the other way round. For
+ * any other list, such as the "up next" mix YouTube adds to links by
+ * itself, the video stays the main button. Nothing for a video alone.
+ */
+export function playlistChoice(playlist: PlaylistInfo | null | undefined): PlaylistChoice | null {
+  if (!playlist) {
+    return null;
+  }
+  const album = isAlbumPlaylist(playlist);
+  const count = playlist.entries.length;
+  return {
+    album,
+    whole: album ? `Download album (${count})` : `Download playlist (${count})`,
+    video: album ? 'Just this video' : 'Download MP3',
+    primary: album ? 'playlist' : 'video',
+  };
 }
 
 export function formatBytes(bytes: number): string {

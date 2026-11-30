@@ -10,8 +10,15 @@ import {
   Button,
   makeStyles,
 } from '@fluentui/react-components';
-import { ArrowDownload20Regular } from '@fluentui/react-icons';
-import { formatDuration, type ProbeResult, type TrackMeta } from '@ritsu/protocol';
+import { ArrowDownload20Regular, MusicNote220Regular } from '@fluentui/react-icons';
+import {
+  formatDuration,
+  playlistChoice,
+  playlistSummary,
+  type PlaylistEntry,
+  type ProbeResult,
+  type TrackMeta,
+} from '@ritsu/protocol';
 import { useEffect, useState } from 'react';
 
 import { api } from '../lib/api';
@@ -31,6 +38,15 @@ const useStyles = makeStyles({
     backgroundColor: 'var(--card)',
   },
   videoTitle: { fontWeight: 600, overflowWrap: 'anywhere' },
+  playlist: {
+    display: 'flex',
+    gap: '12px',
+    alignItems: 'center',
+    minWidth: '0',
+    padding: '8px 12px',
+    borderRadius: '4px',
+    backgroundColor: 'var(--layer)',
+  },
   entries: {
     maxHeight: '280px',
     overflowY: 'auto',
@@ -60,14 +76,23 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   }, [result]);
 
   const target = meta ? renderLayout(settings.layoutTemplate, meta) : '';
+  // A link to a video inside a playlist offers both; for an album, which is
+  // what such a link usually shares, the whole is the main choice.
+  const playlist = result?.kind === 'track' ? result.playlist : undefined;
+  const choice = playlistChoice(playlist);
 
-  const submit = async () => {
+  const addPlaylist = async (title: string, entries: PlaylistEntry[]) => {
+    const jobs = await api.enqueuePlaylist(title, entries);
+    notify(`Added ${jobs.length} tracks from "${title}"`, 'success');
+  };
+
+  const submit = async (what: 'video' | 'playlist') => {
     if (!result) {
       return;
     }
     setBusy(true);
     try {
-      if (result.kind === 'track' && meta) {
+      if (what === 'video' && result.kind === 'track' && meta) {
         await api.enqueue([
           {
             url: result.url,
@@ -79,8 +104,9 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
         ]);
         notify(`Added "${meta.title}" to the queue`, 'success');
       } else if (result.kind === 'playlist') {
-        const jobs = await api.enqueuePlaylist(result.title, result.entries);
-        notify(`Added ${jobs.length} tracks from "${result.title}"`, 'success');
+        await addPlaylist(result.title, result.entries);
+      } else if (result.kind === 'track' && result.playlist) {
+        await addPlaylist(result.playlist.title, result.playlist.entries);
       }
       onClose();
     } catch (error) {
@@ -124,6 +150,27 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
                     </div>
                   </div>
                 </div>
+                {result.playlist && (
+                  // The link named a playlist besides the video: both can be had.
+                  <div className={styles.playlist}>
+                    <MusicNote220Regular />
+                    <div className={common.grow}>
+                      <div>
+                        {choice?.album ? 'From the album' : 'From the playlist'}{' '}
+                        <span className={styles.videoTitle}>{result.playlist.title}</span>
+                      </div>
+                      <div className={common.muted}>{playlistSummary(result.playlist)}</div>
+                    </div>
+                    <Button
+                      appearance={choice?.primary === 'playlist' ? 'primary' : 'secondary'}
+                      icon={<ArrowDownload20Regular />}
+                      disabled={busy}
+                      onClick={() => void submit('playlist')}
+                    >
+                      {choice?.whole}
+                    </Button>
+                  </div>
+                )}
                 <TrackForm value={meta} onChange={setMeta} disabled={busy} />
                 <div className={common.muted}>
                   Saves to{' '}
@@ -134,10 +181,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             {result?.kind === 'playlist' && (
               <>
                 <div className={common.muted}>
-                  {result.count} videos
-                  {result.truncated ? ` (showing the first ${result.entries.length})` : ''}.
-                  Each one is tagged from its own metadata. You can edit the tags afterwards in
-                  the Library.
+                  {playlistSummary(result)} You can edit the tags afterwards in the Library.
                 </div>
                 <div className={styles.entries}>
                   {result.entries.map((entry, index) => (
@@ -158,14 +202,15 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
               </Button>
             </DialogTrigger>
             <Button
-              appearance="primary"
+              // With an album beside it, the one video is the second choice.
+              appearance={choice?.primary === 'playlist' ? 'secondary' : 'primary'}
               icon={busy ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
               disabled={invalid}
-              onClick={() => void submit()}
+              onClick={() => void submit('video')}
             >
               {result?.kind === 'playlist'
                 ? `Download all ${result.entries.length}`
-                : 'Download'}
+                : (choice?.video ?? 'Download')}
             </Button>
           </DialogActions>
         </DialogBody>

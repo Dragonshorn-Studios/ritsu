@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::model::{PlaylistEntry, ProbeResult, TrackMeta};
+use crate::model::{PlaylistEntry, PlaylistInfo, ProbeResult, TrackMeta};
 use crate::util::collapse_ws;
 
 /// Bracketed groups made only of these words say nothing about the song and
@@ -309,14 +309,15 @@ pub fn track_probe(info: &Value, url: &str) -> ProbeResult {
             .iter()
             .find_map(|key| text(info, key))
             .map(str::to_string),
+        playlist: None,
     }
 }
 
-/// Builds the probe answer for a playlist from `--flat-playlist` output.
+/// Builds what is known about a playlist from `--flat-playlist` output.
 ///
 /// yt-dlp leaves private and deleted entries in the list; they are kept so the
 /// count matches what YouTube shows, and fail individually when downloaded.
-pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> ProbeResult {
+pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> PlaylistInfo {
     let entries: Vec<PlaylistEntry> = info
         .get("entries")
         .and_then(Value::as_array)
@@ -349,7 +350,7 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> ProbeR
         .unwrap_or(entries.len() as u32);
     let truncated = entries.len() > max_entries;
 
-    ProbeResult::Playlist {
+    PlaylistInfo {
         url: url.to_string(),
         title: text(info, "title").unwrap_or("Playlist").to_string(),
         count,
@@ -562,6 +563,7 @@ mod tests {
             duration_sec,
             thumbnail,
             track,
+            playlist,
             ..
         } = probe
         else {
@@ -571,6 +573,8 @@ mod tests {
         assert_eq!(duration_sec, Some(213));
         assert!(thumbnail.unwrap().starts_with("https://i.ytimg.com/"));
         assert_eq!(track.title, "Never Gonna Give You Up");
+        // The video alone was asked for; the playlist beside it, if any, is attached elsewhere.
+        assert!(playlist.is_none());
     }
 
     #[test]
@@ -585,21 +589,15 @@ mod tests {
                 { "title": "no id" }
             ]
         });
-        let probe = playlist_from_info(&info, "https://www.youtube.com/playlist?list=X", 1);
-        let ProbeResult::Playlist {
-            count,
-            truncated,
-            entries,
-            ..
-        } = probe
-        else {
-            panic!("expected a playlist");
-        };
-        assert_eq!(count, 3);
-        assert!(truncated);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].url, "https://www.youtube.com/watch?v=aaa");
-        assert_eq!(entries[0].duration_sec, Some(100));
+        let playlist = playlist_from_info(&info, "https://www.youtube.com/playlist?list=X", 1);
+        assert_eq!(playlist.count, 3);
+        assert!(playlist.truncated);
+        assert_eq!(playlist.entries.len(), 1);
+        assert_eq!(
+            playlist.entries[0].url,
+            "https://www.youtube.com/watch?v=aaa"
+        );
+        assert_eq!(playlist.entries[0].duration_sec, Some(100));
     }
 
     #[test]
