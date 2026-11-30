@@ -86,6 +86,13 @@ export const playlistEntrySchema = z.object({
   title: z.string().max(1000),
   channel: z.string().max(500).nullable(),
   durationSec: z.number().nonnegative().nullable(),
+  /**
+   * What Ritsu would tag the track with going by the video's title alone.
+   * The app fills it in for every entry it lists, so that the tags can be
+   * checked before anything is downloaded; sent back, they are what gets
+   * downloaded with, and the video is not looked up again.
+   */
+  track: trackMetaSchema,
 });
 export type PlaylistEntry = z.infer<typeof playlistEntrySchema>;
 
@@ -199,3 +206,4 @@ export const nativeEventSchema = z.object({
 });
 export type NativeEvent = z.infer<typeof nativeEventSchema>;
 export * from './format';
+export * from './playlist';

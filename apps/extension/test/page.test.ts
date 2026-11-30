@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { trackMetaSchema, type Job, type PlaylistInfo, type ProbeResult } from '@ritsu/protocol';
+import { trackMetaSchema, type Job, type PlaylistInfo, type ProbeResult, type TrackMeta } from '@ritsu/protocol';
 
 import {
   after,
@@ -51,6 +51,9 @@ const job = (overrides: Partial<Job>): Job => ({
   ...overrides,
 });
 
+/** A playlist entry as one sent without tags to check. */
+const untagged: TrackMeta = { title: '', artist: '', album: '', albumArtist: '', trackNumber: null, year: null, genre: '' };
+
 describe('a single', () => {
   it('is filed under its title, without touching the tags it was given', () => {
     const track = job({}).track;
@@ -92,9 +95,9 @@ describe('settledView', () => {
 describe('downloadsOf', () => {
   it('finds a playlist entry’s download through any spelling of its link, preferring one still running', () => {
     const entries = [
-      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3', title: 'A', channel: null, durationSec: null },
-      { url: 'https://www.youtube.com/watch?v=abc123DEF-_', title: 'B', channel: null, durationSec: null },
-      { url: 'https://example.com/other', title: 'C', channel: null, durationSec: null },
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3', title: 'A', channel: null, durationSec: null, track: untagged },
+      { url: 'https://www.youtube.com/watch?v=abc123DEF-_', title: 'B', channel: null, durationSec: null, track: untagged },
+      { url: 'https://example.com/other', title: 'C', channel: null, durationSec: null, track: untagged },
     ];
     const downloads = downloadsOf(
       entries,
@@ -166,8 +169,8 @@ const playlist: PlaylistProbe = {
   count: 2,
   truncated: false,
   entries: [
-    { url: watch, title: 'First', channel: null, durationSec: null },
-    { url: 'https://youtu.be/abc123DEF-_', title: 'Second', channel: null, durationSec: null },
+    { url: watch, title: 'First', channel: null, durationSec: null, track: untagged },
+    { url: 'https://youtu.be/abc123DEF-_', title: 'Second', channel: null, durationSec: null, track: untagged },
   ],
 };
 
@@ -307,8 +310,8 @@ describe('after', () => {
 describe('downloading a whole playlist', () => {
   it('asks for each entry to be tagged from its own metadata', () => {
     const entries: PlaylistInfo['entries'] = [
-      { url: 'https://www.youtube.com/watch?v=aaa', title: 'First', channel: null, durationSec: 100 },
-      { url: 'https://www.youtube.com/watch?v=bbb', title: 'Second', channel: null, durationSec: null },
+      { url: 'https://www.youtube.com/watch?v=aaa', title: 'First', channel: null, durationSec: 100, track: untagged },
+      { url: 'https://www.youtube.com/watch?v=bbb', title: 'Second', channel: null, durationSec: null, track: untagged },
     ];
     const playlist: PlaylistInfo = {
       url: 'https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ',

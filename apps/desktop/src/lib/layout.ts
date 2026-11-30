@@ -6,7 +6,7 @@
  */
 import type { TrackMeta } from '@ritsu/protocol';
 
-export const DEFAULT_TEMPLATE = '{artist}/{album}/{track} - {title}';
+export const DEFAULT_TEMPLATE = '{album_artist}/{album}/{track} - {title}';
 
 export const LAYOUT_TOKENS = ['artist', 'album', 'album_artist', 'title', 'track', 'year'] as const;
 type LayoutToken = (typeof LAYOUT_TOKENS)[number];
@@ -103,8 +103,10 @@ function tokenValue(token: LayoutToken, meta: TrackMeta): string {
       return meta.artist;
     case 'album':
       return meta.album;
+    // The album's artist, and the track's own when the album has none: a
+    // track without an album artist must not fall out of the layout.
     case 'album_artist':
-      return meta.albumArtist;
+      return meta.albumArtist.trim() || meta.artist;
     case 'title':
       return meta.title;
     case 'track':
