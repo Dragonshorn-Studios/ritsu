@@ -4,9 +4,11 @@
  */
 import {
   isActive,
+  isAlbumPlaylist,
   type EnqueueItem,
   type Job,
   type PlaylistEntry,
+  type PlaylistInfo,
   type ProbeResult,
   type TrackMeta,
 } from '@ritsu/protocol';
@@ -62,6 +64,48 @@ export function singleAlbum(title: string): string {
 /** The tags that will be downloaded. For a single, the album follows the title. */
 export function tagsOf(track: TrackMeta, single: boolean): TrackMeta {
   return single ? { ...track, album: singleAlbum(track.title) } : track;
+}
+
+/** What downloading a whole playlist asks for; each entry is tagged from its own metadata. */
+export function playlistItems(playlist: PlaylistInfo): EnqueueItem[] {
+  return playlist.entries.map((entry) => ({
+    url: entry.url,
+    track: null,
+    title: entry.title,
+    durationSec: entry.durationSec,
+  }));
+}
+
+/** How a video offers the playlist its link named beside it. */
+export type Beside = {
+  album: boolean;
+  /** The text of the button that downloads the whole playlist. */
+  whole: string;
+  /** The text of the button that downloads the video alone. */
+  video: string;
+  /** Which of the two is the main button. */
+  primary: 'playlist' | 'video';
+};
+
+/**
+ * The choice a link to a video inside a playlist gives: the video, or the
+ * whole playlist. For an album, which is what such a link usually shares,
+ * the whole is the main button and the one video the other way round. For
+ * any other list, such as the "up next" mix YouTube adds to links by
+ * itself, the video stays the main button. Nothing for a video alone.
+ */
+export function beside(playlist: PlaylistInfo | null | undefined): Beside | null {
+  if (!playlist) {
+    return null;
+  }
+  const album = isAlbumPlaylist(playlist);
+  const count = playlist.entries.length;
+  return {
+    album,
+    whole: album ? `Download album (${count})` : `Download playlist (${count})`,
+    video: album ? 'Just this video' : 'Download MP3',
+    primary: album ? 'playlist' : 'video',
+  };
 }
 
 export type SettledView = Working | Saved;

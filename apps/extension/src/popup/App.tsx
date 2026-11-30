@@ -30,6 +30,7 @@ import {
   trackLabel,
   type EnqueueItem,
   type Job,
+  type PlaylistInfo,
   type TrackMeta,
 } from '@ritsu/protocol';
 
@@ -39,11 +40,14 @@ import { classifyLink, looksLikeLink, pageKey } from '../shared/youtube';
 import {
   after,
   againOf,
+  beside,
   downloadsOf,
   editOf,
   openPage,
+  playlistItems,
   singleAlbum,
   tagsOf,
+  type Form,
   type PageSource,
   type PageState,
   type PlaylistProbe,
@@ -84,6 +88,8 @@ const useStyles = makeStyles({
     backgroundColor: 'rgba(128, 128, 128, 0.2)',
   },
   videoTitle: { fontSize: '13px', fontWeight: 600, overflowWrap: 'anywhere' },
+  // A playlist the video's link named, offered beside the video.
+  playlist: { display: 'flex', ...shorthands.gap('10px'), alignItems: 'center', marginTop: '12px', minWidth: 0 },
   saved: { display: 'flex', alignItems: 'center', flexShrink: 0, ...shorthands.gap('6px'), fontWeight: 600 },
   path: { display: 'block', marginTop: '12px', overflowWrap: 'anywhere' },
   fields: { display: 'grid', gridTemplateColumns: '1fr 1fr', ...shorthands.gap('8px', '10px'), marginTop: '12px' },
@@ -491,63 +497,14 @@ export function App() {
         )}
 
         {state.kind === 'form' && (
-          <>
-            <div className={styles.body}>
-              <div className={styles.video}>
-                {state.probe.thumbnail ? (
-                  <img src={state.probe.thumbnail} alt="" className={styles.thumb} />
-                ) : (
-                  <div className={styles.thumb} />
-                )}
-                <div>
-                  <div className={styles.videoTitle}>{state.probe.title}</div>
-                  <Caption1 className={styles.muted}>
-                    {[state.probe.channel, state.probe.durationSec ? `${Math.round(state.probe.durationSec / 60)} min` : '']
-                      .filter(Boolean)
-                      .join('  ·  ')}
-                  </Caption1>
-                </div>
-              </div>
-              <TrackFields
-                value={state.track}
-                single={state.single}
-                onChange={(track) => setState({ ...state, track })}
-                onSingleChange={(single) => setState({ ...state, single })}
-              />
-            </div>
-            <div className={styles.actions}>
-              <Button
-                appearance="subtle"
-                size="small"
-                icon={<ArrowClockwise20Regular />}
-                title="Ask the app again what this video is"
-                aria-label="Look the video up again"
-                onClick={() => void open(state.probe.url, { again: true })}
-              />
-              <Button appearance="secondary" size="small" onClick={() => leave(state.back)}>
-                Back
-              </Button>
-              <Button
-                appearance="primary"
-                className={styles.grow}
-                icon={state.checking ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
-                disabled={state.checking || !state.track.title.trim() || !state.track.artist.trim()}
-                onClick={() =>
-                  void download([
-                    {
-                      url: state.probe.url,
-                      track: tagsOf(state.track, state.single),
-                      title: state.probe.title,
-                      thumbnail: state.probe.thumbnail,
-                      durationSec: state.probe.durationSec,
-                    },
-                  ])
-                }
-              >
-                Download MP3
-              </Button>
-            </div>
-          </>
+          <FormView
+            state={state}
+            onTrack={(track) => setState({ ...state, track })}
+            onSingle={(single) => setState({ ...state, single })}
+            onAgain={() => void open(state.probe.url, { again: true })}
+            onBack={() => leave(state.back)}
+            onDownload={(items) => void download(items)}
+          />
         )}
 
         {state.kind === 'playlist' && (
@@ -569,16 +526,7 @@ export function App() {
                 appearance="primary"
                 className={styles.grow}
                 icon={<ArrowDownload20Regular />}
-                onClick={() =>
-                  void download(
-                    state.probe.entries.map((entry) => ({
-                      url: entry.url,
-                      track: null,
-                      title: entry.title,
-                      durationSec: entry.durationSec,
-                    })),
-                  )
-                }
+                onClick={() => void download(playlistItems(state.probe))}
               >
                 Download all {state.probe.entries.length}
               </Button>
@@ -612,6 +560,126 @@ export function App() {
     </FluentProvider>
   );
 }
+
+/** The playlist a video's link named, offered beside the video. */
+function BesidePlaylist({
+  playlist,
+  disabled,
+  onDownload,
+}: {
+  playlist: PlaylistInfo;
+  disabled: boolean;
+  onDownload: () => void;
+}) {
+  const styles = useStyles();
+  const choice = beside(playlist);
+  return (
+    <div className={styles.playlist}>
+      <div className={styles.grow}>
+        <div className={styles.videoTitle}>
+          {choice?.album ? 'Album' : 'Playlist'}: {playlist.title}
+        </div>
+        <Caption1 className={styles.muted}>
+          {playlist.count} videos, each tagged from its own metadata
+        </Caption1>
+      </div>
+      <Button
+        appearance={choice?.primary === 'playlist' ? 'primary' : 'secondary'}
+        size="small"
+        icon={<ArrowDownload20Regular />}
+        disabled={disabled}
+        onClick={onDownload}
+      >
+        {choice?.whole}
+      </Button>
+    </div>
+  );
+}
+
+/** The tags of a video to check before downloading, with any playlist its link named. */
+function FormView({
+  state,
+  onTrack,
+  onSingle,
+  onAgain,
+  onBack,
+  onDownload,
+}: {
+  state: Form;
+  onTrack: (track: TrackMeta) => void;
+  onSingle: (single: boolean) => void;
+  onAgain: () => void;
+  onBack: () => void;
+  onDownload: (items: EnqueueItem[]) => void;
+}) {
+  const styles = useStyles();
+  const playlist = state.probe.playlist;
+  // With an album beside it, the one video is the second choice.
+  const choice = beside(playlist);
+  return (
+    <>
+      <div className={styles.body}>
+        <div className={styles.video}>
+          {state.probe.thumbnail ? (
+            <img src={state.probe.thumbnail} alt="" className={styles.thumb} />
+          ) : (
+            <div className={styles.thumb} />
+          )}
+          <div>
+            <div className={styles.videoTitle}>{state.probe.title}</div>
+            <Caption1 className={styles.muted}>
+              {[state.probe.channel, state.probe.durationSec ? `${Math.round(state.probe.durationSec / 60)} min` : '']
+                .filter(Boolean)
+                .join('  ·  ')}
+            </Caption1>
+          </div>
+        </div>
+        {playlist && (
+          // The link named a playlist besides the video: both can be had.
+          <BesidePlaylist
+            playlist={playlist}
+            disabled={state.checking}
+            onDownload={() => onDownload(playlistItems(playlist))}
+          />
+        )}
+        <TrackFields value={state.track} single={state.single} onChange={onTrack} onSingleChange={onSingle} />
+      </div>
+      <div className={styles.actions}>
+        <Button
+          appearance="subtle"
+          size="small"
+          icon={<ArrowClockwise20Regular />}
+          title="Ask the app again what this video is"
+          aria-label="Look the video up again"
+          onClick={onAgain}
+        />
+        <Button appearance="secondary" size="small" onClick={onBack}>
+          Back
+        </Button>
+        <Button
+          appearance={choice?.primary === 'playlist' ? 'secondary' : 'primary'}
+          className={styles.grow}
+          icon={state.checking ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
+          disabled={state.checking || !state.track.title.trim() || !state.track.artist.trim()}
+          onClick={() =>
+            onDownload([
+              {
+                url: state.probe.url,
+                track: tagsOf(state.track, state.single),
+                title: state.probe.title,
+                thumbnail: state.probe.thumbnail,
+                durationSec: state.probe.durationSec,
+              },
+            ])
+          }
+        >
+          {choice?.video ?? 'Download MP3'}
+        </Button>
+      </div>
+    </>
+  );
+}
+
 
 /** A playlist, marking the entries the app already has. */
 function PlaylistBody({ probe, known }: { probe: PlaylistProbe; known: Job[] }) {

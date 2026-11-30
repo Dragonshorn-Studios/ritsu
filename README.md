@@ -82,6 +82,11 @@ the browser. Before anything is downloaded, Ritsu shows what it worked out:
 the tags, the cover from the video, and the path the file will get. Change
 whatever is wrong and press Download.
 
+A link can name a video *and* the playlist it sits in: YouTube puts a `list`
+on most links to videos opened from a playlist, an album or an "up next"
+mix. Ritsu reads both and offers either, the video or the whole playlist. For
+an album the album is the main button; for any other list the video is.
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/add-light.webp">
   <img alt="The download dialog: the video's title and thumbnail, its tags filled in, and the path the file will be saved to" src="docs/add-dark.webp" width="1180">
