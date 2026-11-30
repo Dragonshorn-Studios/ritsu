@@ -2,8 +2,10 @@
 //! layout back.
 //!
 //! Finished files live at `<library>/<layout template>`, by default
-//! `Artist/Album/NN - Title.mp3`. Downloads are staged in a hidden folder
-//! inside the library itself so that the final move is an atomic rename.
+//! `Album Artist/Album/NN - Title.mp3`: the album is what the library is
+//! organised by, so its tracks stay together whoever of them made a track.
+//! Downloads are staged in a hidden folder inside the library itself so that
+//! the final move is an atomic rename.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,7 +23,10 @@ use crate::model::TrackMeta;
 use crate::util::{collapse_ws, natural_cmp, truncate_chars};
 
 pub const STAGING_DIR: &str = ".ritsu-staging";
-pub const DEFAULT_TEMPLATE: &str = "{artist}/{album}/{track} - {title}";
+pub const DEFAULT_TEMPLATE: &str = "{album_artist}/{album}/{track} - {title}";
+/// The default until albums were filed under their artist rather than each
+/// track's. A settings file still holding it is moved to the new default.
+pub const LEGACY_DEFAULT_TEMPLATE: &str = "{artist}/{album}/{track} - {title}";
 pub const TOKENS: &[&str] = &["artist", "album", "album_artist", "title", "track", "year"];
 const NO_ALBUM: &str = "(no album)";
 const MAX_COMPONENT_CHARS: usize = 120;
@@ -222,7 +227,16 @@ fn token_value(token: &str, meta: &TrackMeta) -> String {
     match token {
         "artist" => meta.artist.clone(),
         "album" => meta.album.clone(),
-        "album_artist" => meta.album_artist.clone(),
+        // The album's artist, and the track's own when the album has none: a
+        // track without an album artist must not fall out of the layout.
+        "album_artist" => {
+            let artist = meta.album_artist.trim();
+            if artist.is_empty() {
+                meta.artist.clone()
+            } else {
+                artist.to_string()
+            }
+        }
         "title" => meta.title.clone(),
         "track" => meta
             .track_number
@@ -920,6 +934,128 @@ impl Library {
             file_name,
         })
     }
+
+    /// Numbers a folder's tracks in the order given, 1 onward, and renames
+    /// the files where the layout has the number in their names. `order`
+    /// names every audio file of the folder exactly once, by its path
+    /// relative to the library. Returns where each file came from and ended
+    /// up, in the new order.
+    pub fn reorder(
+        &self,
+        relative_dir: &str,
+        order: &[String],
+        template: &str,
+    ) -> Result<Vec<Rewritten>> {
+        if relative_dir.trim().is_empty() {
+            return Err(Error::invalid_request(
+                "The loose files at the top of the music folder are not an album to put in order.",
+            ));
+        }
+        let folder = self.folder(relative_dir)?;
+        let files = Self::audio_files_in(&folder);
+        if files.is_empty() {
+            return Err(Error::not_found("There are no audio files here."));
+        }
+        // Every file of the folder once, and nothing else.
+        let mut tracks: Vec<PathBuf> = Vec::new();
+        for relative in order {
+            let path = self.resolve(relative)?;
+            if path.parent() != Some(folder.as_path()) {
+                return Err(Error::invalid_request(
+                    "Only the tracks of this album can be put in order.",
+                ));
+            }
+            if !tracks.iter().any(|seen| same_path(seen, &path)) {
+                tracks.push(path);
+            }
+        }
+        if tracks.len() != files.len() {
+            return Err(Error::invalid_request(
+                "Name every track of the album once.",
+            ));
+        }
+
+        // The numbers go into the tags first.
+        let mut metas = Vec::with_capacity(tracks.len());
+        for (index, path) in tracks.iter().enumerate() {
+            let file_name = file_name_of(path);
+            let mut meta = crate::tags::read(path)
+                .map(|tags| tags.meta)
+                .unwrap_or_else(|_| TrackMeta {
+                    title: title_from_file_name(&file_name),
+                    artist: TrackMeta::UNKNOWN_ARTIST.to_string(),
+                    ..TrackMeta::pending()
+                });
+            meta.track_number = Some(index as u32 + 1);
+            let meta = meta.for_disk();
+            meta.validate()?;
+            crate::tags::write(path, &meta, None)?;
+            metas.push(meta);
+        }
+
+        // Then the files. A number's name may still be taken by the track
+        // that is giving it up, so every file that moves is parked under a
+        // name of its own first; the library leaves names starting with a
+        // dot alone.
+        let parked_at = |index: usize, path: &Path| {
+            folder.join(format!(".ritsu-{index}.{}", file_name_of(path)))
+        };
+        let mut parked = Vec::with_capacity(tracks.len());
+        for (index, (path, meta)) in tracks.iter().zip(&metas).enumerate() {
+            let wanted = self.place_of(path, meta, template)?;
+            if same_path(&wanted, path) {
+                parked.push((path.clone(), wanted));
+                continue;
+            }
+            let parked_path = parked_at(index, path);
+            move_file(path, &parked_path)?;
+            parked.push((parked_path, wanted));
+        }
+
+        let mut rewritten = Vec::with_capacity(parked.len());
+        for ((from, wanted), old) in parked.into_iter().zip(&tracks) {
+            let target = if same_path(&from, &wanted) {
+                from
+            } else {
+                let target = unique_path(&wanted);
+                if let Err(error) = move_file(&from, &target) {
+                    // Back where it was, with its new number in the tags.
+                    let _ = move_file(&from, old);
+                    return Err(Error::internal(format!(
+                        "The tracks were renumbered, but a file could not be renamed: {error}"
+                    )));
+                }
+                target
+            };
+            rewritten.push(Rewritten {
+                old_path: self.relative_string(old)?,
+                new_path: self.relative_string(&target)?,
+                file_name: file_name_of(&target),
+            });
+        }
+        Ok(rewritten)
+    }
+
+    /// Where the layout puts a file with these tags, next to where it is now
+    /// if nothing in its name changes.
+    fn place_of(&self, path: &Path, meta: &TrackMeta, template: &str) -> Result<PathBuf> {
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp3")
+            .to_ascii_lowercase();
+        let relative = render_template(template, meta)
+            .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?
+            .with_extension(extension);
+        Ok(self.root.join(relative))
+    }
+}
+
+/// The file's name, as text.
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 /// Removes a folder and, going up, any of its ancestors that it leaves
@@ -1059,6 +1195,27 @@ mod tests {
         assert_eq!(
             render_template("{artist}/[{year}] {album}/{track}. {title}", &m).unwrap(),
             PathBuf::from("Artist/[1994] Album/01. Song")
+        );
+    }
+
+    #[test]
+    fn the_album_artist_decides_the_folder_and_the_artist_stands_in_when_there_is_none() {
+        let mut m = meta();
+        m.artist = "Alohaii, Kyoresu".into();
+        // No album artist: the track keeps its own artist's folder.
+        assert_eq!(
+            render_template(DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Alohaii, Kyoresu/Album/01 - Song")
+        );
+        m.album_artist = "Alohaii".into();
+        assert_eq!(
+            render_template(DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Alohaii/Album/01 - Song")
+        );
+        // The layout before albums were filed under their artist.
+        assert_eq!(
+            render_template(LEGACY_DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Alohaii, Kyoresu/Album/01 - Song")
         );
     }
 
@@ -1370,7 +1527,8 @@ mod tests {
             .edit_album("Old Artist/Old Album", &patch, DEFAULT_TEMPLATE)
             .unwrap();
         assert_eq!(rewritten.len(), 2);
-        assert_eq!(rewritten[1].new_path, "Artist/New Album/02 - Two.mp3");
+        // The album follows its artist, not the artist of either track.
+        assert_eq!(rewritten[1].new_path, "Someone/New Album/02 - Two.mp3");
         assert!(
             !root.join("Old Artist/Old Album").exists(),
             "the empty folder goes"
@@ -1393,9 +1551,9 @@ mod tests {
             ..AlbumPatch::default()
         };
         library
-            .edit_album("Artist/New Album", &patch, DEFAULT_TEMPLATE)
+            .edit_album("Someone/New Album", &patch, DEFAULT_TEMPLATE)
             .unwrap();
-        let tags = crate::tags::read(&root.join("Artist/New Album/01 - One.mp3"))
+        let tags = crate::tags::read(&root.join("Someone/New Album/01 - One.mp3"))
             .unwrap()
             .meta;
         assert_eq!(tags.year, None);
@@ -1405,6 +1563,112 @@ mod tests {
         assert!(library
             .edit_album("Does Not Exist", &AlbumPatch::default(), DEFAULT_TEMPLATE)
             .is_err());
+    }
+
+    #[test]
+    fn putting_an_album_in_order_renumbers_it_and_renames_the_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        let write = |name: &str, title: &str, number: u32| {
+            let path = root.join(format!("Artist/Album/{name}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, sample_mp3()).unwrap();
+            let mut tags = meta();
+            tags.title = title.into();
+            tags.track_number = Some(number);
+            crate::tags::write(&path, &tags, None).unwrap();
+        };
+        let path_of = |name: &str| format!("Artist/Album/{name}");
+        let names_in = |dir: &Path| -> Vec<String> {
+            let mut names = WalkDir::new(dir)
+                .min_depth(1)
+                .max_depth(1)
+                .into_iter()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+
+        write("01 - One.mp3", "One", 1);
+        write("02 - Two.mp3", "Two", 2);
+        write("03 - Three.mp3", "Three", 3);
+        let album = root.join("Artist/Album");
+
+        // Three, One, Two is the order now.
+        let rewritten = library
+            .reorder(
+                "Artist/Album",
+                &[
+                    path_of("03 - Three.mp3"),
+                    path_of("01 - One.mp3"),
+                    path_of("02 - Two.mp3"),
+                ],
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap();
+        assert_eq!(
+            rewritten
+                .iter()
+                .map(|entry| (entry.old_path.as_str(), entry.new_path.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Artist/Album/03 - Three.mp3", "Artist/Album/01 - Three.mp3"),
+                ("Artist/Album/01 - One.mp3", "Artist/Album/02 - One.mp3"),
+                ("Artist/Album/02 - Two.mp3", "Artist/Album/03 - Two.mp3"),
+            ]
+        );
+        // Nothing is left behind under a parked name.
+        assert_eq!(
+            names_in(&album),
+            ["01 - Three.mp3", "02 - One.mp3", "03 - Two.mp3"]
+        );
+        let tags = crate::tags::read(&album.join("01 - Three.mp3"))
+            .unwrap()
+            .meta;
+        assert_eq!(tags.track_number, Some(1));
+        assert_eq!(tags.title, "Three");
+
+        // Tracks with the same title: a number's name is still taken when the
+        // track taking it over is renamed.
+        fs::remove_file(album.join("02 - One.mp3")).unwrap();
+        fs::remove_file(album.join("03 - Two.mp3")).unwrap();
+        write("02 - Same.mp3", "Same", 2);
+        let rewritten = library
+            .reorder(
+                "Artist/Album",
+                &[path_of("02 - Same.mp3"), path_of("01 - Three.mp3")],
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap();
+        assert_eq!(rewritten[0].new_path, "Artist/Album/01 - Same.mp3");
+        assert_eq!(rewritten[1].new_path, "Artist/Album/02 - Three.mp3");
+        assert_eq!(names_in(&album), ["01 - Same.mp3", "02 - Three.mp3"]);
+
+        // Every track once, and only this album's.
+        let error = library
+            .reorder(
+                "Artist/Album",
+                &[path_of("01 - Same.mp3")],
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidRequest);
+        let error = library
+            .reorder(
+                "Artist/Album",
+                &[
+                    path_of("01 - Same.mp3"),
+                    "Artist/Album/../02 - Three.mp3".to_string(),
+                ],
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidRequest);
+        let error = library.reorder("", &[path_of("01 - Same.mp3")], DEFAULT_TEMPLATE);
+        assert!(error.is_err());
     }
 
     fn sample_mp3() -> Vec<u8> {

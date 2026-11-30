@@ -331,7 +331,7 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
                         .filter(|u| u.starts_with("http"))
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={id}"));
-                    Some(PlaylistEntry {
+                    let mut listed = PlaylistEntry {
                         url,
                         title: text(entry, "title").unwrap_or("Untitled").to_string(),
                         channel: ["channel", "uploader", "creator"]
@@ -339,7 +339,11 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
                             .find_map(|key| text(entry, key))
                             .map(str::to_string),
                         duration_sec: number(entry, "duration").map(|d| d.round().max(0.0) as u64),
-                    })
+                        track: TrackMeta::pending(),
+                    };
+                    // So that the tags can be checked before anything is downloaded.
+                    listed.track = provisional(&listed);
+                    Some(listed)
                 })
                 .collect()
         })
@@ -359,15 +363,20 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
     }
 }
 
-/// Placeholder tags for an item the worker will look up before downloading.
+/// The tags a playlist entry gets from its video's title alone: the title
+/// without its decorations, split at " - " when the left part names the
+/// channel, and the channel as the artist otherwise. YouTube's own channels
+/// for artists are named "Artist - Topic"; that is not part of the name.
 pub fn provisional(entry: &PlaylistEntry) -> TrackMeta {
-    let channel = entry.channel.as_deref().unwrap_or_default();
+    let channel = artist_of_channel(entry.channel.as_deref().unwrap_or_default());
+    let (artist, title) = split_artist_title(&entry.title, &channel)
+        .unwrap_or_else(|| (channel.clone(), clean_title(&entry.title)));
     TrackMeta {
-        title: entry.title.clone(),
+        title,
         artist: if channel.is_empty() {
             TrackMeta::UNKNOWN_ARTIST.to_string()
         } else {
-            channel.to_string()
+            artist
         },
         album: String::new(),
         album_artist: String::new(),
@@ -376,6 +385,16 @@ pub fn provisional(entry: &PlaylistEntry) -> TrackMeta {
         genre: String::new(),
     }
     .normalized()
+}
+
+/// The channel's name as an artist's name.
+fn artist_of_channel(channel: &str) -> String {
+    collapse_ws(
+        channel
+            .trim()
+            .strip_suffix(" - Topic")
+            .unwrap_or(channel.trim()),
+    )
 }
 
 #[cfg(test)]
@@ -600,14 +619,80 @@ mod tests {
         assert_eq!(playlist.entries[0].duration_sec, Some(100));
     }
 
-    #[test]
-    fn provisional_tags_use_the_playlist_entry() {
-        let entry = PlaylistEntry {
+    fn listed(title: &str, channel: Option<&str>) -> PlaylistEntry {
+        PlaylistEntry {
             url: "https://youtu.be/x".into(),
-            title: "Song".into(),
-            channel: None,
+            title: title.into(),
+            channel: channel.map(str::to_string),
             duration_sec: None,
+            track: TrackMeta::pending(),
+        }
+    }
+
+    #[test]
+    fn provisional_tags_come_from_the_title_and_the_channel() {
+        let tags = |title: &str, channel: Option<&str>| {
+            let tags = provisional(&listed(title, channel));
+            (tags.artist.clone(), tags.title.clone())
         };
-        assert_eq!(provisional(&entry).artist, TrackMeta::UNKNOWN_ARTIST);
+        // "Artist - Song" when the channel agrees on the artist, decorations gone.
+        assert_eq!(
+            tags("Alohaii - Here We Go (feat. kyOresu) [MV]", Some("Alohaii")),
+            ("Alohaii".into(), "Here We Go (feat. kyOresu)".into())
+        );
+        assert_eq!(
+            tags(
+                "Alohaii & Miori Celesta - Let Me Dance (Music Video)",
+                Some("Alohaii")
+            ),
+            ("Alohaii & Miori Celesta".into(), "Let Me Dance".into())
+        );
+        // No artist in the title: the channel is the artist.
+        assert_eq!(
+            tags("Let Me Dance (Official Video)", Some("Alohaii")),
+            ("Alohaii".into(), "Let Me Dance".into())
+        );
+        // YouTube's own channel for an artist is "Artist - Topic".
+        assert_eq!(
+            tags(
+                "Rick Astley - Never Gonna Give You Up (Official Video)",
+                Some("Rick Astley - Topic")
+            ),
+            ("Rick Astley".into(), "Never Gonna Give You Up".into())
+        );
+        assert_eq!(
+            tags("Never Gonna Give You Up", Some("Rick Astley - Topic")),
+            ("Rick Astley".into(), "Never Gonna Give You Up".into())
+        );
+        // Nothing to go by.
+        assert_eq!(
+            provisional(&listed("Song", None)).artist,
+            TrackMeta::UNKNOWN_ARTIST
+        );
+        let tags = provisional(&listed("Song", Some("Someone")));
+        assert_eq!(tags.album, "");
+        assert!(tags.track_number.is_none() && tags.year.is_none());
+    }
+
+    #[test]
+    fn a_listed_entry_carries_the_tags_to_check() {
+        let info = json!({
+            "title": "An album",
+            "entries": [
+                { "id": "aaa", "title": "Alohaii - Here We Go (feat. kyOresu) [MV]", "uploader": "Alohaii" }
+            ]
+        });
+        let playlist = playlist_from_info(&info, "https://www.youtube.com/playlist?list=X", 25);
+        assert!(playlist.entries[0].is_tagged());
+        assert_eq!(playlist.entries[0].track.artist, "Alohaii");
+        assert_eq!(
+            playlist.entries[0].track.title,
+            "Here We Go (feat. kyOresu)"
+        );
+        // The video's own title is kept for display.
+        assert_eq!(
+            playlist.entries[0].title,
+            "Alohaii - Here We Go (feat. kyOresu) [MV]"
+        );
     }
 }

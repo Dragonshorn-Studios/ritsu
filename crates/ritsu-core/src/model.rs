@@ -267,6 +267,15 @@ impl Job {
 // Probing
 // ---------------------------------------------------------------------------
 
+/// Tags left to the app: an entry sent without any.
+fn unset_track() -> TrackMeta {
+    TrackMeta {
+        title: String::new(),
+        artist: String::new(),
+        ..TrackMeta::pending()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistEntry {
@@ -274,6 +283,19 @@ pub struct PlaylistEntry {
     pub title: String,
     pub channel: Option<String>,
     pub duration_sec: Option<u64>,
+    /// What Ritsu would tag the track with going by the video's title alone.
+    /// The app fills it in for every entry it lists, so that it can be
+    /// checked before downloading; sent back with a title, the tags are what
+    /// was seen, and the video is not looked up again.
+    #[serde(default = "unset_track")]
+    pub track: TrackMeta,
+}
+
+impl PlaylistEntry {
+    /// `true` when `track` holds tags someone saw and sent back.
+    pub fn is_tagged(&self) -> bool {
+        !self.track.title.trim().is_empty()
+    }
 }
 
 /// A playlist someone asked about.
@@ -555,6 +577,7 @@ mod tests {
             title: "Second".into(),
             channel: None,
             duration_sec: None,
+            track: TrackMeta::pending(),
         }];
         let playlist = PlaylistInfo {
             url: "https://www.youtube.com/playlist?list=OLAK5uy_abc".into(),

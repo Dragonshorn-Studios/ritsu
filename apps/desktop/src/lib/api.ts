@@ -70,6 +70,9 @@ export const api = {
     invoke<number>('library_set_cover', { target, source }),
   libraryEditAlbum: (path: string, patch: AlbumPatch) =>
     invoke<AlbumEdit>('library_edit_album', { path, patch }),
+  /** Numbers an album's tracks in the given order; returns where each file ended up. */
+  libraryReorder: (path: string, order: string[]) =>
+    invoke<Rewritten[]>('library_reorder', { path, order }),
   openFile: (path: string) => invoke<void>('open_file', { path }),
   revealFile: (path: string) => invoke<void>('reveal_file', { path }),
   openLibraryFolder: () => invoke<void>('open_library_folder'),

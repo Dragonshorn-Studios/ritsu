@@ -43,6 +43,18 @@ fn video_id_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The tags a job starts with for a playlist entry, and whether they are
+/// final. An entry sent back with a title in its `track` was seen and
+/// confirmed, so its video is not looked up again; otherwise they are what
+/// the video's title says, to be looked up before downloading.
+fn entry_tags(entry: &PlaylistEntry) -> (TrackMeta, bool) {
+    if entry.is_tagged() {
+        (entry.track.clone(), true)
+    } else {
+        (metadata::provisional(entry), false)
+    }
+}
+
 /// Brings the main window to the front.
 pub type WindowHook = Arc<dyn Fn() + Send + Sync>;
 /// Receives a job that just finished.
@@ -299,6 +311,8 @@ impl Service {
     }
 
     /// Queues the videos of a playlist as individual jobs that share a batch.
+    /// Entries that come with tags were seen by the user and are used as they
+    /// are; for the others the worker works the tags out before downloading.
     pub fn enqueue_playlist(
         &self,
         title: &str,
@@ -309,10 +323,11 @@ impl Service {
             .iter()
             .take(MAX_PLAYLIST_ENTRIES)
             .map(|entry| {
-                let mut job = self.draft(&entry.url, None, source)?;
-                // Flat playlist entries already know their title and channel;
-                // the worker looks up the full tags before downloading.
-                job.track = metadata::provisional(entry);
+                let (track, confirmed) = entry_tags(entry);
+                let mut job = self.draft(&entry.url, confirmed.then_some(&track), source)?;
+                if !confirmed {
+                    job.track = track;
+                }
                 job.title = entry.title.clone();
                 Ok(job)
             })
@@ -572,6 +587,17 @@ impl Service {
         })
     }
 
+    /// Numbers an album's tracks in a new order, 1 onward. Returns where
+    /// each file came from and ended up, in the new order.
+    pub fn library_reorder(&self, folder: &str, order: &[String]) -> Result<Vec<Rewritten>> {
+        let template = self.settings.get().layout_template;
+        let rewritten = self.library()?.reorder(folder, order, &template)?;
+        for entry in &rewritten {
+            self.db.retarget(&entry.old_path, &entry.new_path)?;
+        }
+        Ok(rewritten)
+    }
+
     pub fn library_write_tags(&self, file: &str, meta: &TrackMeta) -> Result<Rewritten> {
         let template = self.settings.get().layout_template;
         let rewritten = self
@@ -704,6 +730,37 @@ mod tests {
             thumbnail: None,
             duration_sec: None,
         }
+    }
+
+    #[test]
+    fn playlist_entries_seen_by_the_user_are_not_looked_up_again() {
+        let mut entry = PlaylistEntry {
+            url: "https://youtu.be/abc".into(),
+            title: "Alohaii - Here We Go [MV]".into(),
+            channel: Some("Alohaii".into()),
+            duration_sec: None,
+            track: TrackMeta::pending(),
+        };
+        // Without tags (or with none worth the name): what the title says, and a lookup before downloading.
+        entry.track.title.clear();
+        let (tags, confirmed) = entry_tags(&entry);
+        assert!(!confirmed);
+        assert_eq!(tags.title, "Here We Go");
+        assert_eq!(tags.artist, "Alohaii");
+
+        // With tags: exactly those, final.
+        entry.track = TrackMeta {
+            title: "Here We Go (feat. kyOresu)".into(),
+            artist: "Alohaii, Kyoresu".into(),
+            album: "Virtual Paradise".into(),
+            album_artist: "Alohaii".into(),
+            track_number: Some(1),
+            year: Some(2023),
+            genre: String::new(),
+        };
+        let (tags, confirmed) = entry_tags(&entry);
+        assert!(confirmed);
+        assert_eq!(tags, entry.track);
     }
 
     #[test]

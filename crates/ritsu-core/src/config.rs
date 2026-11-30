@@ -147,10 +147,25 @@ impl ConfigStore {
             },
             Err(_) => None,
         };
-        Ok(Self {
+        // Albums are filed under their own artist now. A layout left at the
+        // earlier default follows, so that the next album lands whole in one
+        // folder; a layout of the user's own is theirs to change.
+        let mut moved = false;
+        let loaded = loaded.map(|mut settings| {
+            if settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE {
+                settings.layout_template = library::DEFAULT_TEMPLATE.to_string();
+                moved = true;
+            }
+            settings
+        });
+        let store = Self {
             path: paths.config_file(),
             settings: Mutex::new(loaded.unwrap_or_default()),
-        })
+        };
+        if moved {
+            store.update(store.get())?;
+        }
+        Ok(store)
     }
 
     pub fn get(&self) -> Settings {
@@ -219,6 +234,42 @@ mod tests {
         assert!(validate(&bad_layout).is_err());
 
         assert!(validate(&Settings::default()).is_ok());
+    }
+
+    #[test]
+    fn a_layout_left_at_the_earlier_default_moves_to_the_new_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().to_path_buf(),
+            local: dir.path().join("local"),
+        };
+        let write = |template: &str| {
+            let settings = Settings {
+                layout_template: template.into(),
+                ..Settings::default()
+            };
+            fs::write(
+                paths.config_file(),
+                serde_json::to_string(&settings).unwrap(),
+            )
+            .unwrap();
+        };
+
+        write(library::LEGACY_DEFAULT_TEMPLATE);
+        let store = ConfigStore::load(&paths).unwrap();
+        assert_eq!(store.get().layout_template, library::DEFAULT_TEMPLATE);
+        // Written back at once, so that Settings shows it too.
+        let on_disk: Settings =
+            serde_json::from_str(&fs::read_to_string(paths.config_file()).unwrap()).unwrap();
+        assert_eq!(on_disk.layout_template, library::DEFAULT_TEMPLATE);
+
+        // A layout of the user's own is not touched.
+        let own = "{artist}/[{year}] {album}/{track} - {title}";
+        write(own);
+        assert_eq!(
+            ConfigStore::load(&paths).unwrap().get().layout_template,
+            own
+        );
     }
 
     #[test]
