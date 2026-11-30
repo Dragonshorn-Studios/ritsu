@@ -27,6 +27,7 @@ import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
   describeJob,
   isActive,
+  playlistChoice,
   playlistSummary,
   trackLabel,
   type EnqueueItem,
@@ -41,7 +42,6 @@ import { classifyLink, looksLikeLink, pageKey } from '../shared/youtube';
 import {
   after,
   againOf,
-  beside,
   downloadsOf,
   editOf,
   openPage,
@@ -573,7 +573,7 @@ function BesidePlaylist({
   onDownload: () => void;
 }) {
   const styles = useStyles();
-  const choice = beside(playlist);
+  const choice = playlistChoice(playlist);
   return (
     <div className={styles.playlist}>
       <div className={styles.grow}>
@@ -614,7 +614,7 @@ function FormView({
   const styles = useStyles();
   const playlist = state.probe.playlist;
   // With an album beside it, the one video is the second choice.
-  const choice = beside(playlist);
+  const choice = playlistChoice(playlist);
   return (
     <>
       <div className={styles.body}>

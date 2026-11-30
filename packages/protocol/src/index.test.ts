@@ -10,6 +10,7 @@ import {
   nativeEventSchema,
   nativeRequestSchema,
   nativeResponseSchema,
+  playlistChoice,
   playlistSummary,
   pongSchema,
   probeResultSchema,
@@ -95,6 +96,29 @@ describe('fixtures decode on the TypeScript side', () => {
     expect(playlistSummary({ ...playlist, count: 625, truncated: true })).toBe(
       '625 videos; only the first 2 are on offer, each tagged from its own metadata.',
     );
+  });
+
+  it('offers the playlist beside a video, with the video as the main choice unless it is an album', () => {
+    const mix = fixture('probe-playlist.json') as PlaylistInfo;
+    expect(playlistChoice(mix)).toEqual({
+      album: false,
+      whole: 'Download playlist (2)',
+      video: 'Download MP3',
+      primary: 'video',
+    });
+    const album: PlaylistInfo = {
+      ...mix,
+      url: 'https://www.youtube.com/playlist?list=OLAK5uy_kGs7M2gVjUJtpQZncZvMUoAtgTCej_WYU',
+    };
+    expect(playlistChoice(album)).toEqual({
+      album: true,
+      whole: 'Download album (2)',
+      video: 'Just this video',
+      primary: 'playlist',
+    });
+    // A video alone offers no playlist.
+    expect(playlistChoice(null)).toBeNull();
+    expect(playlistChoice(undefined)).toBeNull();
   });
 
   it('jobs events', () => {

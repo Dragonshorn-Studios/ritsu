@@ -5,7 +5,6 @@ import { trackMetaSchema, type Job, type PlaylistInfo, type ProbeResult } from '
 import {
   after,
   againOf,
-  beside,
   downloadsOf,
   editOf,
   openPage,
@@ -305,51 +304,20 @@ describe('after', () => {
   });
 });
 
-describe('a video with a playlist beside it', () => {
-  const entries = [
-    { url: 'https://www.youtube.com/watch?v=aaa', title: 'First', channel: null, durationSec: 100 },
-    { url: 'https://www.youtube.com/watch?v=bbb', title: 'Second', channel: null, durationSec: null },
-  ];
-  const mix: PlaylistInfo = {
-    url: 'https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ',
-    title: 'Mix - Rick Astley',
-    count: 25,
-    truncated: true,
-    entries,
-  };
-
-  it('offers both for any playlist, the video as the main choice', () => {
-    expect(beside(mix)).toEqual({
-      album: false,
-      whole: 'Download playlist (2)',
-      video: 'Download MP3',
-      primary: 'video',
-    });
-  });
-
-  it('makes the album the main choice, which is what such a link shares', () => {
-    const album: PlaylistInfo = {
-      ...mix,
-      url: 'https://www.youtube.com/playlist?list=OLAK5uy_kGs7M2gVjUJtpQZncZvMUoAtgTCej_WYU',
-      title: 'Virtual Paradise',
-      count: 2,
-      truncated: false,
-    };
-    expect(beside(album)).toEqual({
-      album: true,
-      whole: 'Download album (2)',
-      video: 'Just this video',
-      primary: 'playlist',
-    });
-  });
-
-  it('offers nothing beside a video alone', () => {
-    expect(beside(null)).toBeNull();
-    expect(beside(undefined)).toBeNull();
-  });
-
+describe('downloading a whole playlist', () => {
   it('asks for each entry to be tagged from its own metadata', () => {
-    expect(playlistItems(mix)).toEqual([
+    const entries: PlaylistInfo['entries'] = [
+      { url: 'https://www.youtube.com/watch?v=aaa', title: 'First', channel: null, durationSec: 100 },
+      { url: 'https://www.youtube.com/watch?v=bbb', title: 'Second', channel: null, durationSec: null },
+    ];
+    const playlist: PlaylistInfo = {
+      url: 'https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ',
+      title: 'Mix - Rick Astley',
+      count: 25,
+      truncated: true,
+      entries,
+    };
+    expect(playlistItems(playlist)).toEqual([
       { url: entries[0]!.url, track: null, title: 'First', durationSec: 100 },
       { url: entries[1]!.url, track: null, title: 'Second', durationSec: null },
     ]);

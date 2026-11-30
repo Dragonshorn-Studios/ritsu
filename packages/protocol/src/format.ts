@@ -30,6 +30,38 @@ export function playlistSummary(playlist: PlaylistInfo): string {
   return `${count}, each tagged from its own metadata.`;
 }
 
+/** How a video offers the playlist its link named beside it. */
+export type PlaylistChoice = {
+  album: boolean;
+  /** The text of the button that downloads the whole playlist. */
+  whole: string;
+  /** The text of the button that downloads the video alone. */
+  video: string;
+  /** Which of the two is the main button. */
+  primary: 'playlist' | 'video';
+};
+
+/**
+ * The choice a link to a video inside a playlist gives: the video, or the
+ * whole playlist. For an album, which is what such a link usually shares,
+ * the whole is the main button and the one video the other way round. For
+ * any other list, such as the "up next" mix YouTube adds to links by
+ * itself, the video stays the main button. Nothing for a video alone.
+ */
+export function playlistChoice(playlist: PlaylistInfo | null | undefined): PlaylistChoice | null {
+  if (!playlist) {
+    return null;
+  }
+  const album = isAlbumPlaylist(playlist);
+  const count = playlist.entries.length;
+  return {
+    album,
+    whole: album ? `Download album (${count})` : `Download playlist (${count})`,
+    video: album ? 'Just this video' : 'Download MP3',
+    primary: album ? 'playlist' : 'video',
+  };
+}
+
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) {
     return `${bytes} B`;

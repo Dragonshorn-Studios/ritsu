@@ -13,7 +13,7 @@ import {
 import { ArrowDownload20Regular, MusicNote220Regular } from '@fluentui/react-icons';
 import {
   formatDuration,
-  isAlbumPlaylist,
+  playlistChoice,
   playlistSummary,
   type PlaylistEntry,
   type ProbeResult,
@@ -79,8 +79,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   // A link to a video inside a playlist offers both; for an album, which is
   // what such a link usually shares, the whole is the main choice.
   const playlist = result?.kind === 'track' ? result.playlist : undefined;
-  const album = isAlbumPlaylist(playlist);
-  const noun = album ? 'album' : 'playlist';
+  const choice = playlistChoice(playlist);
 
   const addPlaylist = async (title: string, entries: PlaylistEntry[]) => {
     const jobs = await api.enqueuePlaylist(title, entries);
@@ -157,18 +156,18 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
                     <MusicNote220Regular />
                     <div className={common.grow}>
                       <div>
-                        {album ? 'From the album' : 'From the playlist'}{' '}
+                        {choice?.album ? 'From the album' : 'From the playlist'}{' '}
                         <span className={styles.videoTitle}>{result.playlist.title}</span>
                       </div>
                       <div className={common.muted}>{playlistSummary(result.playlist)}</div>
                     </div>
                     <Button
-                      appearance={album ? 'primary' : 'secondary'}
+                      appearance={choice?.primary === 'playlist' ? 'primary' : 'secondary'}
                       icon={<ArrowDownload20Regular />}
                       disabled={busy}
                       onClick={() => void submit('playlist')}
                     >
-                      Download {noun} ({result.playlist.entries.length})
+                      {choice?.whole}
                     </Button>
                   </div>
                 )}
@@ -204,16 +203,14 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             </DialogTrigger>
             <Button
               // With an album beside it, the one video is the second choice.
-              appearance={album ? 'secondary' : 'primary'}
+              appearance={choice?.primary === 'playlist' ? 'secondary' : 'primary'}
               icon={busy ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
               disabled={invalid}
               onClick={() => void submit('video')}
             >
               {result?.kind === 'playlist'
                 ? `Download all ${result.entries.length}`
-                : album
-                  ? 'Just this video'
-                  : 'Download'}
+                : (choice?.video ?? 'Download')}
             </Button>
           </DialogActions>
         </DialogBody>

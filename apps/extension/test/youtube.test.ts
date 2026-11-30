@@ -87,7 +87,17 @@ describe('pageKey', () => {
     const expected = 'video:dQw4w9WgXcQ';
     expect(pageKey('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s')).toBe(expected);
     expect(pageKey('https://youtu.be/dQw4w9WgXcQ')).toBe(expected);
-    expect(pageKey('https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123')).toBe(expected);
+  });
+
+  it('keeps a video with a playlist beside it apart from the video alone', () => {
+    // The app reads the playlist too, so the answer is another one; the kept
+    // answer for the video alone must not hide the album, nor the other way round.
+    expect(pageKey('https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=OLAK5uy_abc')).toBe(
+      'video:dQw4w9WgXcQ+list:OLAK5uy_abc',
+    );
+    expect(pageKey('https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=OLAK5uy_def')).toBe(
+      'video:dQw4w9WgXcQ+list:OLAK5uy_def',
+    );
   });
 
   it('names a playlist by its list, and anything else by its address', () => {

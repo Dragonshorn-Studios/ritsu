@@ -89,12 +89,19 @@ export function videoId(raw: string): string | null {
  * The key a page's answers are kept under. The kind of page decides what the
  * app is asked, so it decides the key: a playlist through its id, however
  * else its link is spelled, and a video through its id, or by its address
- * when the link carries none.
+ * when the link carries none. A video's answer depends on whether its link
+ * named a playlist besides it, so that is part of the key too: the same
+ * video with and without a list is not the same question.
  */
 export function pageKey(link: string): string {
+  const url = parse(link);
+  const list = url?.searchParams.get('list');
   if (classifyLink(link) === 'playlist') {
-    return `playlist:${parse(link)?.searchParams.get('list') ?? ''}`;
+    return `playlist:${list ?? ''}`;
   }
   const id = videoId(link);
-  return id ? `video:${id}` : `link:${link.trim()}`;
+  if (!id) {
+    return `link:${link.trim()}`;
+  }
+  return list ? `video:${id}+list:${list}` : `video:${id}`;
 }
