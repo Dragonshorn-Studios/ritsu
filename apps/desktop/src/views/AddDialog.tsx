@@ -1,4 +1,6 @@
 import {
+  Button,
+  Checkbox,
   Dialog,
   DialogActions,
   DialogBody,
@@ -6,20 +8,34 @@ import {
   DialogSurface,
   DialogTitle,
   DialogTrigger,
+  Field,
+  Input,
   Spinner,
-  Button,
   makeStyles,
+  mergeClasses,
 } from '@fluentui/react-components';
-import { ArrowDownload20Regular, MusicNote220Regular } from '@fluentui/react-icons';
 import {
+  ArrowDownload20Regular,
+  MusicNote220Regular,
+  ReOrderDotsVertical20Regular,
+} from '@fluentui/react-icons';
+import {
+  batchFor,
+  countOf,
   formatDuration,
+  incompleteTrack,
+  isAlbumPlaylist,
   playlistChoice,
   playlistSummary,
+  withBatch,
+  type BatchTags,
   type PlaylistEntry,
+  type PlaylistInfo,
   type ProbeResult,
   type TrackMeta,
 } from '@ritsu/protocol';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import type { ChangeEvent, Dispatch, SetStateAction } from 'react';
 
 import { api } from '../lib/api';
 import { renderLayout } from '../lib/layout';
@@ -27,8 +43,10 @@ import { useRitsu } from '../lib/ritsu';
 import { useCommonStyles } from '../components/styles';
 import { isTrackMetaValid, TrackForm } from '../components/TrackForm';
 
+type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
+
 const useStyles = makeStyles({
-  track: { display: 'flex', gap: '12px', alignItems: 'center', minWidth: '0' },
+  video: { display: 'flex', gap: '12px', alignItems: 'center', minWidth: '0' },
   thumb: {
     width: '96px',
     height: '54px',
@@ -38,6 +56,7 @@ const useStyles = makeStyles({
     backgroundColor: 'var(--card)',
   },
   videoTitle: { fontWeight: 600, overflowWrap: 'anywhere' },
+  // A playlist the video's link named, offered beside the video.
   playlist: {
     display: 'flex',
     gap: '12px',
@@ -47,14 +66,31 @@ const useStyles = makeStyles({
     borderRadius: '4px',
     backgroundColor: 'var(--layer)',
   },
-  entries: {
-    maxHeight: '280px',
+  // What every track of a playlist gets.
+  batch: { display: 'grid', gridTemplateColumns: '3fr 1fr', columnGap: '12px', rowGap: '8px' },
+  tracks: {
+    maxHeight: '340px',
     overflowY: 'auto',
     borderRadius: '4px',
     backgroundColor: 'var(--layer)',
-    padding: '8px 12px',
+    padding: '4px 8px',
   },
-  entry: { display: 'flex', gap: '12px', padding: '4px 0', minHeight: '24px' },
+  row: {
+    display: 'grid',
+    gridTemplateColumns: '20px 22px 3fr 2fr',
+    columnGap: '8px',
+    rowGap: '2px',
+    alignItems: 'center',
+    padding: '6px 4px',
+    borderTop: '1px solid rgba(128, 128, 128, 0.18)',
+  },
+  // The row a dragged track is over, and the row being dragged.
+  dropHere: { boxShadow: '0 -2px 0 0 var(--brand)' },
+  lifted: { opacity: 0.45 },
+  handle: { display: 'flex', cursor: 'grab', color: 'var(--text-secondary)' },
+  number: { textAlign: 'right' },
+  // The file the track becomes, under its inputs.
+  file: { gridColumn: '3 / -1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
 });
 
 interface AddDialogProps {
@@ -63,60 +99,22 @@ interface AddDialogProps {
   onClose: () => void;
 }
 
-/** Asks for the tags of a looked-up video, or confirms a whole playlist. */
+/**
+ * Asks for the tags of a looked-up video, or lets a playlist's tracks be
+ * checked before they are downloaded. A link to a video inside an album
+ * opens on the album, which is what such a link shares; the one video stays
+ * a click away.
+ */
 export function AddDialog({ result, onClose }: AddDialogProps) {
-  const styles = useStyles();
-  const common = useCommonStyles();
-  const { settings, notify, report } = useRitsu();
-  const [meta, setMeta] = useState<TrackMeta | null>(null);
+  const playlist =
+    result?.kind === 'playlist' ? result : result?.kind === 'track' ? (result.playlist ?? null) : null;
+  const video = result?.kind === 'track' ? result : null;
+  const [reviewing, setReviewing] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setMeta(result?.kind === 'track' ? result.track : null);
+    setReviewing(playlist !== null && (video === null || isAlbumPlaylist(playlist)));
   }, [result]);
-
-  const target = meta ? renderLayout(settings.layoutTemplate, meta) : '';
-  // A link to a video inside a playlist offers both; for an album, which is
-  // what such a link usually shares, the whole is the main choice.
-  const playlist = result?.kind === 'track' ? result.playlist : undefined;
-  const choice = playlistChoice(playlist);
-
-  const addPlaylist = async (title: string, entries: PlaylistEntry[]) => {
-    const jobs = await api.enqueuePlaylist(title, entries);
-    notify(`Added ${jobs.length} tracks from "${title}"`, 'success');
-  };
-
-  const submit = async (what: 'video' | 'playlist') => {
-    if (!result) {
-      return;
-    }
-    setBusy(true);
-    try {
-      if (what === 'video' && result.kind === 'track' && meta) {
-        await api.enqueue([
-          {
-            url: result.url,
-            track: meta,
-            title: result.title,
-            thumbnail: result.thumbnail,
-            durationSec: result.durationSec,
-          },
-        ]);
-        notify(`Added "${meta.title}" to the queue`, 'success');
-      } else if (result.kind === 'playlist') {
-        await addPlaylist(result.title, result.entries);
-      } else if (result.kind === 'track' && result.playlist) {
-        await addPlaylist(result.playlist.title, result.playlist.entries);
-      }
-      onClose();
-    } catch (error) {
-      report(error);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const invalid = result?.kind === 'track' && (!meta || !isTrackMetaValid(meta));
 
   return (
     <Dialog
@@ -128,93 +126,337 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
       }}
     >
       <DialogSurface>
-        <DialogBody>
-          <DialogTitle>
-            {result?.kind === 'playlist' ? 'Download playlist' : 'Download MP3'}
-          </DialogTitle>
-          <DialogContent className={common.column}>
-            {result?.kind === 'track' && meta && (
-              <>
-                <div className={styles.track}>
-                  {result.thumbnail ? (
-                    <img src={result.thumbnail} alt="" className={styles.thumb} />
-                  ) : (
-                    <div className={styles.thumb} />
-                  )}
-                  <div className={common.grow}>
-                    <div className={styles.videoTitle}>{result.title}</div>
-                    <div className={common.muted}>
-                      {[result.channel, formatDuration(result.durationSec)]
-                        .filter(Boolean)
-                        .join('  ·  ')}
-                    </div>
-                  </div>
-                </div>
-                {result.playlist && (
-                  // The link named a playlist besides the video: both can be had.
-                  <div className={styles.playlist}>
-                    <MusicNote220Regular />
-                    <div className={common.grow}>
-                      <div>
-                        {choice?.album ? 'From the album' : 'From the playlist'}{' '}
-                        <span className={styles.videoTitle}>{result.playlist.title}</span>
-                      </div>
-                      <div className={common.muted}>{playlistSummary(result.playlist)}</div>
-                    </div>
-                    <Button
-                      appearance={choice?.primary === 'playlist' ? 'primary' : 'secondary'}
-                      icon={<ArrowDownload20Regular />}
-                      disabled={busy}
-                      onClick={() => void submit('playlist')}
-                    >
-                      {choice?.whole}
-                    </Button>
-                  </div>
-                )}
-                <TrackForm value={meta} onChange={setMeta} disabled={busy} />
-                <div className={common.muted}>
-                  Saves to{' '}
-                  <span className={common.monospace}>{target || '(nothing to save yet)'}</span>
-                </div>
-              </>
-            )}
-            {result?.kind === 'playlist' && (
-              <>
-                <div className={common.muted}>
-                  {playlistSummary(result)} You can edit the tags afterwards in the Library.
-                </div>
-                <div className={styles.entries}>
-                  {result.entries.map((entry, index) => (
-                    <div key={`${entry.url}-${index}`} className={styles.entry}>
-                      <span className={common.muted}>{index + 1}</span>
-                      <span className={common.grow}>{entry.title}</span>
-                      <span className={common.muted}>{formatDuration(entry.durationSec)}</span>
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </DialogContent>
-          <DialogActions>
-            <DialogTrigger disableButtonEnhancement>
-              <Button appearance="secondary" disabled={busy}>
-                Cancel
-              </Button>
-            </DialogTrigger>
-            <Button
-              // With an album beside it, the one video is the second choice.
-              appearance={choice?.primary === 'playlist' ? 'secondary' : 'primary'}
-              icon={busy ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
-              disabled={invalid}
-              onClick={() => void submit('video')}
-            >
-              {result?.kind === 'playlist'
-                ? `Download all ${result.entries.length}`
-                : (choice?.video ?? 'Download')}
-            </Button>
-          </DialogActions>
-        </DialogBody>
+        {reviewing && playlist ? (
+          <PlaylistReview
+            // Started afresh for every link.
+            key={playlist.url}
+            playlist={playlist}
+            busy={busy}
+            setBusy={setBusy}
+            onClose={onClose}
+            onJustThisVideo={video ? () => setReviewing(false) : null}
+          />
+        ) : video ? (
+          <VideoForm
+            video={video}
+            playlist={playlist}
+            busy={busy}
+            setBusy={setBusy}
+            onClose={onClose}
+            onReview={() => setReviewing(true)}
+          />
+        ) : null}
       </DialogSurface>
     </Dialog>
+  );
+}
+
+interface FormProps {
+  busy: boolean;
+  setBusy: Dispatch<SetStateAction<boolean>>;
+  onClose: () => void;
+}
+
+/** The tags of one video to check before downloading. */
+function VideoForm({
+  video,
+  playlist,
+  busy,
+  setBusy,
+  onClose,
+  onReview,
+}: FormProps & {
+  video: TrackProbe;
+  /** The playlist the link named besides the video, when it named one. */
+  playlist: PlaylistInfo | null;
+  onReview: () => void;
+}) {
+  const styles = useStyles();
+  const common = useCommonStyles();
+  const { settings, notify, report } = useRitsu();
+  const [meta, setMeta] = useState<TrackMeta>(video.track);
+
+  const target = renderLayout(settings.layoutTemplate, meta);
+  const choice = playlistChoice(playlist);
+
+  const submit = async () => {
+    setBusy(true);
+    try {
+      await api.enqueue([
+        {
+          url: video.url,
+          track: meta,
+          title: video.title,
+          thumbnail: video.thumbnail,
+          durationSec: video.durationSec,
+        },
+      ]);
+      notify(`Added "${meta.title}" to the queue`, 'success');
+      onClose();
+    } catch (error) {
+      report(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <DialogBody>
+      <DialogTitle>Download MP3</DialogTitle>
+      <DialogContent className={common.column}>
+        <div className={styles.video}>
+          {video.thumbnail ? (
+            <img src={video.thumbnail} alt="" className={styles.thumb} />
+          ) : (
+            <div className={styles.thumb} />
+          )}
+          <div className={common.grow}>
+            <div className={styles.videoTitle}>{video.title}</div>
+            <div className={common.muted}>
+              {[video.channel, formatDuration(video.durationSec)].filter(Boolean).join('  ·  ')}
+            </div>
+          </div>
+        </div>
+        {playlist && (
+          // The link named a playlist besides the video: both can be had.
+          <div className={styles.playlist}>
+            <MusicNote220Regular />
+            <div className={common.grow}>
+              <div>
+                {choice?.album ? 'From the album' : 'From the playlist'}{' '}
+                <span className={styles.videoTitle}>{playlist.title}</span>
+              </div>
+              <div className={common.muted}>{playlistSummary(playlist)}</div>
+            </div>
+            <Button
+              appearance={choice?.primary === 'playlist' ? 'primary' : 'secondary'}
+              icon={<ArrowDownload20Regular />}
+              disabled={busy}
+              onClick={onReview}
+            >
+              {choice?.whole}
+            </Button>
+          </div>
+        )}
+        <TrackForm value={meta} onChange={setMeta} disabled={busy} />
+        <div className={common.muted}>
+          Saves to <span className={common.monospace}>{target || '(nothing to save yet)'}</span>
+        </div>
+      </DialogContent>
+      <DialogActions>
+        <DialogTrigger disableButtonEnhancement>
+          <Button appearance="secondary" disabled={busy}>
+            Cancel
+          </Button>
+        </DialogTrigger>
+        <Button
+          // With an album beside it, the one video is the second choice.
+          appearance={choice?.primary === 'playlist' ? 'secondary' : 'primary'}
+          icon={busy ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
+          disabled={!isTrackMetaValid(meta)}
+          onClick={() => void submit()}
+        >
+          {choice?.video ?? 'Download'}
+        </Button>
+      </DialogActions>
+    </DialogBody>
+  );
+}
+
+/** A playlist's tracks and the tags they will be downloaded with, to check and change. */
+function PlaylistReview({
+  playlist,
+  busy,
+  setBusy,
+  onClose,
+  onJustThisVideo,
+}: FormProps & {
+  playlist: PlaylistInfo;
+  /** Offered when the link named a video besides the playlist. */
+  onJustThisVideo: (() => void) | null;
+}) {
+  const styles = useStyles();
+  const common = useCommonStyles();
+  const { settings, notify, report } = useRitsu();
+  const album = isAlbumPlaylist(playlist);
+  const [tracks, setTracks] = useState<PlaylistEntry[]>(playlist.entries);
+  const [batch, setBatch] = useState<BatchTags>(() => batchFor(playlist));
+  const [dragging, setDragging] = useState<number | null>(null);
+  const [over, setOver] = useState<number | null>(null);
+
+  const final = useMemo(() => withBatch(tracks, batch), [tracks, batch]);
+  const incomplete = incompleteTrack(tracks);
+  // The file each track becomes, by the folder layout.
+  const fileOf = (index: number) =>
+    renderLayout(settings.layoutTemplate, final[index]!.track).split('/').pop() ?? '';
+
+  const text = (field: 'album' | 'albumArtist' | 'genre') =>
+    (_event: ChangeEvent<HTMLInputElement>, data: { value: string }) =>
+      setBatch((current) => ({ ...current, [field]: data.value }));
+  const setTrack = (index: number, patch: Partial<TrackMeta>) =>
+    setTracks((current) =>
+      current.map((entry, at) => (at === index ? { ...entry, track: { ...entry.track, ...patch } } : entry)),
+    );
+  const move = (from: number, to: number) =>
+    setTracks((current) => {
+      const next = [...current];
+      const [moved] = next.splice(from, 1);
+      if (moved) {
+        next.splice(to, 0, moved);
+      }
+      return next;
+    });
+
+  const submit = async () => {
+    setBusy(true);
+    try {
+      const jobs = await api.enqueuePlaylist(playlist.title, final);
+      notify(`Added ${jobs.length} tracks from "${playlist.title}"`, 'success');
+      onClose();
+    } catch (error) {
+      report(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <DialogBody>
+      <DialogTitle>{album ? 'Download album' : 'Download playlist'}</DialogTitle>
+      <DialogContent className={common.column}>
+        <div className={common.grow}>
+          <div className={styles.videoTitle}>{playlist.title}</div>
+          <div className={common.muted}>{playlistSummary(playlist)}</div>
+        </div>
+        <div className={common.muted}>
+          The tags are worked out from each video's title, and the tracks are downloaded with what
+          you see here. Change what is wrong, and drag a track by its handle to put them in order.
+        </div>
+        <div className={styles.batch}>
+          <Field size="small" label="Album">
+            <Input size="small" value={batch.album} onChange={text('album')} disabled={busy} />
+          </Field>
+          <Field size="small" label="Year">
+            <Input
+              size="small"
+              type="number"
+              min={0}
+              max={9999}
+              value={batch.year === null ? '' : String(batch.year)}
+              onChange={(_, data) => setBatch((current) => ({ ...current, year: countOf(data.value) }))}
+              disabled={busy}
+            />
+          </Field>
+          <Field size="small" label="Album artist">
+            <Input
+              size="small"
+              value={batch.albumArtist}
+              onChange={text('albumArtist')}
+              disabled={busy}
+            />
+          </Field>
+          <Field size="small" label="Genre">
+            <Input size="small" value={batch.genre} onChange={text('genre')} disabled={busy} />
+          </Field>
+        </div>
+        <Checkbox
+          label="Number the tracks in order"
+          checked={batch.numbered}
+          disabled={busy}
+          onChange={(_, data) => setBatch((current) => ({ ...current, numbered: data.checked === true }))}
+        />
+        <div className={styles.tracks}>
+          {tracks.map((entry, index) => {
+            const track = final[index]!.track;
+            return (
+              <div
+                key={`${entry.url}#${index}`}
+                className={mergeClasses(styles.row, over === index && styles.dropHere, dragging === index && styles.lifted)}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = 'move';
+                  setOver(index);
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  if (dragging !== null && dragging !== index) {
+                    move(dragging, index);
+                  }
+                  setDragging(null);
+                  setOver(null);
+                }}
+              >
+                <span
+                  className={styles.handle}
+                  title="Drag to put the tracks in order"
+                  draggable={!busy}
+                  onDragStart={(event) => {
+                    setDragging(index);
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData('text/plain', String(index));
+                  }}
+                  onDragEnd={() => {
+                    setDragging(null);
+                    setOver(null);
+                  }}
+                >
+                  <ReOrderDotsVertical20Regular />
+                </span>
+                <span className={mergeClasses(common.muted, styles.number)}>
+                  {batch.numbered ? index + 1 : ''}
+                </span>
+                <Field
+                  size="small"
+                  validationState={track.title.trim() ? 'none' : 'error'}
+                >
+                  <Input
+                    size="small"
+                    aria-label={`Title of track ${index + 1}`}
+                    value={track.title}
+                    disabled={busy}
+                    onChange={(_, data) => setTrack(index, { title: data.value })}
+                  />
+                </Field>
+                <Field
+                  size="small"
+                  validationState={track.artist.trim() ? 'none' : 'error'}
+                >
+                  <Input
+                    size="small"
+                    aria-label={`Artist of track ${index + 1}`}
+                    value={track.artist}
+                    disabled={busy}
+                    onChange={(_, data) => setTrack(index, { artist: data.value })}
+                  />
+                </Field>
+                <span className={mergeClasses(common.muted, styles.file)} title={fileOf(index)}>
+                  {fileOf(index)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </DialogContent>
+      <DialogActions>
+        <DialogTrigger disableButtonEnhancement>
+          <Button appearance="secondary" disabled={busy}>
+            Cancel
+          </Button>
+        </DialogTrigger>
+        {onJustThisVideo && (
+          <Button appearance="secondary" disabled={busy} onClick={onJustThisVideo}>
+            Just this video
+          </Button>
+        )}
+        <Button
+          appearance="primary"
+          icon={busy ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
+          disabled={incomplete !== null}
+          onClick={() => void submit()}
+        >
+          Download all {tracks.length}
+        </Button>
+      </DialogActions>
+    </DialogBody>
   );
 }
