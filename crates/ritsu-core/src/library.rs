@@ -581,6 +581,35 @@ impl Library {
     pub fn scan(&self) -> Result<LibraryTree> {
         fs::create_dir_all(&self.root)?;
         let root = self.root.to_string_lossy().to_string();
+        // An interrupted reordering leaves its parked files behind; the walk
+        // below skips hidden names, so they go back first. The rename is to
+        // a free form of the embedded original name, and one that cannot be
+        // restored is left (and stays hidden) rather than overwriting
+        // anything.
+        for entry in WalkDir::new(&self.root)
+            .min_depth(1)
+            .max_depth(4)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+        {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some((index, original)) = name
+                .strip_prefix(".ritsu-")
+                .and_then(|rest| rest.split_once('.'))
+            else {
+                continue;
+            };
+            if index.trim().is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let back = entry
+                .path()
+                .parent()
+                .map(|parent| parent.join(unique_path(&parent.join(original))))
+                .unwrap_or_else(|| entry.path().to_path_buf());
+            let _ = move_file(entry.path(), &back);
+        }
 
         let mut unsorted: Vec<TrackRef> = Vec::new();
         // Lower-cased folder name -> (display name, albums).
