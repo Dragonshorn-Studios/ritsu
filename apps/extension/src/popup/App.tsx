@@ -27,6 +27,7 @@ import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
   countOf,
   describeJob,
+  entryTrack,
   trackLabel,
   incompleteTrack,
   isActive,
@@ -36,6 +37,7 @@ import {
   type BatchTags,
   type EnqueueItem,
   type Job,
+  type PlaylistEntry,
   type PlaylistInfo,
   type TrackMeta,
 } from '@ritsu/protocol';
@@ -526,8 +528,8 @@ export function App() {
                         ...current,
                         probe: {
                           ...current.probe,
-                          entries: current.probe.entries.map((entry, at) =>
-                            at === index ? { ...entry, track: { ...entry.track, ...patch } } : entry,
+                          entries: current.probe.entries.map((entry, at): PlaylistEntry =>
+                            at === index ? { ...entry, track: { ...entryTrack(entry), ...patch } } : entry,
                           ),
                         },
                       }
@@ -798,14 +800,16 @@ function PlaylistReview({ state, onTrack, onBatch }: {
                   size="small"
                   aria-label={`Title of track ${index + 1}`}
                   value={track.title}
-                  disabled={download !== undefined && !isActive(download.status)}
+                  // The app is already carrying this track, so an edit here would be lost; one that failed or was cancelled can be corrected before it is queued again.
+                  disabled={download !== undefined && isActive(download.status)}
                   onChange={(_, data) => onTrack(index, { title: data.value })}
                 />
                 <Input
                   size="small"
                   aria-label={`Artist of track ${index + 1}`}
                   value={track.artist}
-                  disabled={download !== undefined && !isActive(download.status)}
+                  // The app is already carrying this track, so an edit here would be lost; one that failed or was cancelled can be corrected before it is queued again.
+                  disabled={download !== undefined && isActive(download.status)}
                   onChange={(_, data) => onTrack(index, { artist: data.value })}
                 />
               </div>

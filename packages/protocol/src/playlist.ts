@@ -4,7 +4,28 @@
  * with. Shared by the app's dialog and the extension's popup.
  */
 import { isAlbumPlaylist } from './format';
-import type { PlaylistEntry, PlaylistInfo } from './index';
+import type { PlaylistEntry, PlaylistInfo, TrackMeta } from './index';
+
+/** The tags a track starts with when the app said nothing about it. */
+export const UNTAGGED_TRACK: TrackMeta = {
+  title: '',
+  artist: '',
+  album: '',
+  albumArtist: '',
+  trackNumber: null,
+  year: null,
+  genre: '',
+};
+
+/** A track's tags, when the app said something about it. */
+export function entryTrack(entry: PlaylistEntry): TrackMeta {
+  return entry.track ?? UNTAGGED_TRACK;
+}
+
+/** An entry whose tags are set, ready to be checked and sent back. */
+export function normalizeEntry(entry: PlaylistEntry): PlaylistEntry {
+  return { ...entry, track: entryTrack(entry) };
+}
 
 /** What every track of a batch is given on top of its own title and artist. */
 export interface BatchTags {
@@ -44,12 +65,17 @@ export function batchFor(playlist: PlaylistInfo): BatchTags {
   };
 }
 
+/** An entry whose tags are set: what a review shows and sends. */
+export interface ReviewEntry extends PlaylistEntry {
+  track: TrackMeta;
+}
+
 /** The tracks as they are downloaded: their own title and artist, and what the batch shares. */
-export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): PlaylistEntry[] {
-  return entries.map((entry, index) => ({
+export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): ReviewEntry[] {
+  return entries.map((entry, index): ReviewEntry => ({
     ...entry,
     track: {
-      ...entry.track,
+      ...entryTrack(entry),
       album: batch.album.trim(),
       albumArtist: batch.albumArtist.trim(),
       year: batch.year,
@@ -61,7 +87,7 @@ export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): 
 
 /** The first track whose title or artist is missing, if any: a track needs both. */
 export function incompleteTrack(entries: readonly PlaylistEntry[]): PlaylistEntry | null {
-  return entries.find((entry) => !entry.track.title.trim() || !entry.track.artist.trim()) ?? null;
+  return entries.find((entry) => !entryTrack(entry).title.trim() || !entryTrack(entry).artist.trim()) ?? null;
 }
 
 /** A track number or a year from what was typed, or `null` for nothing or nonsense. No more than four digits. */

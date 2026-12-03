@@ -7,8 +7,11 @@ import {
   againOf,
   downloadsOf,
   editOf,
+  justVideo,
   openPage,
   playlistItems,
+  reviewItems,
+  reviewOf,
   settledView,
   singleAlbum,
   tagsOf,
@@ -323,6 +326,88 @@ describe('downloading a whole playlist', () => {
     expect(playlistItems(playlist)).toEqual([
       { url: entries[0]!.url, track: null, title: 'First', durationSec: 100 },
       { url: entries[1]!.url, track: null, title: 'Second', durationSec: null },
+    ]);
+  });
+});
+
+describe('a video inside an album opens on the album', () => {
+  const album: PlaylistInfo = {
+    url: 'https://www.youtube.com/playlist?list=OLAK5uy_abc',
+    title: 'Virtual Paradise',
+    count: 1,
+    truncated: false,
+    entries: [{ url: watch, title: 'Here We Go', channel: null, durationSec: null, track: untagged }],
+  };
+  const withAlbum = (): TrackProbe => ({ ...track(), playlist: album });
+
+  it('opens on the album, with the video a click away', async () => {
+    const { source, asked } = fake({ probe: withAlbum() });
+    const steps = await show(watch, source);
+    expect(steps).toEqual([
+      { step: 'looking' },
+      {
+        step: 'playlist',
+        probe: expect.objectContaining({ kind: 'playlist', title: 'Virtual Paradise' }),
+        known: [],
+        video: withAlbum(),
+      },
+    ]);
+    expect(asked).toEqual([`kept ${watch}`, `history ${watch}`, `probe ${watch}`, `history ${watch}`]);
+  });
+
+  it('is the view a kept answer opens on, too', () => {
+    const state: PageState = after({ step: 'kept', probe: withAlbum() }, { kind: 'paste' });
+    expect(state.kind).toBe('playlist');
+    if (state.kind === 'playlist') {
+      expect(state.video).toEqual(withAlbum());
+      expect(state.batch.album).toBe('Virtual Paradise');
+    }
+  });
+});
+
+describe('justVideo and reviewItems', () => {
+  const album: PlaylistInfo = {
+    url: 'https://www.youtube.com/playlist?list=OLAK5uy_abc',
+    title: 'Virtual Paradise',
+    count: 1,
+    truncated: false,
+    entries: [{ url: watch, title: 'Here We Go', channel: null, durationSec: null, track: untagged }],
+  };
+
+  it('opens a form that goes back to the album', () => {
+    const review = reviewOf(album, [], { ...track(), playlist: album });
+    const form = justVideo(review);
+    expect(form).not.toBeNull();
+    if (form) {
+      expect(form.kind).toBe('form');
+      expect(form.back).toBe(review);
+    }
+    // An album opened on its own has no video to fall back to.
+    expect(justVideo(reviewOf(album, []))).toBeNull();
+  });
+
+  it('sends exactly what was reviewed', () => {
+    const review = reviewOf(album, []);
+    review.batch.album = 'Virtual Paradise';
+    review.batch.albumArtist = 'Alohaii';
+    review.batch.year = 2023;
+    const first = review.probe.entries[0]!;
+    first.track = { ...untagged, title: 'Here We Go', artist: 'Alohaii, Kyoresu' };
+    expect(reviewItems(review)).toEqual([
+      {
+        url: watch,
+        track: {
+          title: 'Here We Go',
+          artist: 'Alohaii, Kyoresu',
+          album: 'Virtual Paradise',
+          albumArtist: 'Alohaii',
+          trackNumber: 1,
+          year: 2023,
+          genre: '',
+        },
+        title: 'Here We Go',
+        durationSec: null,
+      },
     ]);
   });
 });

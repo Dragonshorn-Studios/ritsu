@@ -90,9 +90,10 @@ export const playlistEntrySchema = z.object({
    * What Ritsu would tag the track with going by the video's title alone.
    * The app fills it in for every entry it lists, so that the tags can be
    * checked before anything is downloaded; sent back, they are what gets
-   * downloaded with, and the video is not looked up again.
+   * downloaded with, and the video is not looked up again. Read as absent
+   * from an app that predates it.
    */
-  track: trackMetaSchema,
+  track: trackMetaSchema.nullish(),
 });
 export type PlaylistEntry = z.infer<typeof playlistEntrySchema>;
 

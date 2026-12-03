@@ -979,7 +979,11 @@ impl Library {
             ));
         }
 
-        // The numbers go into the tags first.
+        // The numbers go into the tags first — every file read and checked
+        // before any of them is written, so that a file whose tags cannot be
+        // renamed stops the lot before anything has changed. The file is
+        // named in the error; the album view shows such a file by its name,
+        // so the title can be filled in and the order tried again.
         let mut metas = Vec::with_capacity(tracks.len());
         for (index, path) in tracks.iter().enumerate() {
             let file_name = file_name_of(path);
@@ -992,28 +996,47 @@ impl Library {
                 });
             meta.track_number = Some(index as u32 + 1);
             let meta = meta.for_disk();
-            meta.validate()?;
-            crate::tags::write(path, &meta, None)?;
+            if let Err(error) = meta.validate() {
+                return Err(Error::invalid_request(format!(
+                    "\"{file_name}\" cannot be put in order: {}",
+                    error.message
+                )));
+            }
             metas.push(meta);
+        }
+        for (path, meta) in tracks.iter().zip(&metas) {
+            crate::tags::write(path, meta, None)?;
         }
 
         // Then the files. A number's name may still be taken by the track
         // that is giving it up, so every file that moves is parked under a
         // name of its own first; the library leaves names starting with a
-        // dot alone.
+        // dot alone. The album is put in order, not moved: whatever the
+        // layout renders for a single track, it stays in this folder —
+        // otherwise a mere renumbering would scatter an album whose tracks
+        // carry differing artists.
         let parked_at = |index: usize, path: &Path| {
             folder.join(format!(".ritsu-{index}.{}", file_name_of(path)))
         };
         let mut parked = Vec::with_capacity(tracks.len());
         for (index, (path, meta)) in tracks.iter().zip(&metas).enumerate() {
-            let wanted = self.place_of(path, meta, template)?;
+            let wanted = self.place_of(&folder, path, meta, template)?;
             if same_path(&wanted, path) {
                 parked.push((path.clone(), wanted));
                 continue;
             }
             let parked_path = parked_at(index, path);
-            move_file(path, &parked_path)?;
-            parked.push((parked_path, wanted));
+            if let Err(error) = move_file(path, &parked_path) {
+                // Everything parked so far goes back, so that no track is
+                // left under a hidden name the library would not show.
+                for (from, original) in &parked {
+                    let _ = move_file(from, original);
+                }
+                return Err(Error::internal(format!(
+                    "The tracks could not be put in order: {error}"
+                )));
+            }
+            parked.push((parked_path, wanted.clone()));
         }
 
         let mut rewritten = Vec::with_capacity(parked.len());
@@ -1040,20 +1063,31 @@ impl Library {
         Ok(rewritten)
     }
 
-    /// Where the layout puts a file with these tags, next to where it is now
-    /// if nothing in its name changes.
-    fn place_of(&self, path: &Path, meta: &TrackMeta, template: &str) -> Result<PathBuf> {
+    /// Where a renumbered file belongs: its folder, with the name the layout
+    /// renders for it. The folder the album lives in does not follow the
+    /// layout here — putting an album in order must not move it.
+    fn place_of(
+        &self,
+        folder: &Path,
+        path: &Path,
+        meta: &TrackMeta,
+        template: &str,
+    ) -> Result<PathBuf> {
         let extension = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("mp3")
             .to_ascii_lowercase();
-        let relative = with_file_extension(
+        let rendered = with_file_extension(
             render_template(template, meta)
                 .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?,
             &extension,
         );
-        Ok(self.root.join(relative))
+        let name = rendered
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        Ok(folder.join(name))
     }
 }
 
@@ -1708,6 +1742,41 @@ mod tests {
         assert_eq!(error.code, crate::error::ErrorCode::InvalidRequest);
         let error = library.reorder("", &[path_of("01 - Same.mp3")], DEFAULT_TEMPLATE);
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn putting_a_multi_artist_album_in_order_keeps_it_in_its_folder() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        let write = |name: &str, title: &str, artist: &str| {
+            let path = root.join(format!("Alohaii/Album/{name}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, sample_mp3()).unwrap();
+            let mut tags = meta();
+            tags.title = title.into();
+            tags.artist = artist.into();
+            tags.album_artist = "Alohaii".into();
+            crate::tags::write(&path, &tags, None).unwrap();
+        };
+        write("01 - First.mp3", "First", "Alohaii");
+        write("02 - Second.mp3", "Second", "Alohaii, Kyoresu");
+
+        let rewritten = library
+            .reorder(
+                "Alohaii/Album",
+                &[
+                    "Alohaii/Album/02 - Second.mp3".into(),
+                    "Alohaii/Album/01 - First.mp3".into(),
+                ],
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap();
+        // Both stay in the album's folder, whoever sings them: a renumbering
+        // is not a refiling.
+        assert_eq!(rewritten[0].new_path, "Alohaii/Album/01 - Second.mp3");
+        assert_eq!(rewritten[1].new_path, "Alohaii/Album/02 - First.mp3");
+        assert!(root.join("Alohaii/Album/01 - Second.mp3").is_file());
     }
 
     fn sample_mp3() -> Vec<u8> {

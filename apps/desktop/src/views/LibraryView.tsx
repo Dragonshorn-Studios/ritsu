@@ -142,6 +142,8 @@ const useStyles = makeStyles({
   // A track being dragged into a new place in its album.
   handle: { display: 'flex', flexShrink: 0, cursor: 'grab', color: 'var(--text-secondary)' },
   dropHere: { boxShadow: '0 -2px 0 0 var(--brand)' },
+  // Dragged downward, the track lands below the row it is over.
+  dropBelow: { boxShadow: '0 2px 0 0 var(--brand)' },
   lifted: { opacity: 0.45 },
   trackCover: {
     display: 'flex',
@@ -592,6 +594,7 @@ function TrackList({
             className={mergeClasses(
               common.item,
               over === index && styles.dropHere,
+              over === index && dragging !== null && dragging < index && styles.dropBelow,
               dragging === index && styles.lifted,
             )}
             onDragOver={(event) => {

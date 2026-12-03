@@ -592,9 +592,13 @@ impl Service {
     pub fn library_reorder(&self, folder: &str, order: &[String]) -> Result<Vec<Rewritten>> {
         let template = self.settings.get().layout_template;
         let rewritten = self.library()?.reorder(folder, order, &template)?;
-        for entry in &rewritten {
-            self.db.retarget(&entry.old_path, &entry.new_path)?;
-        }
+        // Renames can trade places, so the history is moved in one pass.
+        self.db.retarget_all(
+            &rewritten
+                .iter()
+                .map(|entry| (entry.old_path.clone(), entry.new_path.clone()))
+                .collect::<Vec<_>>(),
+        )?;
         Ok(rewritten)
     }
 
@@ -730,6 +734,49 @@ mod tests {
             thumbnail: None,
             duration_sec: None,
         }
+    }
+
+    #[test]
+    fn a_confirmed_playlist_entry_is_persisted_final() {
+        let service = service();
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        // The queue checks its engine before it takes an entry; the test's
+        // stand-in files are never run, as nothing reaches downloading here.
+        let engine = service.paths().engine_dir();
+        fs::create_dir_all(engine.join("ffmpeg")).unwrap();
+        fs::write(engine.join("yt-dlp.exe"), b"").unwrap();
+        fs::write(engine.join("ffmpeg").join("ffmpeg.exe"), b"").unwrap();
+
+        let mut entry = PlaylistEntry {
+            url: "https://youtu.be/abc".into(),
+            title: "Alohaii - Here We Go [MV]".into(),
+            channel: Some("Alohaii".into()),
+            duration_sec: Some(189),
+            track: TrackMeta::pending(),
+        };
+        entry.track = TrackMeta {
+            title: "Here We Go (feat. kyOresu)".into(),
+            artist: "Alohaii, Kyoresu".into(),
+            album: "Virtual Paradise".into(),
+            album_artist: "Alohaii".into(),
+            track_number: Some(1),
+            year: Some(2023),
+            genre: String::new(),
+        };
+        let jobs = service
+            .enqueue_playlist("Virtual Paradise", &[entry], JobSource::App)
+            .unwrap();
+        let job = jobs.first().unwrap();
+        // Exactly what was reviewed, and no lookup that would overwrite it.
+        assert!(!job.probe_pending);
+        assert_eq!(job.track.title, "Here We Go (feat. kyOresu)");
+        assert_eq!(job.track.album_artist, "Alohaii");
+        assert_eq!(job.track.track_number, Some(1));
     }
 
     #[test]

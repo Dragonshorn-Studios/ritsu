@@ -149,12 +149,13 @@ impl ConfigStore {
         };
         // Albums are filed under their own artist now. A layout left at the
         // earlier default follows, so that the next album lands whole in one
-        // folder; a layout of the user's own is theirs to change.
-        let mut moved = false;
+        // folder; a layout of the user's own is theirs to change. The write
+        // is a nicety, not a condition: if it cannot be had right now (the
+        // file is locked, the disk is full), the app starts anyway with the
+        // layout migrated in memory, and the file follows on a later save.
         let loaded = loaded.map(|mut settings| {
             if settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE {
                 settings.layout_template = library::DEFAULT_TEMPLATE.to_string();
-                moved = true;
             }
             settings
         });
@@ -162,8 +163,8 @@ impl ConfigStore {
             path: paths.config_file(),
             settings: Mutex::new(loaded.unwrap_or_default()),
         };
-        if moved {
-            store.update(store.get())?;
+        if store.get().layout_template == library::DEFAULT_TEMPLATE {
+            let _ = store.update(store.get());
         }
         Ok(store)
     }

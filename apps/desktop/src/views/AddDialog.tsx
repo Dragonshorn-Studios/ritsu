@@ -22,9 +22,11 @@ import {
 import {
   batchFor,
   countOf,
+  entryTrack,
   formatDuration,
   incompleteTrack,
   isAlbumPlaylist,
+  normalizeEntry,
   playlistChoice,
   playlistSummary,
   withBatch,
@@ -86,6 +88,8 @@ const useStyles = makeStyles({
   },
   // The row a dragged track is over, and the row being dragged.
   dropHere: { boxShadow: '0 -2px 0 0 var(--brand)' },
+  // Dragged downward, the track lands below the row it is over.
+  dropBelow: { boxShadow: '0 2px 0 0 var(--brand)' },
   lifted: { opacity: 0.45 },
   handle: { display: 'flex', cursor: 'grab', color: 'var(--text-secondary)' },
   number: { textAlign: 'right' },
@@ -99,6 +103,15 @@ interface AddDialogProps {
   onClose: () => void;
 }
 
+/** What the review shows before its suggestions have been worked out. */
+const FALLBACK_BATCH: BatchTags = {
+  album: '',
+  albumArtist: '',
+  year: null,
+  genre: '',
+  numbered: true,
+};
+
 /**
  * Asks for the tags of a looked-up video, or lets a playlist's tracks be
  * checked before they are downloaded. A link to a video inside an album
@@ -111,9 +124,19 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   const video = result?.kind === 'track' ? result : null;
   const [reviewing, setReviewing] = useState(false);
   const [busy, setBusy] = useState(false);
+  // What the review shows, kept here rather than in it: "Just this video"
+  // and back must not throw away what was typed.
+  const [tracks, setTracks] = useState<PlaylistEntry[]>([]);
+  const [batch, setBatch] = useState<BatchTags>(FALLBACK_BATCH);
 
   useEffect(() => {
     setReviewing(playlist !== null && (video === null || isAlbumPlaylist(playlist)));
+    if (playlist) {
+      setTracks(playlist.entries.map(normalizeEntry));
+      setBatch(batchFor(playlist));
+    }
+    // A new link starts a new review; an old one keeps its edits.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [result]);
 
   return (
@@ -126,11 +149,13 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
       }}
     >
       <DialogSurface>
-        {reviewing && playlist ? (
+        {reviewing && playlist && batch ? (
           <PlaylistReview
-            // Started afresh for every link.
-            key={playlist.url}
             playlist={playlist}
+            tracks={tracks}
+            batch={batch}
+            setTracks={setTracks}
+            setBatch={setBatch}
             busy={busy}
             setBusy={setBusy}
             onClose={onClose}
@@ -266,12 +291,20 @@ function VideoForm({
 /** A playlist's tracks and the tags they will be downloaded with, to check and change. */
 function PlaylistReview({
   playlist,
+  tracks,
+  batch,
+  setTracks,
+  setBatch,
   busy,
   setBusy,
   onClose,
   onJustThisVideo,
 }: FormProps & {
   playlist: PlaylistInfo;
+  tracks: PlaylistEntry[];
+  batch: BatchTags;
+  setTracks: Dispatch<SetStateAction<PlaylistEntry[]>>;
+  setBatch: Dispatch<SetStateAction<BatchTags>>;
   /** Offered when the link named a video besides the playlist. */
   onJustThisVideo: (() => void) | null;
 }) {
@@ -279,8 +312,6 @@ function PlaylistReview({
   const common = useCommonStyles();
   const { settings, notify, report } = useRitsu();
   const album = isAlbumPlaylist(playlist);
-  const [tracks, setTracks] = useState<PlaylistEntry[]>(playlist.entries);
-  const [batch, setBatch] = useState<BatchTags>(() => batchFor(playlist));
   const [dragging, setDragging] = useState<number | null>(null);
   const [over, setOver] = useState<number | null>(null);
 
@@ -295,7 +326,7 @@ function PlaylistReview({
       setBatch((current) => ({ ...current, [field]: data.value }));
   const setTrack = (index: number, patch: Partial<TrackMeta>) =>
     setTracks((current) =>
-      current.map((entry, at) => (at === index ? { ...entry, track: { ...entry.track, ...patch } } : entry)),
+      current.map((entry, at) => (at === index ? { ...entry, track: { ...entryTrack(entry), ...patch } } : entry)),
     );
   const move = (from: number, to: number) =>
     setTracks((current) => {
@@ -371,7 +402,12 @@ function PlaylistReview({
             return (
               <div
                 key={`${entry.url}#${index}`}
-                className={mergeClasses(styles.row, over === index && styles.dropHere, dragging === index && styles.lifted)}
+                className={mergeClasses(
+                  styles.row,
+                  over === index && styles.dropHere,
+                  over === index && dragging !== null && dragging < index && styles.dropBelow,
+                  dragging === index && styles.lifted,
+                )}
                 onDragOver={(event) => {
                   event.preventDefault();
                   event.dataTransfer.dropEffect = 'move';
