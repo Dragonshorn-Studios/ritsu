@@ -551,9 +551,11 @@ impl Library {
             .and_then(|e| e.to_str())
             .unwrap_or("mp3")
             .to_ascii_lowercase();
-        let relative = render_template(template, &meta)
-            .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?
-            .with_extension(extension);
+        let relative = with_file_extension(
+            render_template(template, &meta)
+                .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?,
+            &extension,
+        );
         let target = unique_path(&self.root.join(&relative));
         move_file(staged_file, &target)?;
         let _ = fs::remove_dir_all(self.staging_dir(job_id));
@@ -913,8 +915,10 @@ impl Library {
             .unwrap_or("mp3")
             .to_ascii_lowercase();
         let relative = render_template(template, &meta)
-            .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?
-            .with_extension(extension);
+            .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?;
+        let mut named = relative.into_os_string();
+        named.push(format!(".{extension}"));
+        let relative = PathBuf::from(named);
         let wanted = self.root.join(&relative);
         let target = if same_path(&wanted, &path) {
             path.clone()
@@ -1044,11 +1048,23 @@ impl Library {
             .and_then(|e| e.to_str())
             .unwrap_or("mp3")
             .to_ascii_lowercase();
-        let relative = render_template(template, meta)
-            .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?
-            .with_extension(extension);
+        let relative = with_file_extension(
+            render_template(template, meta)
+                .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?,
+            &extension,
+        );
         Ok(self.root.join(relative))
     }
+}
+
+/// Puts the extension after the whole rendered name. `Path::with_extension`
+/// would replace everything from the last dot of the name, and a title such
+/// as "Here We Go (feat. kyOresu)" or "Mr. Brightside" has one that is not
+/// an extension at all.
+fn with_file_extension(rendered: PathBuf, extension: &str) -> PathBuf {
+    let mut named = rendered.into_os_string();
+    named.push(format!(".{extension}"));
+    PathBuf::from(named)
 }
 
 /// The file's name, as text.
@@ -1195,6 +1211,29 @@ mod tests {
         assert_eq!(
             render_template("{artist}/[{year}] {album}/{track}. {title}", &m).unwrap(),
             PathBuf::from("Artist/[1994] Album/01. Song")
+        );
+    }
+
+    #[test]
+    fn a_title_with_a_dot_keeps_its_whole_name() {
+        let m = meta();
+        let named = |title: &str, extension: &str| {
+            let mut meta = m.clone();
+            meta.title = title.into();
+            with_file_extension(render_template(DEFAULT_TEMPLATE, &meta).unwrap(), extension)
+        };
+        assert_eq!(
+            named("Here We Go (feat. kyOresu)", "mp3"),
+            PathBuf::from("Artist/Album/01 - Here We Go (feat. kyOresu).mp3")
+        );
+        assert_eq!(
+            named("Mr. Brightside", "mp3"),
+            PathBuf::from("Artist/Album/01 - Mr. Brightside.mp3")
+        );
+        // The extension the file already had is kept as it is.
+        assert_eq!(
+            named("Song", "MP3"),
+            PathBuf::from("Artist/Album/01 - Song.MP3")
         );
     }
 
