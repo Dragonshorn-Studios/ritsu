@@ -27,7 +27,7 @@ export function playlistSummary(playlist: PlaylistInfo): string {
   const count = playlist.truncated
     ? `${playlist.count} videos; only the first ${playlist.entries.length} are on offer`
     : `${playlist.count} videos`;
-  return `${count}, each tagged from its own metadata.`;
+  return `${count}, ready to check before anything is downloaded.`;
 }
 
 /** How a video offers the playlist its link named beside it. */

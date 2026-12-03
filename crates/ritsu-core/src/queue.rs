@@ -31,6 +31,9 @@ struct Worker {
     db: Arc<Db>,
     settings: Arc<ConfigStore>,
     engine: Arc<EngineManager>,
+    /// Held while a download is filed into the library, so that a
+    /// reordering cannot rename files around it.
+    library_write_lock: Arc<Mutex<()>>,
     sink: OnceLock<EventSink>,
     /// Cancellation flags for the job being worked on.
     running: Mutex<HashMap<i64, CancelToken>>,
@@ -139,6 +142,9 @@ impl Worker {
         job.set_status(JobStatus::Tagging);
         self.save(job)?;
         let cover = output.cover.as_deref().map(fs::read).transpose()?;
+        // The file is about to land in the library: hold the same lock the
+        // reordering holds, so the folder stays still while it does.
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let file_path = library.finalize(
             job.id,
             &output.file,
@@ -222,8 +228,13 @@ pub struct Queue {
 
 impl Queue {
     /// Starts the worker thread.
-    pub fn start(db: Arc<Db>, settings: Arc<ConfigStore>, engine: Arc<EngineManager>) -> Self {
-        Self::build(db, settings, engine, true)
+    pub fn start(
+        db: Arc<Db>,
+        settings: Arc<ConfigStore>,
+        engine: Arc<EngineManager>,
+        library_write_lock: Arc<Mutex<()>>,
+    ) -> Self {
+        Self::build(db, settings, engine, library_write_lock, true)
     }
 
     /// The same queue with no worker thread, so nothing is ever processed.
@@ -233,20 +244,23 @@ impl Queue {
         db: Arc<Db>,
         settings: Arc<ConfigStore>,
         engine: Arc<EngineManager>,
+        library_write_lock: Arc<Mutex<()>>,
     ) -> Self {
-        Self::build(db, settings, engine, false)
+        Self::build(db, settings, engine, library_write_lock, false)
     }
 
     fn build(
         db: Arc<Db>,
         settings: Arc<ConfigStore>,
         engine: Arc<EngineManager>,
+        library_write_lock: Arc<Mutex<()>>,
         run: bool,
     ) -> Self {
         let worker = Arc::new(Worker {
             db,
             settings,
             engine,
+            library_write_lock,
             sink: OnceLock::new(),
             running: Mutex::new(HashMap::new()),
             current: AtomicI64::new(0),

@@ -111,8 +111,8 @@ Titles lose their decorations, such as "(Official Video)", "[Cover]",
 stays: "(Live at Wembley)", "(Acoustic)", "(Karaoke)".
 
 Finished files land in the music folder according to the layout in Settings,
-by default `{artist}/{album}/{track} - {title}`. Tracks without an album go
-straight under the artist.
+by default `{album_artist}/{album}/{track} - {title}`. Tracks without an
+album go straight under the artist.
 
 ### The queue
 

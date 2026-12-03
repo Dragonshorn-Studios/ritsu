@@ -588,7 +588,9 @@ impl Library {
         // anything.
         for entry in WalkDir::new(&self.root)
             .min_depth(1)
-            .max_depth(4)
+            // A layout may be six folders deep; the walk for leftovers goes
+            // deep enough to reach any of them.
+            .max_depth(8)
             .follow_links(false)
             .into_iter()
             .filter_map(|entry| entry.ok())
@@ -601,6 +603,11 @@ impl Library {
                 continue;
             };
             if index.trim().is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if !is_audio_file(&entry.path().with_file_name(original)) {
+                // Not one of ours (a foreign ".ritsu-notes.txt"), or its
+                // original name is not an audio file's.
                 continue;
             }
             let back = entry
@@ -1137,10 +1144,16 @@ impl Library {
                 // swallowed: the user then has a hidden file to look at
                 // rather than a quietly wrong library.
                 let mut unrestored = 0;
-                for ((from, _, original), meta) in parked.iter().zip(&original_metas) {
-                    if move_file(from, original).is_err()
-                        || crate::tags::write(original, meta, None).is_err()
-                    {
+                for (from, _, original) in parked.iter() {
+                    if move_file(from, original).is_err() {
+                        unrestored += 1;
+                    }
+                }
+                // Every track's tags go back too — including the tracks that
+                // were never parked, whose numbers were rewritten with all
+                // the others.
+                for (path, meta) in tracks.iter().zip(&original_metas) {
+                    if crate::tags::write(path, meta, None).is_err() {
                         unrestored += 1;
                     }
                 }
@@ -1167,12 +1180,20 @@ impl Library {
                     // new number in the tags; the files that did move keep
                     // their new place, and the history follows them there —
                     // which is why this file is reported below, not lost.
+                    // If even that move cannot be had, the file stays parked
+                    // (hidden), and the failure is counted so the reorder is
+                    // reported either way.
                     let side_spot = unique_path(&original);
-                    move_file(&where_it_is, &side_spot)?;
+                    let moved = move_file(&where_it_is, &side_spot);
+                    let final_spot = if moved.is_ok() {
+                        side_spot
+                    } else {
+                        unique_path(&where_it_is)
+                    };
                     misplaced.push(Rewritten {
                         old_path: self.relative_string(&original)?,
-                        new_path: self.relative_string(&side_spot)?,
-                        file_name: file_name_of(&side_spot),
+                        new_path: self.relative_string(&final_spot)?,
+                        file_name: file_name_of(&final_spot),
                     });
                     failed_renames += 1;
                     log::warn!("a track could not be renamed: {error}");
@@ -1523,6 +1544,30 @@ mod tests {
         assert_eq!(title_from_file_name("1) Song.mp3"), "Song");
         assert_eq!(title_from_file_name("1999.mp3"), "1999");
         assert_eq!(title_from_file_name("Song.mp3"), "Song");
+    }
+
+    #[test]
+    fn scan_heals_the_leftovers_of_an_interrupted_reorder() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let album = root.join("Artist/Album");
+        fs::create_dir_all(&album).unwrap();
+        fs::write(album.join("01 - One.mp3"), sample_mp3()).unwrap();
+        // Parked by a reorder that was interrupted, six folders deep or one.
+        let parked = album.join(".ritsu-1.02 - Two.mp3");
+        fs::write(&parked, sample_mp3()).unwrap();
+
+        let tree = library_at(root).scan().unwrap();
+        // The leftover is back at its original name, and listed.
+        assert!(!parked.exists());
+        assert_eq!(tree.artists.len(), 1);
+        assert_eq!(tree.artists[0].albums[0].tracks.len(), 2);
+
+        // A foreign hidden file is left alone.
+        fs::write(album.join(".ritsu-notes.txt"), b"notes").unwrap();
+        let tree = library_at(root).scan().unwrap();
+        assert!(album.join(".ritsu-notes.txt").exists());
+        assert_eq!(tree.artists[0].albums[0].tracks.len(), 2);
     }
 
     #[test]

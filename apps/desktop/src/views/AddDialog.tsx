@@ -129,6 +129,16 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   const [tracks, setTracks] = useState<PlaylistEntry[]>([]);
   const [batch, setBatch] = useState<BatchTags>(FALLBACK_BATCH);
   const [meta, setMeta] = useState<TrackMeta | null>(null);
+  // The tracks the app is already carrying: their rows are locked, since
+  // an edit there would be lost.
+  const [activeUrls, setActiveUrls] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    api
+      .listJobs('active', 200)
+      .then((jobs) => setActiveUrls(new Set(jobs.map((job) => job.url))))
+      .catch(() => undefined);
+  }, [result]);
 
   useEffect(() => {
     setReviewing(playlist !== null && (video === null || isAlbumPlaylist(playlist)));
@@ -164,6 +174,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             setBusy={setBusy}
             onClose={onClose}
             onJustThisVideo={video ? () => setReviewing(false) : null}
+            activeUrls={activeUrls}
           />
         ) : video && meta ? (
           <VideoForm
@@ -309,12 +320,15 @@ function PlaylistReview({
   setBusy,
   onClose,
   onJustThisVideo,
+  activeUrls,
 }: FormProps & {
   playlist: PlaylistInfo;
   tracks: PlaylistEntry[];
   batch: BatchTags;
   setTracks: Dispatch<SetStateAction<PlaylistEntry[]>>;
   setBatch: Dispatch<SetStateAction<BatchTags>>;
+  /** The tracks the app is already carrying; their rows are locked. */
+  activeUrls: Set<string>;
   /** Offered when the link named a video besides the playlist. */
   onJustThisVideo: (() => void) | null;
 }) {
@@ -459,7 +473,7 @@ function PlaylistReview({
                     size="small"
                     aria-label={`Title of track ${index + 1}`}
                     value={track.title}
-                    disabled={busy}
+                    disabled={busy || activeUrls.has(entry.url)}
                     onChange={(_, data) => setTrack(index, { title: data.value })}
                   />
                 </Field>
@@ -471,7 +485,7 @@ function PlaylistReview({
                     size="small"
                     aria-label={`Artist of track ${index + 1}`}
                     value={track.artist}
-                    disabled={busy}
+                    disabled={busy || activeUrls.has(entry.url)}
                     onChange={(_, data) => setTrack(index, { artist: data.value })}
                   />
                 </Field>

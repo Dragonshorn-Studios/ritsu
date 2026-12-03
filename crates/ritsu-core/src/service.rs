@@ -115,9 +115,10 @@ pub struct Service {
     hooks: Mutex<Hooks>,
     version: Mutex<String>,
     /// Serializes the library mutations that rename files (reordering,
-    /// retagging, album edits, covers): they assume the folder stays still
-    /// while they run, which a drag racing a drag would break.
-    library_write_lock: Mutex<()>,
+    /// retagging, album edits, covers, a download being filed): they assume
+    /// the folder stays still while they run, which a drag racing a drag or
+    /// racing a download would break. Shared with the queue worker.
+    library_write_lock: Arc<Mutex<()>>,
 }
 
 fn display(path: &Path) -> String {
@@ -145,12 +146,23 @@ impl Service {
         let settings = Arc::new(ConfigStore::load(&paths)?);
         let db = Arc::new(Db::open(&paths.db_file())?);
         let engine = Arc::new(EngineManager::new(paths.clone()));
-        let queue = if start_worker {
-            Queue::start(Arc::clone(&db), Arc::clone(&settings), Arc::clone(&engine))
-        } else {
-            Queue::dormant(Arc::clone(&db), Arc::clone(&settings), Arc::clone(&engine))
-        };
         let (events, _) = broadcast::channel(512);
+        let library_write_lock = Arc::new(Mutex::new(()));
+        let queue = if start_worker {
+            Queue::start(
+                Arc::clone(&db),
+                Arc::clone(&settings),
+                Arc::clone(&engine),
+                Arc::clone(&library_write_lock),
+            )
+        } else {
+            Queue::dormant(
+                Arc::clone(&db),
+                Arc::clone(&settings),
+                Arc::clone(&engine),
+                Arc::clone(&library_write_lock),
+            )
+        };
         let service = Arc::new(Self {
             paths,
             settings,
@@ -161,7 +173,7 @@ impl Service {
             adapter: Mutex::new(None),
             hooks: Mutex::new(Hooks::default()),
             version: Mutex::new(VERSION.clone()),
-            library_write_lock: Mutex::new(()),
+            library_write_lock,
         });
         if !start_worker {
             return Ok(service);
@@ -468,6 +480,7 @@ impl Service {
     }
 
     pub fn remove(&self, id: i64, delete_file: bool) -> Result<()> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let job = self.job(id)?;
         if job.status.is_active() {
             return Err(Error::invalid_request(

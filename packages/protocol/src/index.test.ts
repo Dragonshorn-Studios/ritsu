@@ -107,9 +107,9 @@ describe('fixtures decode on the TypeScript side', () => {
 
   it('says when only the first videos of a long playlist are on offer', () => {
     const playlist = fixture('probe-playlist.json') as PlaylistInfo;
-    expect(playlistSummary(playlist)).toBe('2 videos, each tagged from its own metadata.');
+    expect(playlistSummary(playlist)).toBe('2 videos, ready to check before anything is downloaded.');
     expect(playlistSummary({ ...playlist, count: 625, truncated: true })).toBe(
-      '625 videos; only the first 2 are on offer, each tagged from its own metadata.',
+      '625 videos; only the first 2 are on offer, ready to check before anything is downloaded.',
     );
   });
 
