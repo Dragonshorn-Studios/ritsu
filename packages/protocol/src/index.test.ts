@@ -11,6 +11,7 @@ import {
   nativeRequestSchema,
   nativeResponseSchema,
   playlistChoice,
+  playlistEntrySchema,
   playlistSummary,
   pongSchema,
   probeResultSchema,
@@ -63,6 +64,20 @@ describe('fixtures decode on the TypeScript side', () => {
   it('probe results', () => {
     expect(probeResultSchema.safeParse(fixture('probe-track.json')).success).toBe(true);
     expect(probeResultSchema.safeParse(fixture('probe-playlist.json')).success).toBe(true);
+  });
+
+  it('a playlist entry without tags reads as an older app wrote it', () => {
+    const playlist = fixture('probe-playlist.json') as { entries: Array<Record<string, unknown>> };
+    const [withTags, without] = playlist.entries;
+    // The fixture's entries carry tags (a current app's answer)...
+    expect(playlistEntrySchema.safeParse(withTags).success).toBe(true);
+    // ...and an entry without them (an older app's answer) reads too, with the tags simply absent.
+    const parsed = playlistEntrySchema.safeParse({ ...without, track: undefined });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.track).toBeUndefined();
+    }
+    expect(playlistEntrySchema.safeParse({ ...without, track: null }).success).toBe(true);
   });
 
   it('a video carries the playlist its link named, beside it and whole', () => {

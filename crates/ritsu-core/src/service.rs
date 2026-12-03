@@ -588,18 +588,30 @@ impl Service {
     }
 
     /// Numbers an album's tracks in a new order, 1 onward. Returns where
-    /// each file came from and ended up, in the new order.
+    /// each file came from and ended up, in the new order. A rename that
+    /// cannot be done is reported, but the history of the ones that moved
+    /// still follows them.
     pub fn library_reorder(&self, folder: &str, order: &[String]) -> Result<Vec<Rewritten>> {
         let template = self.settings.get().layout_template;
-        let rewritten = self.library()?.reorder(folder, order, &template)?;
-        // Renames can trade places, so the history is moved in one pass.
+        let outcome = self.library()?.reorder(folder, order, &template)?;
+        // Renames can trade places, so the history is moved in one pass —
+        // before the failure is reported, so that it stays consistent with
+        // the files that did move.
         self.db.retarget_all(
-            &rewritten
+            &outcome
+                .rewritten
                 .iter()
                 .map(|entry| (entry.old_path.clone(), entry.new_path.clone()))
                 .collect::<Vec<_>>(),
         )?;
-        Ok(rewritten)
+        if outcome.failed_renames > 0 {
+            return Err(Error::internal(format!(
+                "The tracks were renumbered, but {} file(s) could not be renamed; \
+                 the rest are in their new order",
+                outcome.failed_renames
+            )));
+        }
+        Ok(outcome.rewritten)
     }
 
     pub fn library_write_tags(&self, file: &str, meta: &TrackMeta) -> Result<Rewritten> {

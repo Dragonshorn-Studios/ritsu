@@ -466,6 +466,17 @@ pub struct Rewritten {
     pub file_name: String,
 }
 
+/// What a reordering ended up as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderOutcome {
+    /// Where each renamed file came from and ended up, in the new order.
+    pub rewritten: Vec<Rewritten>,
+    /// Tracks that could not be renamed; their tags are renumbered, and they
+    /// keep their old names.
+    pub failed_renames: usize,
+}
+
 /// Albums by lower-cased folder name: display name and the tracks inside.
 type Albums = BTreeMap<String, (String, Vec<TrackRef>)>;
 
@@ -944,13 +955,13 @@ impl Library {
     /// the files where the layout has the number in their names. `order`
     /// names every audio file of the folder exactly once, by its path
     /// relative to the library. Returns where each file came from and ended
-    /// up, in the new order.
+    /// up, in the new order, and how many renames failed.
     pub fn reorder(
         &self,
         relative_dir: &str,
         order: &[String],
         template: &str,
-    ) -> Result<Vec<Rewritten>> {
+    ) -> Result<ReorderOutcome> {
         if relative_dir.trim().is_empty() {
             return Err(Error::invalid_request(
                 "The loose files at the top of the music folder are not an album to put in order.",
@@ -960,7 +971,10 @@ impl Library {
         // Files left parked by a reorder that was interrupted (a crash, a
         // power cut) go back to the names they came from, so that the album
         // is whole again before anything else happens. Their name says where
-        // that was: ".ritsu-2.01 - Song.mp3" came from "01 - Song.mp3".
+        // that was: ".ritsu-2.01 - Song.mp3" came from "01 - Song.mp3". To a
+        // free form of the name: another track may have taken the original
+        // meanwhile, and a leftover must not clobber it.
+        let mut unrestored = 0;
         for entry in WalkDir::new(&folder).min_depth(1).max_depth(1) {
             let Ok(entry) = entry else { continue };
             let name = entry.file_name().to_string_lossy().to_string();
@@ -970,9 +984,19 @@ impl Library {
             else {
                 continue;
             };
-            if !original.1.is_empty() {
-                let _ = move_file(entry.path(), &folder.join(original.1));
+            if original.1.is_empty() {
+                continue;
             }
+            let back = folder.join(unique_path(&folder.join(original.1)));
+            if move_file(entry.path(), &back).is_err() {
+                unrestored += 1;
+            }
+        }
+        if unrestored > 0 {
+            return Err(Error::internal(format!(
+                "{unrestored} track(s) are left under a name starting with \".ritsu-\" in the \
+                 album's folder and could not be restored; move them back by hand and try again"
+            )));
         }
         let files = Self::audio_files_in(&folder);
         if files.is_empty() {
@@ -1068,7 +1092,7 @@ impl Library {
         }
 
         let mut rewritten = Vec::with_capacity(parked.len());
-        let mut rename_failures = 0;
+        let mut failed_renames = 0;
         for (where_it_is, original, wanted) in parked {
             let mut final_path = wanted;
             // A file that needs no move is already in its new place, tags
@@ -1077,10 +1101,10 @@ impl Library {
                 let target = unique_path(&final_path);
                 if let Err(error) = move_file(&where_it_is, &target) {
                     // Back to a free form of the name it came from, with its
-                    // new number in the tags; every other file keeps its new
-                    // place.
+                    // new number in the tags; the files that did move keep
+                    // their new place, and the history follows them.
                     let _ = move_file(&where_it_is, &unique_path(&original));
-                    rename_failures += 1;
+                    failed_renames += 1;
                     log::warn!("a track could not be renamed: {error}");
                     continue;
                 }
@@ -1092,13 +1116,10 @@ impl Library {
                 file_name: file_name_of(&final_path),
             });
         }
-        if rename_failures > 0 {
-            return Err(Error::internal(format!(
-                "The tracks were renumbered, but {rename_failures} file(s) could not be renamed; \
-                 the rest are in their new order"
-            )));
-        }
-        Ok(rewritten)
+        Ok(ReorderOutcome {
+            rewritten,
+            failed_renames,
+        })
     }
 
     /// Where a renumbered file belongs: its folder, with the name the layout
@@ -1677,6 +1698,84 @@ mod tests {
     }
 
     #[test]
+    fn leftovers_of_an_interrupted_reorder_are_restored_and_ordered() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        let write = |name: &str, title: &str, number: u32| {
+            let path = root.join(format!("Artist/Album/{name}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, sample_mp3()).unwrap();
+            let mut tags = meta();
+            tags.title = title.into();
+            tags.track_number = Some(number);
+            crate::tags::write(&path, &tags, None).unwrap();
+        };
+        write("01 - One.mp3", "One", 1);
+        write("02 - Two.mp3", "Two", 2);
+        // A track parked under a hidden name, as a killed reorder leaves it.
+        let parked = root.join("Artist/Album/.ritsu-1.03 - Three.mp3");
+        fs::write(&parked, sample_mp3()).unwrap();
+        let mut tags = meta();
+        tags.title = "Three".into();
+        tags.track_number = Some(3);
+        crate::tags::write(&parked, &tags, None).unwrap();
+        let path_of = |name: &str| format!("Artist/Album/{name}");
+        let names_in = |dir: &Path| -> Vec<String> {
+            let mut names = WalkDir::new(dir)
+                .min_depth(1)
+                .max_depth(1)
+                .into_iter()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+
+        // The next reorder puts it back first, and orders the whole album.
+        let outcome = library
+            .reorder(
+                "Artist/Album",
+                &[
+                    path_of("01 - One.mp3"),
+                    path_of("02 - Two.mp3"),
+                    // The restored file, by the name it came from.
+                    path_of("03 - Three.mp3"),
+                ],
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap();
+        assert_eq!(outcome.failed_renames, 0);
+        assert_eq!(outcome.rewritten.len(), 3);
+        let album = root.join("Artist/Album");
+        assert_eq!(
+            names_in(&album),
+            ["01 - One.mp3", "02 - Two.mp3", "03 - Three.mp3"]
+        );
+        assert!(!parked.exists());
+        let tags = crate::tags::read(&album.join("03 - Three.mp3"))
+            .unwrap()
+            .meta;
+        assert_eq!(tags.track_number, Some(3));
+    }
+
+    #[test]
+    fn the_album_view_does_not_show_the_librarys_own_hidden_names() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        let album = root.join("Artist/Album");
+        fs::create_dir_all(&album).unwrap();
+        fs::write(album.join("01 - One.mp3"), sample_mp3()).unwrap();
+        fs::write(album.join(".ritsu-0.01 - One.mp3"), sample_mp3()).unwrap();
+
+        let detail = library.album("Artist/Album").unwrap();
+        assert_eq!(detail.tracks.len(), 1);
+        assert_eq!(detail.tracks[0].file_name, "01 - One.mp3");
+    }
+
+    #[test]
     fn putting_an_album_in_order_renumbers_it_and_renames_the_files() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
@@ -1709,7 +1808,7 @@ mod tests {
         let album = root.join("Artist/Album");
 
         // Three, One, Two is the order now.
-        let rewritten = library
+        let outcome = library
             .reorder(
                 "Artist/Album",
                 &[
@@ -1720,6 +1819,8 @@ mod tests {
                 DEFAULT_TEMPLATE,
             )
             .unwrap();
+        assert_eq!(outcome.failed_renames, 0);
+        let rewritten = &outcome.rewritten;
         assert_eq!(
             rewritten
                 .iter()
@@ -1747,15 +1848,16 @@ mod tests {
         fs::remove_file(album.join("02 - One.mp3")).unwrap();
         fs::remove_file(album.join("03 - Two.mp3")).unwrap();
         write("02 - Same.mp3", "Same", 2);
-        let rewritten = library
+        let outcome = library
             .reorder(
                 "Artist/Album",
                 &[path_of("02 - Same.mp3"), path_of("01 - Three.mp3")],
                 DEFAULT_TEMPLATE,
             )
             .unwrap();
-        assert_eq!(rewritten[0].new_path, "Artist/Album/01 - Same.mp3");
-        assert_eq!(rewritten[1].new_path, "Artist/Album/02 - Three.mp3");
+        assert_eq!(outcome.failed_renames, 0);
+        assert_eq!(outcome.rewritten[0].new_path, "Artist/Album/01 - Same.mp3");
+        assert_eq!(outcome.rewritten[1].new_path, "Artist/Album/02 - Three.mp3");
         assert_eq!(names_in(&album), ["01 - Same.mp3", "02 - Three.mp3"]);
 
         // Every track once, and only this album's.
@@ -1800,7 +1902,7 @@ mod tests {
         write("01 - First.mp3", "First", "Alohaii");
         write("02 - Second.mp3", "Second", "Alohaii, Kyoresu");
 
-        let rewritten = library
+        let outcome = library
             .reorder(
                 "Alohaii/Album",
                 &[
@@ -1812,8 +1914,15 @@ mod tests {
             .unwrap();
         // Both stay in the album's folder, whoever sings them: a renumbering
         // is not a refiling.
-        assert_eq!(rewritten[0].new_path, "Alohaii/Album/01 - Second.mp3");
-        assert_eq!(rewritten[1].new_path, "Alohaii/Album/02 - First.mp3");
+        assert_eq!(outcome.failed_renames, 0);
+        assert_eq!(
+            outcome.rewritten[0].new_path,
+            "Alohaii/Album/01 - Second.mp3"
+        );
+        assert_eq!(
+            outcome.rewritten[1].new_path,
+            "Alohaii/Album/02 - First.mp3"
+        );
         assert!(root.join("Alohaii/Album/01 - Second.mp3").is_file());
     }
 

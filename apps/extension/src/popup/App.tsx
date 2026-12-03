@@ -514,7 +514,21 @@ export function App() {
             onAgain={() => void open(state.probe.url, { again: true })}
             onBack={() => leave(state.back)}
             onDownload={(items) => void download(items)}
-            onReview={(playlist) => leave(reviewOf(playlist, [], state.probe))}
+            onReview={async (playlist) => {
+              // Going back to a review for this playlist keeps it as it was;
+              // otherwise the review is built afresh, with the downloads the
+              // app already has for the entries.
+              if (state.back.kind === 'playlist' && state.back.probe.url === playlist.url) {
+                leave(state.back);
+                return;
+              }
+              const known = await connection.current
+                ?.history(playlist.entries.map((entry) => entry.url))
+                .catch(() => []);
+              if (known) {
+                leave(reviewOf(playlist, known, state.probe));
+              }
+            }}
           />
         )}
 

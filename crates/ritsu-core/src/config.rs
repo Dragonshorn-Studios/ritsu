@@ -196,6 +196,7 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn default_settings_round_trip_through_json() {
@@ -279,6 +280,43 @@ mod tests {
             ConfigStore::load(&paths).unwrap().get().layout_template,
             own
         );
+    }
+
+    #[test]
+    fn a_deliberate_return_to_the_earlier_layout_is_kept() {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().to_path_buf(),
+            local: dir.path().join("local"),
+        };
+        let settings = Settings {
+            layout_template: library::LEGACY_DEFAULT_TEMPLATE.into(),
+            layout_migrated: true,
+            ..Settings::default()
+        };
+        fs::write(
+            paths.config_file(),
+            serde_json::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            ConfigStore::load(&paths).unwrap().get().layout_template,
+            library::LEGACY_DEFAULT_TEMPLATE
+        );
+    }
+
+    #[test]
+    fn a_missing_settings_file_is_written_back_with_the_defaults() {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().to_path_buf(),
+            local: dir.path().join("local"),
+        };
+        assert!(!paths.config_file().exists());
+        let store = ConfigStore::load(&paths).unwrap();
+        assert_eq!(store.get().layout_template, library::DEFAULT_TEMPLATE);
+        assert!(paths.config_file().exists());
     }
 
     #[test]
