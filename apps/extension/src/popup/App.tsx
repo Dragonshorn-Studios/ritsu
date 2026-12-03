@@ -52,7 +52,7 @@ import {
   editOf,
   justVideo,
   openPage,
-  playlistItems,
+  reviewOf,
   reviewItems,
   singleAlbum,
   tagsOf,
@@ -514,6 +514,7 @@ export function App() {
             onAgain={() => void open(state.probe.url, { again: true })}
             onBack={() => leave(state.back)}
             onDownload={(items) => void download(items)}
+            onReview={(playlist) => leave(reviewOf(playlist, [], state.probe))}
           />
         )}
 
@@ -612,11 +613,11 @@ export function App() {
 function BesidePlaylist({
   playlist,
   disabled,
-  onDownload,
+  onReview,
 }: {
   playlist: PlaylistInfo;
   disabled: boolean;
-  onDownload: () => void;
+  onReview: () => void;
 }) {
   const styles = useStyles();
   const choice = playlistChoice(playlist);
@@ -633,7 +634,7 @@ function BesidePlaylist({
         size="small"
         icon={<ArrowDownload20Regular />}
         disabled={disabled}
-        onClick={onDownload}
+        onClick={onReview}
       >
         {choice?.whole}
       </Button>
@@ -649,6 +650,7 @@ function FormView({
   onAgain,
   onBack,
   onDownload,
+  onReview,
 }: {
   state: Form;
   onTrack: (track: TrackMeta) => void;
@@ -656,6 +658,8 @@ function FormView({
   onAgain: () => void;
   onBack: () => void;
   onDownload: (items: EnqueueItem[]) => void;
+  /** Opens the review of the playlist the link named. */
+  onReview: (playlist: PlaylistInfo) => void;
 }) {
   const styles = useStyles();
   const playlist = state.probe.playlist;
@@ -684,7 +688,7 @@ function FormView({
           <BesidePlaylist
             playlist={playlist}
             disabled={state.checking}
-            onDownload={() => onDownload(playlistItems(playlist))}
+            onReview={() => onReview(playlist)}
           />
         )}
         <TrackFields value={state.track} single={state.single} onChange={onTrack} onSingleChange={onSingle} />

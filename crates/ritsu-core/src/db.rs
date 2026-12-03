@@ -394,21 +394,24 @@ impl Db {
     /// is giving up — and applying them one by one would then move a row
     /// onto a path another row is about to leave, pointing two jobs at one
     /// file. So every rename first goes to a name of its own, and only then
-    /// to its destination.
+    /// to its destination; both passes run in one transaction, so the
+    /// history is either wholly before or wholly after the reordering.
     pub fn retarget_all(&self, renames: &[(String, String)]) -> Result<()> {
-        let conn = self.conn.lock().expect("db lock");
+        let mut conn = self.conn.lock().expect("db lock");
+        let transaction = conn.transaction()?;
         for (index, (old, _)) in renames.iter().enumerate() {
-            conn.execute(
+            transaction.execute(
                 "UPDATE jobs SET file_path = ?2 WHERE file_path = ?1",
                 params![old, format!("{old}\u{2026}{}", index + 1)],
             )?;
         }
         for (index, (old, new)) in renames.iter().enumerate() {
-            conn.execute(
+            transaction.execute(
                 "UPDATE jobs SET file_path = ?2 WHERE file_path = ?1",
                 params![format!("{old}\u{2026}{}", index + 1), new],
             )?;
         }
+        transaction.commit()?;
         Ok(())
     }
 }

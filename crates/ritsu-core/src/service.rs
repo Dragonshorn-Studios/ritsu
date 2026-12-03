@@ -737,6 +737,102 @@ mod tests {
     }
 
     #[test]
+    fn an_unconfirmed_playlist_entry_keeps_its_lookup() {
+        let service = service();
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let engine = service.paths().engine_dir();
+        fs::create_dir_all(engine.join("ffmpeg")).unwrap();
+        fs::write(engine.join("yt-dlp.exe"), b"").unwrap();
+        fs::write(engine.join("ffmpeg").join("ffmpeg.exe"), b"").unwrap();
+
+        let mut entry = PlaylistEntry {
+            url: "https://youtu.be/abc".into(),
+            title: "Alohaii - Here We Go [MV]".into(),
+            channel: Some("Alohaii".into()),
+            duration_sec: Some(189),
+            track: TrackMeta::pending(),
+        };
+        // A cleared title marks the entry as not seen by anyone.
+        entry.track.title.clear();
+        let jobs = service
+            .enqueue_playlist("Virtual Paradise", &[entry], JobSource::App)
+            .unwrap();
+        let job = jobs.first().unwrap();
+        // The tags are what the title says, and the worker looks the video up
+        // before downloading, which is where the real metadata comes from.
+        assert!(job.probe_pending);
+        assert_eq!(job.track.title, "Here We Go");
+        assert_eq!(job.track.artist, "Alohaii");
+    }
+
+    #[test]
+    fn a_reorder_through_the_service_moves_the_history_with_the_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library_dir = root.join("music").to_string_lossy().into_owned();
+        let service = Service::idle(AppPaths {
+            roaming: root.join("roaming"),
+            local: root.join("local"),
+        })
+        .unwrap();
+        service
+            .save_settings(Settings {
+                library_dir: Some(library_dir.clone()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let write = |name: &str, title: &str, number: u32| {
+            let path = root.join(format!("music/Artist/Album/{name}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut frame = vec![0xFF, 0xFB, 0x90, 0x64];
+            frame.resize(417, 0);
+            fs::write(&path, frame.repeat(4)).unwrap();
+            let tags = TrackMeta {
+                title: title.into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                album_artist: String::new(),
+                track_number: Some(number),
+                year: None,
+                genre: String::new(),
+            };
+            crate::tags::write(&path, &tags, None).unwrap();
+            let mut job = Job::new(format!("https://youtu.be/{title}"), JobSource::App);
+            job.track.title = title.into();
+            job.file_path = Some(format!("Artist/Album/{name}"));
+            job.set_status(JobStatus::Done);
+            service.db.insert(&job).unwrap()
+        };
+        let one = write("01 - One.mp3", "One", 1);
+        let two = write("02 - Two.mp3", "Two", 2);
+
+        let rewritten = service
+            .library_reorder(
+                "Artist/Album",
+                &[
+                    "Artist/Album/02 - Two.mp3".into(),
+                    "Artist/Album/01 - One.mp3".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(rewritten.len(), 2);
+        // The history follows the files.
+        assert_eq!(
+            service.job(one.id).unwrap().file_path.as_deref(),
+            Some("Artist/Album/02 - One.mp3")
+        );
+        assert_eq!(
+            service.job(two.id).unwrap().file_path.as_deref(),
+            Some("Artist/Album/01 - Two.mp3")
+        );
+    }
+
+    #[test]
     fn a_confirmed_playlist_entry_is_persisted_final() {
         let service = service();
         service

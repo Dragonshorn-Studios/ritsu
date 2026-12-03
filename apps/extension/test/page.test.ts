@@ -9,7 +9,6 @@ import {
   editOf,
   justVideo,
   openPage,
-  playlistItems,
   reviewItems,
   reviewOf,
   settledView,
@@ -299,34 +298,20 @@ describe('after', () => {
     });
   });
 
-  it('fills a kept playlist with what the app has for its entries', () => {
+  it('fills a kept playlist with what the app has for its entries, keeping what was typed', () => {
     const kept = after({ step: 'kept', probe: playlist }, { kind: 'paste' });
     expect(kept).toMatchObject({ kind: 'playlist', known: [] });
+    if (kept.kind !== 'playlist') throw new Error('not a playlist');
+    // The user typed an album while the app was being asked.
+    kept.batch.album = 'Typed album';
     const known = job({});
-    expect(after({ step: 'playlist', probe: playlist, known: [known] }, kept)).toMatchObject({
+    const merged = after({ step: 'playlist', probe: playlist, known: [known] }, kept);
+    expect(merged).toEqual({
       kind: 'playlist',
+      probe: playlist,
       known: [known],
+      batch: kept.batch,
     });
-  });
-});
-
-describe('downloading a whole playlist', () => {
-  it('asks for each entry to be tagged from its own metadata', () => {
-    const entries: PlaylistInfo['entries'] = [
-      { url: 'https://www.youtube.com/watch?v=aaa', title: 'First', channel: null, durationSec: 100, track: untagged },
-      { url: 'https://www.youtube.com/watch?v=bbb', title: 'Second', channel: null, durationSec: null, track: untagged },
-    ];
-    const playlist: PlaylistInfo = {
-      url: 'https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ',
-      title: 'Mix - Rick Astley',
-      count: 25,
-      truncated: true,
-      entries,
-    };
-    expect(playlistItems(playlist)).toEqual([
-      { url: entries[0]!.url, track: null, title: 'First', durationSec: 100 },
-      { url: entries[1]!.url, track: null, title: 'Second', durationSec: null },
-    ]);
   });
 });
 

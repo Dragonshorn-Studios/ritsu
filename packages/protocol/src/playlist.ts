@@ -19,12 +19,32 @@ export const UNTAGGED_TRACK: TrackMeta = {
 
 /** A track's tags, when the app said something about it. */
 export function entryTrack(entry: PlaylistEntry): TrackMeta {
-  return entry.track ?? UNTAGGED_TRACK;
+  if (entry.track) {
+    return entry.track;
+  }
+  // An app from before entries carried tags: what its title says, the
+  // channel as the artist — editable in the review like any other row.
+  return {
+    title: entry.title,
+    artist: entry.channel ? channelArtist(entry.channel) || 'Unknown Artist' : 'Unknown Artist',
+    album: '',
+    albumArtist: '',
+    trackNumber: null,
+    year: null,
+    genre: '',
+  };
 }
 
 /** An entry whose tags are set, ready to be checked and sent back. */
 export function normalizeEntry(entry: PlaylistEntry): PlaylistEntry {
   return { ...entry, track: entryTrack(entry) };
+}
+
+/** The channel's name as an artist's name. */
+export function channelArtist(channel: string): string {
+  const trimmed = channel.trim();
+  const withoutTopic = trimmed.endsWith(' - Topic') ? trimmed.slice(0, -' - Topic'.length) : trimmed;
+  return withoutTopic.replace(/\s+/g, ' ').trim();
 }
 
 /** What every track of a batch is given on top of its own title and artist. */
@@ -40,12 +60,12 @@ export interface BatchTags {
 /**
  * The artist an album is by, going by who uploaded its videos: the channel
  * behind more than half of them. Nothing when there is no such one, as on a
- * compilation. YouTube's own channels for artists are named "Artist - Topic".
+ * compilation.
  */
 export function suggestedAlbumArtist(entries: readonly PlaylistEntry[]): string {
   const uploads = new Map<string, number>();
   for (const entry of entries) {
-    const channel = entry.channel?.replace(/\s+-\s+Topic$/, '').trim();
+    const channel = channelArtist(entry.channel ?? '');
     if (channel) {
       uploads.set(channel, (uploads.get(channel) ?? 0) + 1);
     }

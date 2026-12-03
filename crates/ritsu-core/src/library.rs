@@ -759,11 +759,12 @@ impl Library {
             let Ok(entry) = entry else {
                 continue;
             };
-            if entry.file_type().is_file() && is_audio_file(entry.path()) {
-                tracks.push((
-                    entry.file_name().to_string_lossy().to_string(),
-                    entry.path().to_path_buf(),
-                ));
+            let name = entry.file_name().to_string_lossy();
+            // Names starting with a dot are the library's own (staging, a
+            // renumbering's parked files) and are not shown anywhere.
+            if entry.file_type().is_file() && !name.starts_with('.') && is_audio_file(entry.path())
+            {
+                tracks.push((name.to_string(), entry.path().to_path_buf()));
             }
         }
         tracks.sort_by(|a, b| natural_cmp(&a.0, &b.0));
@@ -956,6 +957,23 @@ impl Library {
             ));
         }
         let folder = self.folder(relative_dir)?;
+        // Files left parked by a reorder that was interrupted (a crash, a
+        // power cut) go back to the names they came from, so that the album
+        // is whole again before anything else happens. Their name says where
+        // that was: ".ritsu-2.01 - Song.mp3" came from "01 - Song.mp3".
+        for entry in WalkDir::new(&folder).min_depth(1).max_depth(1) {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(original) = name
+                .strip_prefix(".ritsu-")
+                .and_then(|rest| rest.split_once('.'))
+            else {
+                continue;
+            };
+            if !original.1.is_empty() {
+                let _ = move_file(entry.path(), &folder.join(original.1));
+            }
+        }
         let files = Self::audio_files_in(&folder);
         if files.is_empty() {
             return Err(Error::not_found("There are no audio files here."));
@@ -1018,47 +1036,67 @@ impl Library {
         let parked_at = |index: usize, path: &Path| {
             folder.join(format!(".ritsu-{index}.{}", file_name_of(path)))
         };
-        let mut parked = Vec::with_capacity(tracks.len());
+        // Where each moving file is now, where it came from, and where it is
+        // going; the middle entry is what a rollback restores.
+        let mut parked: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(tracks.len());
         for (index, (path, meta)) in tracks.iter().zip(&metas).enumerate() {
             let wanted = self.place_of(&folder, path, meta, template)?;
             if same_path(&wanted, path) {
-                parked.push((path.clone(), wanted));
+                parked.push((path.clone(), path.clone(), wanted));
                 continue;
             }
             let parked_path = parked_at(index, path);
             if let Err(error) = move_file(path, &parked_path) {
-                // Everything parked so far goes back, so that no track is
-                // left under a hidden name the library would not show.
-                for (from, original) in &parked {
-                    let _ = move_file(from, original);
+                // Everything parked so far goes back to where it came from,
+                // so that no track is left under a hidden name the library
+                // would not show. A restore that fails itself is reported,
+                // not swallowed: the user then has a hidden file to look at
+                // rather than a quietly wrong library.
+                let mut unrestored = 0;
+                for (from, _, original) in &parked {
+                    if move_file(from, original).is_err() {
+                        unrestored += 1;
+                    }
                 }
-                return Err(Error::internal(format!(
-                    "The tracks could not be put in order: {error}"
-                )));
+                let mut message = format!("The tracks could not be put in order: {error}");
+                if unrestored > 0 {
+                    message.push_str(&format!(", and {unrestored} file(s) had to be left under a name starting with \".ritsu-\" in the album's folder"));
+                }
+                return Err(Error::internal(message));
             }
-            parked.push((parked_path, wanted.clone()));
+            parked.push((parked_path, path.clone(), wanted.clone()));
         }
 
         let mut rewritten = Vec::with_capacity(parked.len());
-        for ((from, wanted), old) in parked.into_iter().zip(&tracks) {
-            let target = if same_path(&from, &wanted) {
-                from
-            } else {
-                let target = unique_path(&wanted);
-                if let Err(error) = move_file(&from, &target) {
-                    // Back where it was, with its new number in the tags.
-                    let _ = move_file(&from, old);
-                    return Err(Error::internal(format!(
-                        "The tracks were renumbered, but a file could not be renamed: {error}"
-                    )));
+        let mut rename_failures = 0;
+        for (where_it_is, original, wanted) in parked {
+            let mut final_path = wanted;
+            // A file that needs no move is already in its new place, tags
+            // and all.
+            if !same_path(&where_it_is, &final_path) {
+                let target = unique_path(&final_path);
+                if let Err(error) = move_file(&where_it_is, &target) {
+                    // Back to a free form of the name it came from, with its
+                    // new number in the tags; every other file keeps its new
+                    // place.
+                    let _ = move_file(&where_it_is, &unique_path(&original));
+                    rename_failures += 1;
+                    log::warn!("a track could not be renamed: {error}");
+                    continue;
                 }
-                target
-            };
+                final_path = target;
+            }
             rewritten.push(Rewritten {
-                old_path: self.relative_string(old)?,
-                new_path: self.relative_string(&target)?,
-                file_name: file_name_of(&target),
+                old_path: self.relative_string(&original)?,
+                new_path: self.relative_string(&final_path)?,
+                file_name: file_name_of(&final_path),
             });
+        }
+        if rename_failures > 0 {
+            return Err(Error::internal(format!(
+                "The tracks were renumbered, but {rename_failures} file(s) could not be renamed; \
+                 the rest are in their new order"
+            )));
         }
         Ok(rewritten)
     }

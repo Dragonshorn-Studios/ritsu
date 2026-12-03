@@ -75,6 +75,11 @@ pub struct Settings {
     /// Look for a newer version of Ritsu shortly after the app starts.
     /// Nothing is downloaded until the user asks for it.
     pub check_for_updates: bool,
+    /// Set once the folder layout has been moved from the earlier default to
+    /// the album-artist one, so that a user who deliberately goes back to the
+    /// old layout keeps it. Absent (false) in settings from before.
+    #[serde(default)]
+    pub layout_migrated: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +95,7 @@ impl Default for Settings {
             auto_register_host: true,
             save_album_art_file: false,
             check_for_updates: true,
+            layout_migrated: false,
         }
     }
 }
@@ -147,25 +153,27 @@ impl ConfigStore {
             },
             Err(_) => None,
         };
-        // Albums are filed under their own artist now. A layout left at the
-        // earlier default follows, so that the next album lands whole in one
-        // folder; a layout of the user's own is theirs to change. The write
-        // is a nicety, not a condition: if it cannot be had right now (the
-        // file is locked, the disk is full), the app starts anyway with the
-        // layout migrated in memory, and the file follows on a later save.
+        // Albums are filed under their own artist now: a layout left at the
+        // earlier default follows once, and the marker set here keeps a
+        // later, deliberate return to the old layout from being undone. The
+        // write is a nicety, not a condition: if it cannot be had right now
+        // (the file is locked, the disk is full), the app starts anyway with
+        // the layout migrated in memory, and the file follows on a later
+        // save.
         let loaded = loaded.map(|mut settings| {
-            if settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE {
+            if !settings.layout_migrated
+                && settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE
+            {
                 settings.layout_template = library::DEFAULT_TEMPLATE.to_string();
             }
+            settings.layout_migrated = true;
             settings
         });
         let store = Self {
             path: paths.config_file(),
             settings: Mutex::new(loaded.unwrap_or_default()),
         };
-        if store.get().layout_template == library::DEFAULT_TEMPLATE {
-            let _ = store.update(store.get());
-        }
+        let _ = store.update(store.get());
         Ok(store)
     }
 
