@@ -23,8 +23,6 @@ export interface Settings {
   saveAlbumArtFile: boolean;
   /** Look for a newer version of Ritsu shortly after the app starts. */
   checkForUpdates: boolean;
-  /** Set once the folder layout was moved from the earlier default. */
-  layoutMigrated: boolean;
 }
 
 /** A newer release of the app, as the update manifest describes it. */

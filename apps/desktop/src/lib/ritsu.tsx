@@ -55,7 +55,6 @@ export const DEFAULT_SETTINGS: Settings = {
   autoRegisterHost: true,
   saveAlbumArtFile: false,
   checkForUpdates: true,
-  layoutMigrated: true,
 };
 
 export const VIEW_TITLES: Record<View, string> = {

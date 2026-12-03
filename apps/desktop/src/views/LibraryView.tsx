@@ -240,10 +240,12 @@ export function LibraryView() {
     try {
       await api.libraryReorder(selection?.albumPath ?? '', paths);
       notify(`Renumbered ${paths.length} ${paths.length === 1 ? 'track' : 'tracks'}`, 'success');
-      await scan();
     } catch (error) {
+      // The files may have moved even on a failure: the view is refreshed
+      // either way, below.
       report(error);
     }
+    await scan();
   };
 
   /** Opens whichever folder the album's tracks ended up in. */

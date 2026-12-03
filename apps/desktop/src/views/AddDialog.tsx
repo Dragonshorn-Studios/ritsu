@@ -128,10 +128,13 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   // and back must not throw away what was typed.
   const [tracks, setTracks] = useState<PlaylistEntry[]>([]);
   const [batch, setBatch] = useState<BatchTags>(FALLBACK_BATCH);
+  const [meta, setMeta] = useState<TrackMeta | null>(null);
 
   useEffect(() => {
     setReviewing(playlist !== null && (video === null || isAlbumPlaylist(playlist)));
-    if (playlist) {
+    if (video) {
+      setMeta(video.track);
+    } else if (playlist) {
       setTracks(playlist.entries.map(normalizeEntry));
       setBatch(batchFor(playlist));
     }
@@ -161,9 +164,11 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             onClose={onClose}
             onJustThisVideo={video ? () => setReviewing(false) : null}
           />
-        ) : video ? (
+        ) : video && meta ? (
           <VideoForm
             video={video}
+            meta={meta}
+            setMeta={setMeta}
             playlist={playlist}
             busy={busy}
             setBusy={setBusy}
@@ -185,6 +190,8 @@ interface FormProps {
 /** The tags of one video to check before downloading. */
 function VideoForm({
   video,
+  meta,
+  setMeta,
   playlist,
   busy,
   setBusy,
@@ -192,6 +199,9 @@ function VideoForm({
   onReview,
 }: FormProps & {
   video: TrackProbe;
+  /** The tags, kept by the dialog so the round trip keeps what was typed. */
+  meta: TrackMeta;
+  setMeta: Dispatch<SetStateAction<TrackMeta | null>>;
   /** The playlist the link named besides the video, when it named one. */
   playlist: PlaylistInfo | null;
   onReview: () => void;
@@ -199,7 +209,6 @@ function VideoForm({
   const styles = useStyles();
   const common = useCommonStyles();
   const { settings, notify, report } = useRitsu();
-  const [meta, setMeta] = useState<TrackMeta>(video.track);
 
   const target = renderLayout(settings.layoutTemplate, meta);
   const choice = playlistChoice(playlist);

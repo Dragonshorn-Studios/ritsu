@@ -473,7 +473,10 @@ pub struct ReorderOutcome {
     /// Where each renamed file came from and ended up, in the new order.
     pub rewritten: Vec<Rewritten>,
     /// Tracks that could not be renamed; their tags are renumbered, and they
-    /// keep their old names.
+    /// sit beside their old names rather than at them — the history follows
+    /// them here.
+    pub misplaced: Vec<Rewritten>,
+    /// How many of the tracks above could not be renamed.
     pub failed_renames: usize,
 }
 
@@ -984,7 +987,9 @@ impl Library {
             else {
                 continue;
             };
-            if original.1.is_empty() {
+            if original.1.is_empty() || !is_audio_file(&folder.join(original.1)) {
+                // Not one of ours (a foreign ".ritsu-notes.txt"), or its
+                // original name is not an audio file's.
                 continue;
             }
             let back = folder.join(unique_path(&folder.join(original.1)));
@@ -1092,6 +1097,7 @@ impl Library {
         }
 
         let mut rewritten = Vec::with_capacity(parked.len());
+        let mut misplaced = Vec::new();
         let mut failed_renames = 0;
         for (where_it_is, original, wanted) in parked {
             let mut final_path = wanted;
@@ -1102,8 +1108,15 @@ impl Library {
                 if let Err(error) = move_file(&where_it_is, &target) {
                     // Back to a free form of the name it came from, with its
                     // new number in the tags; the files that did move keep
-                    // their new place, and the history follows them.
-                    let _ = move_file(&where_it_is, &unique_path(&original));
+                    // their new place, and the history follows them there —
+                    // which is why this file is reported below, not lost.
+                    let side_spot = unique_path(&original);
+                    move_file(&where_it_is, &side_spot)?;
+                    misplaced.push(Rewritten {
+                        old_path: original.to_string_lossy().to_string(),
+                        new_path: self.relative_string(&side_spot)?,
+                        file_name: file_name_of(&side_spot),
+                    });
                     failed_renames += 1;
                     log::warn!("a track could not be renamed: {error}");
                     continue;
@@ -1118,6 +1131,7 @@ impl Library {
         }
         Ok(ReorderOutcome {
             rewritten,
+            misplaced,
             failed_renames,
         })
     }
@@ -1155,8 +1169,19 @@ impl Library {
 /// as "Here We Go (feat. kyOresu)" or "Mr. Brightside" has one that is not
 /// an extension at all.
 fn with_file_extension(rendered: PathBuf, extension: &str) -> PathBuf {
+    // A layout of the user's own may already end in the extension written
+    // out; that one is kept rather than doubled.
+    let tail = format!(".{extension}");
+    if rendered
+        .as_os_str()
+        .to_string_lossy()
+        .to_lowercase()
+        .ends_with(&tail.to_lowercase())
+    {
+        return rendered;
+    }
     let mut named = rendered.into_os_string();
-    named.push(format!(".{extension}"));
+    named.push(tail);
     PathBuf::from(named)
 }
 
@@ -1304,6 +1329,29 @@ mod tests {
         assert_eq!(
             render_template("{artist}/[{year}] {album}/{track}. {title}", &m).unwrap(),
             PathBuf::from("Artist/[1994] Album/01. Song")
+        );
+    }
+
+    #[test]
+    fn a_layout_that_names_the_extension_is_not_doubled() {
+        let mut m = meta();
+        m.title = "Song".into();
+        assert_eq!(
+            with_file_extension(
+                render_template("{artist}/{album}/{track} - {title}.mp3", &m).unwrap(),
+                "mp3"
+            ),
+            PathBuf::from("Artist/Album/01 - Song.mp3")
+        );
+        // The check is not case-sensitive.
+        assert_eq!(
+            with_file_extension(render_template("{artist}/{title}.MP3", &m).unwrap(), "mp3"),
+            PathBuf::from("Artist/Song.MP3")
+        );
+        // A different extension is replaced by the file's own, as before.
+        assert_eq!(
+            with_file_extension(render_template("{artist}/{title}.flac", &m).unwrap(), "mp3"),
+            PathBuf::from("Artist/Song.flac.mp3")
         );
     }
 
@@ -1882,6 +1930,50 @@ mod tests {
         assert_eq!(error.code, crate::error::ErrorCode::InvalidRequest);
         let error = library.reorder("", &[path_of("01 - Same.mp3")], DEFAULT_TEMPLATE);
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn a_renumbering_keeps_the_folder_even_where_the_fallback_would_move_it() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        // The second track has no album artist, so the layout's fallback
+        // ({artist}) renders a folder of its own — one a renumbering must
+        // not move it into.
+        let write = |name: &str, title: &str, artist: &str, album_artist: &str| {
+            let path = root.join(format!("Alohaii/Album/{name}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, sample_mp3()).unwrap();
+            let mut tags = meta();
+            tags.title = title.into();
+            tags.artist = artist.into();
+            tags.album_artist = album_artist.into();
+            crate::tags::write(&path, &tags, None).unwrap();
+        };
+        write("01 - First.mp3", "First", "Alohaii", "Alohaii");
+        write("02 - Second.mp3", "Second", "Alohaii, Kyoresu", "");
+
+        let outcome = library
+            .reorder(
+                "Alohaii/Album",
+                &[
+                    "Alohaii/Album/02 - Second.mp3".into(),
+                    "Alohaii/Album/01 - First.mp3".into(),
+                ],
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap();
+        assert_eq!(outcome.failed_renames, 0);
+        assert_eq!(
+            outcome.rewritten[0].new_path,
+            "Alohaii/Album/01 - Second.mp3"
+        );
+        assert_eq!(
+            outcome.rewritten[1].new_path,
+            "Alohaii/Album/02 - First.mp3"
+        );
+        assert!(root.join("Alohaii/Album/01 - Second.mp3").is_file());
+        assert!(root.join("Alohaii/Album/02 - First.mp3").is_file());
     }
 
     #[test]

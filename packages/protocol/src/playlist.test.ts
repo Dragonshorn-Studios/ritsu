@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { PlaylistEntry, PlaylistInfo } from './index';
 
-import { batchFor, countOf, incompleteTrack, suggestedAlbumArtist, withBatch } from './playlist';
+import { batchFor, countOf, entryTrack, incompleteTrack, suggestedAlbumArtist, withBatch } from './playlist';
 
 const entry = (title: string, channel: string | null, artist = 'Someone'): PlaylistEntry => ({
   url: `https://www.youtube.com/watch?v=${title}`,
@@ -114,5 +114,33 @@ describe('countOf', () => {
     for (const nothing of ['', '  ', 'soon', '20a3', '-1']) {
       expect(countOf(nothing)).toBeNull();
     }
+  });
+});
+
+describe('entryTrack', () => {
+  it('uses the tags the app sent, and seeds from the title and channel when it sent none', () => {
+    const fromOldApp: PlaylistEntry = {
+      url: 'https://www.youtube.com/watch?v=abc',
+      title: 'Rick Astley - Never Gonna Give You Up (Official Video)',
+      channel: 'Rick Astley - Topic',
+      durationSec: 213,
+      track: undefined,
+    };
+    const seeded = entryTrack(fromOldApp);
+    expect(seeded.title).toBe('Rick Astley - Never Gonna Give You Up (Official Video)');
+    expect(seeded.artist).toBe('Rick Astley');
+
+    const nullish = entryTrack({ ...fromOldApp, track: null });
+    expect(nullish.artist).toBe('Rick Astley');
+
+    const fromNewApp: PlaylistEntry = {
+      ...fromOldApp,
+      track: { ...seeded, title: 'Cleaned', artist: 'Cleaned Artist' },
+    };
+    expect(entryTrack(fromNewApp).title).toBe('Cleaned');
+  });
+
+  it('falls back to Unknown Artist when there is no channel', () => {
+    expect(entryTrack({ ...entry('A', null), track: undefined }).artist).toBe('Unknown Artist');
   });
 });

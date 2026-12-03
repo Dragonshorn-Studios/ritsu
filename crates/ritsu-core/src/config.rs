@@ -75,11 +75,6 @@ pub struct Settings {
     /// Look for a newer version of Ritsu shortly after the app starts.
     /// Nothing is downloaded until the user asks for it.
     pub check_for_updates: bool,
-    /// Set once the folder layout has been moved from the earlier default to
-    /// the album-artist one, so that a user who deliberately goes back to the
-    /// old layout keeps it. Absent (false) in settings from before.
-    #[serde(default)]
-    pub layout_migrated: bool,
 }
 
 impl Default for Settings {
@@ -95,7 +90,6 @@ impl Default for Settings {
             auto_register_host: true,
             save_album_art_file: false,
             check_for_updates: true,
-            layout_migrated: false,
         }
     }
 }
@@ -154,26 +148,30 @@ impl ConfigStore {
             Err(_) => None,
         };
         // Albums are filed under their own artist now: a layout left at the
-        // earlier default follows once, and the marker set here keeps a
-        // later, deliberate return to the old layout from being undone. The
-        // write is a nicety, not a condition: if it cannot be had right now
-        // (the file is locked, the disk is full), the app starts anyway with
-        // the layout migrated in memory, and the file follows on a later
-        // save.
+        // earlier default follows once. The marker is a file of its own,
+        // beside the settings rather than a field in them — a field there
+        // would make every earlier build unable to read the settings file,
+        // and reset everything. Its absence also keeps load free of writes:
+        // if the marker cannot be laid down right now, the app starts with
+        // the layout migrated in memory and the marker follows later.
+        let marker = paths.roaming.join(".layout-migrated");
         let loaded = loaded.map(|mut settings| {
-            if !settings.layout_migrated
-                && settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE
-            {
+            if !marker.exists() && settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE {
                 settings.layout_template = library::DEFAULT_TEMPLATE.to_string();
             }
-            settings.layout_migrated = true;
             settings
         });
         let store = Self {
             path: paths.config_file(),
             settings: Mutex::new(loaded.unwrap_or_default()),
         };
-        let _ = store.update(store.get());
+        if !marker.exists() {
+            let _ = fs::write(
+                &marker,
+                b"albums are filed under their artist
+",
+            );
+        }
         Ok(store)
     }
 
@@ -196,7 +194,6 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
     fn default_settings_round_trip_through_json() {
@@ -268,10 +265,6 @@ mod tests {
         write(library::LEGACY_DEFAULT_TEMPLATE);
         let store = ConfigStore::load(&paths).unwrap();
         assert_eq!(store.get().layout_template, library::DEFAULT_TEMPLATE);
-        // Written back at once, so that Settings shows it too.
-        let on_disk: Settings =
-            serde_json::from_str(&fs::read_to_string(paths.config_file()).unwrap()).unwrap();
-        assert_eq!(on_disk.layout_template, library::DEFAULT_TEMPLATE);
 
         // A layout of the user's own is not touched.
         let own = "{artist}/[{year}] {album}/{track} - {title}";
@@ -283,40 +276,39 @@ mod tests {
     }
 
     #[test]
-    fn a_deliberate_return_to_the_earlier_layout_is_kept() {
-        let dir = TempDir::new().unwrap();
+    fn a_deliberate_return_to_the_earlier_layout_is_kept_once_the_marker_is_laid_down() {
+        let dir = tempfile::TempDir::new().unwrap();
         let paths = AppPaths {
             roaming: dir.path().to_path_buf(),
             local: dir.path().join("local"),
         };
-        let settings = Settings {
-            layout_template: library::LEGACY_DEFAULT_TEMPLATE.into(),
-            layout_migrated: true,
-            ..Settings::default()
+        let write = |template: &str| {
+            let settings = Settings {
+                layout_template: template.into(),
+                ..Settings::default()
+            };
+            fs::write(
+                paths.config_file(),
+                serde_json::to_string(&settings).unwrap(),
+            )
+            .unwrap();
         };
-        fs::write(
-            paths.config_file(),
-            serde_json::to_string(&settings).unwrap(),
-        )
-        .unwrap();
+        let marker = paths.roaming.join(".layout-migrated");
 
+        // The first load migrates and lays the marker down...
+        write(library::LEGACY_DEFAULT_TEMPLATE);
+        assert_eq!(
+            ConfigStore::load(&paths).unwrap().get().layout_template,
+            library::DEFAULT_TEMPLATE
+        );
+        assert!(marker.exists());
+
+        // ...and a later, deliberate return to the earlier layout is kept.
+        write(library::LEGACY_DEFAULT_TEMPLATE);
         assert_eq!(
             ConfigStore::load(&paths).unwrap().get().layout_template,
             library::LEGACY_DEFAULT_TEMPLATE
         );
-    }
-
-    #[test]
-    fn a_missing_settings_file_is_written_back_with_the_defaults() {
-        let dir = TempDir::new().unwrap();
-        let paths = AppPaths {
-            roaming: dir.path().to_path_buf(),
-            local: dir.path().join("local"),
-        };
-        assert!(!paths.config_file().exists());
-        let store = ConfigStore::load(&paths).unwrap();
-        assert_eq!(store.get().layout_template, library::DEFAULT_TEMPLATE);
-        assert!(paths.config_file().exists());
     }
 
     #[test]
