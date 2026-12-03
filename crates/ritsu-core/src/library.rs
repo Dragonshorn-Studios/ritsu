@@ -958,11 +958,11 @@ impl Library {
             .and_then(|e| e.to_str())
             .unwrap_or("mp3")
             .to_ascii_lowercase();
-        let relative = render_template(template, &meta)
-            .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?;
-        let mut named = relative.into_os_string();
-        named.push(format!(".{extension}"));
-        let relative = PathBuf::from(named);
+        let relative = with_file_extension(
+            render_template(template, &meta)
+                .map_err(|reason| Error::internal(format!("Folder layout: {reason}")))?,
+            &extension,
+        );
         let wanted = self.root.join(&relative);
         let target = if same_path(&wanted, &path) {
             path.clone()
@@ -1059,29 +1059,55 @@ impl Library {
         // before any of them is written, so that a file whose tags cannot be
         // renamed stops the lot before anything has changed. The file is
         // named in the error; the album view shows such a file by its name,
-        // so the title can be filled in and the order tried again.
+        // so the title can be filled in and the order tried again. The tags
+        // as they are now are kept, so that a failure later can put them
+        // back along with the file names.
+        let mut original_metas = Vec::with_capacity(tracks.len());
         let mut metas = Vec::with_capacity(tracks.len());
         for (index, path) in tracks.iter().enumerate() {
             let file_name = file_name_of(path);
-            let mut meta = crate::tags::read(path)
+            let original = crate::tags::read(path)
                 .map(|tags| tags.meta)
                 .unwrap_or_else(|_| TrackMeta {
                     title: title_from_file_name(&file_name),
                     artist: TrackMeta::UNKNOWN_ARTIST.to_string(),
                     ..TrackMeta::pending()
                 });
-            meta.track_number = Some(index as u32 + 1);
-            let meta = meta.for_disk();
-            if let Err(error) = meta.validate() {
+            let mut numbered = original.clone();
+            numbered.track_number = Some(index as u32 + 1);
+            let numbered = numbered.for_disk();
+            if let Err(error) = numbered.validate() {
                 return Err(Error::invalid_request(format!(
                     "\"{file_name}\" cannot be put in order: {}",
                     error.message
                 )));
             }
-            metas.push(meta);
+            original_metas.push(original);
+            metas.push(numbered);
         }
+        let mut write_failures = 0;
+        let mut first_write_failure = None;
         for (path, meta) in tracks.iter().zip(&metas) {
-            crate::tags::write(path, meta, None)?;
+            if let Err(error) = crate::tags::write(path, meta, None) {
+                write_failures += 1;
+                first_write_failure.get_or_insert(error);
+            }
+        }
+        if write_failures > 0 {
+            // Put the tags of the files that were written back, and leave
+            // the file names alone.
+            for (path, meta) in tracks.iter().zip(&original_metas) {
+                let _ = crate::tags::write(path, meta, None);
+            }
+            return Err(Error::internal(format!(
+                "{} of {} tracks could not be renumbered{}: {}",
+                write_failures,
+                tracks.len(),
+                first_write_failure
+                    .map(|error| format!(" (\"{error}\")"))
+                    .unwrap_or_default(),
+                "the album was left as it was"
+            )));
         }
 
         // Then the files. A number's name may still be taken by the track
@@ -1106,13 +1132,15 @@ impl Library {
             let parked_path = parked_at(index, path);
             if let Err(error) = move_file(path, &parked_path) {
                 // Everything parked so far goes back to where it came from,
-                // so that no track is left under a hidden name the library
-                // would not show. A restore that fails itself is reported,
-                // not swallowed: the user then has a hidden file to look at
+                // with the tags it had, so that the album is exactly as it
+                // was. A restore that fails itself is reported, not
+                // swallowed: the user then has a hidden file to look at
                 // rather than a quietly wrong library.
                 let mut unrestored = 0;
-                for (from, _, original) in &parked {
-                    if move_file(from, original).is_err() {
+                for ((from, _, original), meta) in parked.iter().zip(&original_metas) {
+                    if move_file(from, original).is_err()
+                        || crate::tags::write(original, meta, None).is_err()
+                    {
                         unrestored += 1;
                     }
                 }
@@ -1142,7 +1170,7 @@ impl Library {
                     let side_spot = unique_path(&original);
                     move_file(&where_it_is, &side_spot)?;
                     misplaced.push(Rewritten {
-                        old_path: original.to_string_lossy().to_string(),
+                        old_path: self.relative_string(&original)?,
                         new_path: self.relative_string(&side_spot)?,
                         file_name: file_name_of(&side_spot),
                     });

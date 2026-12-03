@@ -134,7 +134,8 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
     setReviewing(playlist !== null && (video === null || isAlbumPlaylist(playlist)));
     if (video) {
       setMeta(video.track);
-    } else if (playlist) {
+    }
+    if (playlist) {
       setTracks(playlist.entries.map(normalizeEntry));
       setBatch(batchFor(playlist));
     }

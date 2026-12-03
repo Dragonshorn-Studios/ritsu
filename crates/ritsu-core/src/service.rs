@@ -114,6 +114,10 @@ pub struct Service {
     adapter: Mutex<Option<EventSink>>,
     hooks: Mutex<Hooks>,
     version: Mutex<String>,
+    /// Serializes the library mutations that rename files (reordering,
+    /// retagging, album edits, covers): they assume the folder stays still
+    /// while they run, which a drag racing a drag would break.
+    library_write_lock: Mutex<()>,
 }
 
 fn display(path: &Path) -> String {
@@ -157,6 +161,7 @@ impl Service {
             adapter: Mutex::new(None),
             hooks: Mutex::new(Hooks::default()),
             version: Mutex::new(VERSION.clone()),
+            library_write_lock: Mutex::new(()),
         });
         if !start_worker {
             return Ok(service);
@@ -552,6 +557,9 @@ impl Service {
     // -- Library ----------------------------------------------------------------
 
     pub fn library_scan(&self) -> Result<LibraryTree> {
+        // Scanning also restores what an interrupted reordering left parked,
+        // so it takes the write lock with the renames it guards.
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         self.library()?.scan()
     }
 
@@ -565,12 +573,14 @@ impl Service {
 
     /// Gives a track, or a whole album, a new cover.
     pub fn library_set_cover(&self, target: &CoverTarget, source: &CoverSource) -> Result<usize> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let also_save_file = self.settings.get().save_album_art_file;
         self.library()?.set_cover(target, source, also_save_file)
     }
 
     /// Changes an album's tags for all of its tracks.
     pub fn library_edit_album(&self, folder: &str, patch: &AlbumPatch) -> Result<AlbumEdit> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let template = self.settings.get().layout_template;
         let rewritten = self.library()?.edit_album(folder, patch, &template)?;
         for entry in &rewritten {
@@ -592,6 +602,7 @@ impl Service {
     /// cannot be done is reported, but the history of the ones that moved —
     /// and of the one parked beside its old name — still follows them.
     pub fn library_reorder(&self, folder: &str, order: &[String]) -> Result<Vec<Rewritten>> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let template = self.settings.get().layout_template;
         let outcome = self.library()?.reorder(folder, order, &template)?;
         // Renames can trade places, so the history is moved in one pass —
@@ -614,6 +625,7 @@ impl Service {
     }
 
     pub fn library_write_tags(&self, file: &str, meta: &TrackMeta) -> Result<Rewritten> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let template = self.settings.get().layout_template;
         let rewritten = self
             .library()?

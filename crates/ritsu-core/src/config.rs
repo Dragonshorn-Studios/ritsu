@@ -148,15 +148,19 @@ impl ConfigStore {
             Err(_) => None,
         };
         // Albums are filed under their own artist now: a layout left at the
-        // earlier default follows once. The marker is a file of its own,
-        // beside the settings rather than a field in them — a field there
-        // would make every earlier build unable to read the settings file,
-        // and reset everything. Its absence also keeps load free of writes:
-        // if the marker cannot be laid down right now, the app starts with
-        // the layout migrated in memory and the marker follows later.
+        // earlier default follows once, and the marker laid down afterwards
+        // keeps a later, deliberate return to the old layout from being
+        // undone. The settings are written before the marker: if that write
+        // cannot be had right now (the file is locked, the disk is full),
+        // no marker is laid and the migration is simply tried again next
+        // start — the app starts either way. The marker is a file of its
+        // own, beside the settings rather than a field in them: a field
+        // there would make every earlier build unable to read the settings
+        // file, and reset everything.
         let marker = paths.roaming.join(".layout-migrated");
+        let migrated_now = !marker.exists();
         let loaded = loaded.map(|mut settings| {
-            if !marker.exists() && settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE {
+            if migrated_now && settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE {
                 settings.layout_template = library::DEFAULT_TEMPLATE.to_string();
             }
             settings
@@ -165,7 +169,7 @@ impl ConfigStore {
             path: paths.config_file(),
             settings: Mutex::new(loaded.unwrap_or_default()),
         };
-        if !marker.exists() {
+        if migrated_now && store.update(store.get()).is_ok() {
             let _ = fs::write(
                 &marker,
                 b"albums are filed under their artist
