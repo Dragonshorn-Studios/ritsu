@@ -1,8 +1,12 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { webLightTheme } from '@fluentui/react-components';
 import { describe, expect, it } from 'vitest';
+
+import { AppProvider } from './AppProvider';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = join(here, '..');
@@ -53,5 +57,17 @@ describe('the window', () => {
     const read = variablesRead(source);
     expect(read.size).toBeGreaterThan(0);
     expect([...read].filter((name) => !defined.has(name))).toEqual([]);
+  });
+
+  it('gives its root provider its size as a style, never as a class', () => {
+    // Fluent copies the provider's class onto every portal it opens, so a
+    // size in a class is a sheet over the window for every tooltip. A server
+    // render is as near as the tests, which have no document, come to it.
+    const html = renderToStaticMarkup(
+      createElement(AppProvider, { theme: webLightTheme, children: 'Content' }),
+    );
+    const root = html.slice(0, html.indexOf('>'));
+    expect(root).toMatch(/ style="[^"]*height:100%/);
+    expect(root).toMatch(/ style="[^"]*background-color:transparent/);
   });
 });
