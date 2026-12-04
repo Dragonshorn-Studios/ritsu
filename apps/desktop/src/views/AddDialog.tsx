@@ -42,9 +42,11 @@ import type { ChangeEvent, Dispatch, SetStateAction } from 'react';
 
 import { api } from '../lib/api';
 import { renderLayout } from '../lib/layout';
+import { findInLibrary, libraryNotes } from '../lib/libraryMatch';
 import { useRitsu } from '../lib/ritsu';
 import { useCommonStyles } from '../components/styles';
 import { isTrackMetaValid, TrackForm } from '../components/TrackForm';
+import type { LibraryTree } from '../lib/types';
 
 type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
 
@@ -94,8 +96,10 @@ const useStyles = makeStyles({
   lifted: { opacity: 0.45 },
   handle: { display: 'flex', cursor: 'grab', color: 'var(--text-secondary)' },
   number: { textAlign: 'right' },
-  // The file the track becomes, under its inputs.
-  file: { gridColumn: '3 / -1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  // The file the track becomes, under its inputs, and whether the library has it.
+  file: { display: 'flex', gridColumn: '3 / -1', columnGap: '8px', minWidth: '0', alignItems: 'baseline' },
+  fileName: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  held: { flexShrink: 0, color: tokens.colorStatusWarningForeground1 },
 });
 
 interface AddDialogProps {
@@ -112,6 +116,10 @@ const FALLBACK_BATCH: BatchTags = {
   genre: '',
   numbered: true,
 };
+
+/** A note from the library, as a warning under the field it is about. */
+const libraryNote = (message: string | null) =>
+  message ? { validationState: 'warning' as const, validationMessage: message } : {};
 
 /**
  * Asks for the tags of a looked-up video, or lets a playlist's tracks be
@@ -130,6 +138,8 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   const [tracks, setTracks] = useState<PlaylistEntry[]>([]);
   const [batch, setBatch] = useState<BatchTags>(FALLBACK_BATCH);
   const [meta, setMeta] = useState<TrackMeta | null>(null);
+  // What the library holds, for the review to say when a name is already there.
+  const [library, setLibrary] = useState<LibraryTree | null>(null);
   // The tracks the app is already carrying: their rows are locked, since
   // an edit there would be lost.
   const [activeUrls, setActiveUrls] = useState<Set<string>>(new Set());
@@ -142,6 +152,13 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
       .listJobs('active', 200)
       .then((jobs) => setActiveUrls(new Set(jobs.map((job) => job.url))))
       .catch(() => undefined);
+    if (result) {
+      // A scan takes a moment, and one that fails only costs the review its notes.
+      api
+        .libraryScan()
+        .then(setLibrary)
+        .catch(() => undefined);
+    }
   }, [result]);
 
   // A new link starts a new review, and one seen before keeps its edits. The
@@ -179,6 +196,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             onClose={onClose}
             onJustThisVideo={video ? () => setReviewing(false) : null}
             activeUrls={activeUrls}
+            library={library}
           />
         ) : video && meta ? (
           <VideoForm
@@ -325,6 +343,7 @@ function PlaylistReview({
   onClose,
   onJustThisVideo,
   activeUrls,
+  library,
 }: FormProps & {
   playlist: PlaylistInfo;
   tracks: PlaylistEntry[];
@@ -333,6 +352,8 @@ function PlaylistReview({
   setBatch: Dispatch<SetStateAction<BatchTags>>;
   /** The tracks the app is already carrying; their rows are locked. */
   activeUrls: Set<string>;
+  /** What the library holds, once it has been scanned. */
+  library: LibraryTree | null;
   /** Offered when the link named a video besides the playlist. */
   onJustThisVideo: (() => void) | null;
 }) {
@@ -344,6 +365,12 @@ function PlaylistReview({
   const [over, setOver] = useState<number | null>(null);
 
   const final = useMemo(() => withBatch(tracks, batch), [tracks, batch]);
+  // What the library holds under the names as they stand.
+  const found = useMemo(
+    () => findInLibrary(library, batch.albumArtist, batch.album, final.map((entry) => entry.track.title)),
+    [library, batch.albumArtist, batch.album, final],
+  );
+  const notes = libraryNotes(found, tracks.length);
   const incomplete = incompleteTrack(tracks);
   // The file each track becomes, by the folder layout.
   const fileOf = (index: number) =>
@@ -392,7 +419,7 @@ function PlaylistReview({
           you see here. Change what is wrong, and drag a track by its handle to put them in order.
         </div>
         <div className={styles.batch}>
-          <Field size="small" label="Album">
+          <Field size="small" label="Album" {...libraryNote(notes.album)}>
             <Input size="small" value={batch.album} onChange={text('album')} disabled={busy} />
           </Field>
           <Field size="small" label="Year">
@@ -406,7 +433,7 @@ function PlaylistReview({
               disabled={busy}
             />
           </Field>
-          <Field size="small" label="Album artist">
+          <Field size="small" label="Album artist" {...libraryNote(notes.artist)}>
             <Input
               size="small"
               value={batch.albumArtist}
@@ -493,8 +520,11 @@ function PlaylistReview({
                     onChange={(_, data) => setTrack(index, { artist: data.value })}
                   />
                 </Field>
-                <span className={mergeClasses(common.muted, styles.file)} title={fileOf(index)}>
-                  {fileOf(index)}
+                <span className={styles.file}>
+                  <span className={mergeClasses(common.muted, styles.fileName)} title={fileOf(index)}>
+                    {fileOf(index)}
+                  </span>
+                  {found.held.has(track.title) && <span className={styles.held}>In your library</span>}
                 </span>
               </div>
             );
