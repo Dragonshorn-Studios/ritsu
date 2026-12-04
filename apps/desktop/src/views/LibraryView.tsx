@@ -627,7 +627,7 @@ function TrackList({
             {onReorder && (
               <span
                 className={styles.handle}
-                title="Drag to put the album in order"
+                aria-label="Drag to put the album in order"
                 draggable
                 onDragStart={(event) => {
                   setDragging(index);
