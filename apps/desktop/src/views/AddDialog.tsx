@@ -448,7 +448,7 @@ function PlaylistReview({
               >
                 <span
                   className={styles.handle}
-                  title="Drag to put the tracks in order"
+                  aria-label="Drag to put the tracks in order"
                   draggable={!busy}
                   onDragStart={(event) => {
                     setDragging(index);
