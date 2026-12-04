@@ -1,5 +1,5 @@
+import { useEffect } from 'react';
 import {
-  FluentProvider,
   Spinner,
   Title2,
   Body1,
@@ -12,14 +12,13 @@ import { useCommonStyles } from './components/styles';
 import { RitsuProvider, useRitsu } from './lib/ritsu';
 import { Nav } from './shell/Nav';
 import { TitleBar } from './shell/TitleBar';
+import { AppProvider } from './theme/AppProvider';
 import { QueueView } from './views/QueueView';
 import { LibraryView } from './views/LibraryView';
 import { SettingsView } from './views/SettingsView';
 import { SetupDialog } from './views/SetupDialog';
 
 const useStyles = makeStyles({
-  // Transparent, so that the Windows material behind the window shows.
-  provider: { height: '100%', backgroundColor: 'transparent' },
   app: {
     display: 'flex',
     flexDirection: 'column',
@@ -35,32 +34,51 @@ function Shell() {
   const common = useCommonStyles();
   const { ready, failure, theme, view, settings, snapshot } = useRitsu();
 
+  // A file or a link let go anywhere but on a row that takes it must come to
+  // nothing: left to the browser, a file is opened in place of the app. A row
+  // cancels the event for itself and keeps its own cursor.
+  useEffect(() => {
+    const onDragOver = (event: DragEvent) => {
+      if (!event.defaultPrevented && event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'none';
+        event.preventDefault();
+      }
+    };
+    const onDrop = (event: DragEvent) => event.preventDefault();
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, []);
+
   // Until the first snapshot arrives nothing can be shown; the window is
   // still hidden at this point anyway.
   if (failure) {
     return (
-      <FluentProvider theme={theme} className={styles.provider}>
+      <AppProvider theme={theme}>
         <div className={common.empty}>
           <Title2>Ritsu could not start</Title2>
           <Body1>{failure}</Body1>
         </div>
-      </FluentProvider>
+      </AppProvider>
     );
   }
   if (!ready || !snapshot) {
     return (
-      <FluentProvider theme={theme} className={styles.provider}>
+      <AppProvider theme={theme}>
         <div className={common.empty}>
           <Spinner size="medium" label="Starting Ritsu" />
         </div>
-      </FluentProvider>
+      </AppProvider>
     );
   }
 
   const needsSetup = !settings.libraryDir || !snapshot.engine.ready;
 
   return (
-    <FluentProvider theme={theme} className={styles.provider}>
+    <AppProvider theme={theme}>
       <div className={styles.app}>
         <TitleBar />
         <div className={styles.body}>
@@ -74,7 +92,7 @@ function Shell() {
         <ToastHost />
         {needsSetup && <SetupDialog />}
       </div>
-    </FluentProvider>
+    </AppProvider>
   );
 }
 

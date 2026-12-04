@@ -141,9 +141,9 @@ const useStyles = makeStyles({
   actions: { display: 'flex', flexShrink: '0', gap: '2px' },
   // A track being dragged into a new place in its album.
   handle: { display: 'flex', flexShrink: 0, cursor: 'grab', color: 'var(--text-secondary)' },
-  dropHere: { boxShadow: '0 -2px 0 0 var(--brand)' },
+  dropHere: { boxShadow: `0 -2px 0 0 ${tokens.colorBrandForeground1}` },
   // Dragged downward, the track lands below the row it is over.
-  dropBelow: { boxShadow: '0 2px 0 0 var(--brand)' },
+  dropBelow: { boxShadow: `0 2px 0 0 ${tokens.colorBrandForeground1}` },
   lifted: { opacity: 0.45 },
   trackCover: {
     display: 'flex',
