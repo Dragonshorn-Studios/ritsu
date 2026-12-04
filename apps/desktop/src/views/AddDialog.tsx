@@ -133,6 +133,9 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   // The tracks the app is already carrying: their rows are locked, since
   // an edit there would be lost.
   const [activeUrls, setActiveUrls] = useState<Set<string>>(new Set());
+  // The lookup the state above was made for. Nothing yet on the first render,
+  // so that the form is made there too, whatever the dialog opens with.
+  const [startedWith, setStartedWith] = useState<ProbeResult | null | undefined>(undefined);
 
   useEffect(() => {
     api
@@ -141,18 +144,18 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
       .catch(() => undefined);
   }, [result]);
 
-  useEffect(() => {
+  // A new link starts a new review, and one seen before keeps its edits. The
+  // review is started while rendering, not in an effect afterwards: the frame
+  // that opens the dialog must already hold the form. Opened empty, a dialog
+  // takes the focus onto itself, and its focus trap is never armed after that:
+  // every field clicked in it then gives the focus up a moment later.
+  if (result !== startedWith) {
+    setStartedWith(result);
     setReviewing(playlist !== null && (video === null || isAlbumPlaylist(playlist)));
-    if (video) {
-      setMeta(video.track);
-    }
-    if (playlist) {
-      setTracks(playlist.entries.map(normalizeEntry));
-      setBatch(batchFor(playlist));
-    }
-    // A new link starts a new review; an old one keeps its edits.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [result]);
+    setTracks(playlist?.entries.map(normalizeEntry) ?? []);
+    setBatch(playlist ? batchFor(playlist) : FALLBACK_BATCH);
+    setMeta(video?.track ?? null);
+  }
 
   return (
     <Dialog
