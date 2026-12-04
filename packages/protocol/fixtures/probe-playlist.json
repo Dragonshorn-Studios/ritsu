@@ -9,13 +9,31 @@
       "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
       "title": "Rick Astley - Never Gonna Give You Up (Official Video) [4K Remaster]",
       "channel": "Rick Astley",
-      "durationSec": 213
+      "durationSec": 213,
+      "track": {
+        "title": "Never Gonna Give You Up",
+        "artist": "Rick Astley",
+        "album": "",
+        "albumArtist": "",
+        "trackNumber": null,
+        "year": null,
+        "genre": ""
+      }
     },
     {
       "url": "https://www.youtube.com/watch?v=abc123DEF-_",
       "title": "[Private video]",
       "channel": null,
-      "durationSec": null
+      "durationSec": null,
+      "track": {
+        "title": "[Private video]",
+        "artist": "Unknown Artist",
+        "album": "",
+        "albumArtist": "",
+        "trackNumber": null,
+        "year": null,
+        "genre": ""
+      }
     }
   ]
 }

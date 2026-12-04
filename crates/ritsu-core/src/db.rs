@@ -388,6 +388,32 @@ impl Db {
             params![old_path, new_path],
         )?)
     }
+
+    /// Points jobs at files that were renamed, for a whole reordering at
+    /// once. Renames can trade places — track two taking the name track one
+    /// is giving up — and applying them one by one would then move a row
+    /// onto a path another row is about to leave, pointing two jobs at one
+    /// file. So every rename first goes to a name of its own, and only then
+    /// to its destination; both passes run in one transaction, so the
+    /// history is either wholly before or wholly after the reordering.
+    pub fn retarget_all(&self, renames: &[(String, String)]) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db lock");
+        let transaction = conn.transaction()?;
+        for (index, (old, _)) in renames.iter().enumerate() {
+            transaction.execute(
+                "UPDATE jobs SET file_path = ?2 WHERE file_path = ?1",
+                params![old, format!("{old}\u{2026}{}", index + 1)],
+            )?;
+        }
+        for (index, (old, new)) in renames.iter().enumerate() {
+            transaction.execute(
+                "UPDATE jobs SET file_path = ?2 WHERE file_path = ?1",
+                params![format!("{old}\u{2026}{}", index + 1), new],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -510,6 +536,43 @@ mod tests {
         assert!(!db.delete(done.id).unwrap());
         db.insert(&job("https://youtu.be/y")).unwrap();
         assert_eq!(db.clear_finished().unwrap(), 0);
+    }
+
+    #[test]
+    fn retargeting_a_whole_reordering_survives_renames_that_trade_places() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let with_file = |url: &str, file: &str| {
+            let mut job = db.insert(&job(url)).unwrap();
+            job.file_path = Some(file.into());
+            db.update(&job).unwrap();
+            job
+        };
+        let one = with_file("https://youtu.be/one", "A/01 - Same.mp3");
+        let two = with_file("https://youtu.be/two", "A/02 - Same.mp3");
+
+        // The renames of a swap: each file takes the name the other gives up.
+        let renames = vec![
+            ("A/01 - Same.mp3".to_string(), "A/02 - Same.mp3".to_string()),
+            ("A/02 - Same.mp3".to_string(), "A/01 - Same.mp3".to_string()),
+        ];
+        db.retarget_all(&renames).unwrap();
+        assert_eq!(
+            db.get(one.id).unwrap().unwrap().file_path.as_deref(),
+            Some("A/02 - Same.mp3")
+        );
+        assert_eq!(
+            db.get(two.id).unwrap().unwrap().file_path.as_deref(),
+            Some("A/01 - Same.mp3")
+        );
+        // Nothing is left at an intermediate name.
+        let stale = db
+            .list(JobFilter::Finished, 50)
+            .unwrap()
+            .into_iter()
+            .filter(|job| job.file_path.as_deref().unwrap_or("").contains('…'))
+            .count();
+        assert_eq!(stale, 0);
     }
 
     #[test]

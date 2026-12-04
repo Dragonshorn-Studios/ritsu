@@ -174,6 +174,18 @@ pub async fn library_edit_album(
 }
 
 #[tauri::command]
+pub async fn library_reorder(
+    path: String,
+    order: Vec<String>,
+    service: Core<'_>,
+) -> Result<Vec<Rewritten>> {
+    blocking(service.inner(), move |service| {
+        service.library_reorder(&path, &order)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn library_write_tags(
     path: String,
     meta: TrackMeta,

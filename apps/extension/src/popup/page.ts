@@ -3,7 +3,11 @@
  * from the window itself so the rules can be tested without one.
  */
 import {
+  batchFor,
+  isAlbumPlaylist,
   isActive,
+  withBatch,
+  type BatchTags,
   type EnqueueItem,
   type Job,
   type PlaylistEntry,
@@ -32,9 +36,19 @@ export type Form = {
    */
   checking: boolean;
   /** Where "Back" leads: to the paste box, or to the page the form was opened from. */
-  back: Paste | Saved;
+  back: Paste | Saved | Playlist;
 };
-export type Playlist = { kind: 'playlist'; probe: PlaylistProbe; known: Job[] };
+/** A playlist to review before it is downloaded. */
+export type Playlist = {
+  kind: 'playlist';
+  probe: PlaylistProbe;
+  /** The downloads the app already has for the entries. */
+  known: Job[];
+  /** What every track is given on top of its own title and artist. */
+  batch: BatchTags;
+  /** The video the link named besides the playlist, when it is offered on its own. */
+  video?: TrackProbe;
+};
 export type Working = { kind: 'working'; jobs: Job[] };
 
 /** What the popup shows for a page. */
@@ -66,15 +80,6 @@ export function tagsOf(track: TrackMeta, single: boolean): TrackMeta {
 }
 
 /** What downloading a whole playlist asks for; each entry is tagged from its own metadata. */
-export function playlistItems(playlist: PlaylistInfo): EnqueueItem[] {
-  return playlist.entries.map((entry) => ({
-    url: entry.url,
-    track: null,
-    title: entry.title,
-    durationSec: entry.durationSec,
-  }));
-}
-
 export type SettledView = Working | Saved;
 
 /**
@@ -168,7 +173,8 @@ export type PageStep =
   /** The video is downloading right now, or is in the library already. */
   | { step: 'settled'; view: SettledView }
   | { step: 'form'; probe: TrackProbe }
-  | { step: 'playlist'; probe: PlaylistProbe; known: Job[] };
+  /** The playlist to review; `video` is the one the link named besides it. */
+  | { step: 'playlist'; probe: PlaylistProbe; known: Job[]; video?: TrackProbe };
 
 /**
  * What to show for a link, step by step. What the app already knows about it
@@ -195,15 +201,51 @@ export async function* openPage(
     return;
   }
   const probe = kept ?? (await source.probe(link));
+  // A link to a video inside an album opens on the album, which is what the
+  // link shares; the video stays a click away.
+  const beside = probe.kind === 'track' ? (probe.playlist ?? null) : null;
+  if (probe.kind === 'track' && beside && isAlbumPlaylist(beside)) {
+    const known = await source.history(beside.entries.map((entry) => entry.url));
+    yield { step: 'playlist', probe: { ...beside, kind: 'playlist' }, known, video: probe };
+    return;
+  }
   if (probe.kind === 'track') {
     yield { step: 'form', probe };
     return;
   }
-  yield {
-    step: 'playlist',
-    probe,
-    known: await source.history(probe.entries.map((entry) => entry.url)),
-  };
+  const known = await source.history(probe.entries.map((entry) => entry.url));
+  yield { step: 'playlist', probe, known };
+}
+
+/** A playlist to review, its tags starting out as suggested. */
+export function reviewOf(probe: PlaylistInfo, known: Job[], video?: TrackProbe): Playlist {
+  // A playlist beside a video comes without the kind a playlist page has.
+  const full: PlaylistProbe = { ...probe, kind: 'playlist' };
+  return { kind: 'playlist', probe: full, known, batch: batchFor(full), ...(video ? { video } : {}) };
+}
+
+/** The form for the one video of a link that named an album too; Back returns to the album. */
+export function justVideo(review: Playlist): Form | null {
+  return review.video
+    ? {
+        kind: 'form',
+        probe: review.video,
+        track: review.video.track,
+        single: false,
+        checking: false,
+        back: review,
+      }
+    : null;
+}
+
+/** What a playlist is downloaded with once its tags were checked. */
+export function reviewItems(review: Playlist): EnqueueItem[] {
+  return withBatch(review.probe.entries, review.batch).map((entry) => ({
+    url: entry.url,
+    track: entry.track,
+    title: entry.title,
+    durationSec: entry.durationSec,
+  }));
 }
 
 /** The state to show after a step. What the user typed into a form that stays is kept. */
@@ -213,17 +255,24 @@ export function after(step: PageStep, current: PageState): PageState {
       return { kind: 'loading', message: 'Looking up the video…' };
     case 'settled':
       return step.view;
-    case 'kept':
-      return step.probe.kind === 'track'
-        ? {
+    case 'kept': {
+      const { probe } = step;
+      if (probe.kind === 'playlist') {
+        return reviewOf(probe, []);
+      }
+      // An album beside the video is reviewed first; the video stays a click away.
+      const beside = probe.playlist;
+      return beside && isAlbumPlaylist(beside)
+        ? reviewOf(beside, [], probe)
+        : {
             kind: 'form',
-            probe: step.probe,
-            track: step.probe.track,
+            probe,
+            track: probe.track,
             single: false,
             checking: true,
             back: { kind: 'paste' },
-          }
-        : { kind: 'playlist', probe: step.probe, known: [] };
+          };
+    }
     case 'form':
       return current.kind === 'form' && current.probe.url === step.probe.url
         ? { ...current, checking: false }
@@ -236,9 +285,10 @@ export function after(step: PageStep, current: PageState): PageState {
             back: { kind: 'paste' },
           };
     case 'playlist':
+      // The playlist may have been on screen from what was kept: its tags are kept then.
       return current.kind === 'playlist' && current.probe.url === step.probe.url
         ? { ...current, known: step.known }
-        : { kind: 'playlist', probe: step.probe, known: step.known };
+        : reviewOf(step.probe, step.known, step.video);
     default:
       return current;
   }

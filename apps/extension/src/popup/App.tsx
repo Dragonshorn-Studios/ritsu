@@ -25,13 +25,19 @@ import {
 } from '@fluentui/react-components';
 import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
+  countOf,
   describeJob,
+  entryTrack,
+  trackLabel,
+  incompleteTrack,
   isActive,
   playlistChoice,
   playlistSummary,
-  trackLabel,
+  withBatch,
+  type BatchTags,
   type EnqueueItem,
   type Job,
+  type PlaylistEntry,
   type PlaylistInfo,
   type TrackMeta,
 } from '@ritsu/protocol';
@@ -44,14 +50,16 @@ import {
   againOf,
   downloadsOf,
   editOf,
+  justVideo,
   openPage,
-  playlistItems,
+  reviewOf,
+  reviewItems,
   singleAlbum,
   tagsOf,
   type Form,
   type PageSource,
   type PageState,
-  type PlaylistProbe,
+  type Playlist,
 } from './page';
 import { ProbeCache } from './probeCache';
 
@@ -96,6 +104,7 @@ const useStyles = makeStyles({
   fields: { display: 'grid', gridTemplateColumns: '1fr 1fr', ...shorthands.gap('8px', '10px'), marginTop: '12px' },
   wide: { gridColumn: '1 / -1' },
   stack: { display: 'flex', flexDirection: 'column', ...shorthands.gap('2px') },
+  batch: { display: 'grid', gridTemplateColumns: '3fr 1fr', columnGap: '8px', rowGap: '8px' },
   entries: {
     maxHeight: '240px',
     overflowY: 'auto',
@@ -505,12 +514,49 @@ export function App() {
             onAgain={() => void open(state.probe.url, { again: true })}
             onBack={() => leave(state.back)}
             onDownload={(items) => void download(items)}
+            onReview={async (playlist) => {
+              // Going back to a review for this playlist keeps it as it was;
+              // otherwise the review is built afresh, with the downloads the
+              // app already has for the entries.
+              if (state.back.kind === 'playlist' && state.back.probe.url === playlist.url) {
+                leave(state.back);
+                return;
+              }
+              const known = await connection.current
+                ?.history(playlist.entries.map((entry) => entry.url))
+                .catch(() => []);
+              if (known) {
+                leave(reviewOf(playlist, known, state.probe));
+              }
+            }}
           />
         )}
 
         {state.kind === 'playlist' && (
           <>
-            <PlaylistBody probe={state.probe} known={state.known} />
+            <PlaylistReview
+              state={state}
+              onTrack={(index, patch) =>
+                setState((current) =>
+                  current.kind === 'playlist'
+                    ? {
+                        ...current,
+                        probe: {
+                          ...current.probe,
+                          entries: current.probe.entries.map((entry, at): PlaylistEntry =>
+                            at === index ? { ...entry, track: { ...entryTrack(entry), ...patch } } : entry,
+                          ),
+                        },
+                      }
+                    : current,
+                )
+              }
+              onBatch={(patch) =>
+                setState((current) =>
+                  current.kind === 'playlist' ? { ...current, batch: { ...current.batch, ...patch } } : current,
+                )
+              }
+            />
             <div className={styles.actions}>
               <Button
                 appearance="subtle"
@@ -523,11 +569,26 @@ export function App() {
               <Button appearance="secondary" size="small" onClick={() => leave({ kind: 'paste' })}>
                 Back
               </Button>
+              {state.video && (
+                <Button
+                  appearance="secondary"
+                  size="small"
+                  onClick={() => {
+                    const form = justVideo(state);
+                    if (form) {
+                      leave(form);
+                    }
+                  }}
+                >
+                  Just this video
+                </Button>
+              )}
               <Button
                 appearance="primary"
                 className={styles.grow}
                 icon={<ArrowDownload20Regular />}
-                onClick={() => void download(playlistItems(state.probe))}
+                disabled={incompleteTrack(state.probe.entries) !== null}
+                onClick={() => void download(reviewItems(state))}
               >
                 Download all {state.probe.entries.length}
               </Button>
@@ -566,11 +627,11 @@ export function App() {
 function BesidePlaylist({
   playlist,
   disabled,
-  onDownload,
+  onReview,
 }: {
   playlist: PlaylistInfo;
   disabled: boolean;
-  onDownload: () => void;
+  onReview: () => void;
 }) {
   const styles = useStyles();
   const choice = playlistChoice(playlist);
@@ -587,7 +648,7 @@ function BesidePlaylist({
         size="small"
         icon={<ArrowDownload20Regular />}
         disabled={disabled}
-        onClick={onDownload}
+        onClick={onReview}
       >
         {choice?.whole}
       </Button>
@@ -603,6 +664,7 @@ function FormView({
   onAgain,
   onBack,
   onDownload,
+  onReview,
 }: {
   state: Form;
   onTrack: (track: TrackMeta) => void;
@@ -610,6 +672,8 @@ function FormView({
   onAgain: () => void;
   onBack: () => void;
   onDownload: (items: EnqueueItem[]) => void;
+  /** Opens the review of the playlist the link named. */
+  onReview: (playlist: PlaylistInfo) => void;
 }) {
   const styles = useStyles();
   const playlist = state.probe.playlist;
@@ -638,7 +702,7 @@ function FormView({
           <BesidePlaylist
             playlist={playlist}
             disabled={state.checking}
-            onDownload={() => onDownload(playlistItems(playlist))}
+            onReview={() => onReview(playlist)}
           />
         )}
         <TrackFields value={state.track} single={state.single} onChange={onTrack} onSingleChange={onSingle} />
@@ -680,42 +744,102 @@ function FormView({
 }
 
 
-/** A playlist, marking the entries the app already has. */
-function PlaylistBody({ probe, known }: { probe: PlaylistProbe; known: Job[] }) {
+/** The tracks of a playlist to check before they are downloaded. */
+function PlaylistReview({ state, onTrack, onBatch }: {
+  state: Playlist;
+  onTrack: (index: number, patch: Partial<TrackMeta>) => void;
+  onBatch: (patch: Partial<BatchTags>) => void;
+}) {
   const styles = useStyles();
-  const downloads = downloadsOf(probe.entries, known);
-  const saved = probe.entries.filter((entry) => downloads.get(entry.url)?.status === 'done').length;
+  const downloads = downloadsOf(state.probe.entries, state.known);
+  const saved = state.probe.entries.filter((entry) => downloads.get(entry.url)?.status === 'done').length;
+  const final = withBatch(state.probe.entries, state.batch);
+  const incomplete = incompleteTrack(state.probe.entries);
+
+  const number = (field: 'year') => (
+    _event: ChangeEvent<HTMLInputElement>,
+    data: { value: string },
+  ) => onBatch({ [field]: countOf(data.value) });
+  const textField = (field: 'album' | 'albumArtist' | 'genre') => (
+    _event: ChangeEvent<HTMLInputElement>,
+    data: { value: string },
+  ) => onBatch({ [field]: data.value });
 
   return (
     <div className={styles.body}>
-      <div className={styles.stack}>
-        <Subtitle2>{probe.title}</Subtitle2>
-        <Caption1 className={styles.muted}>{playlistSummary(probe)}</Caption1>
-        {saved > 0 && (
-          <Caption1 className={styles.muted}>
-            {saved === 1 ? 'One of them is already' : saved === probe.entries.length ? 'All of them are already' : `${saved} of them are already`}{' '}
-            in your library.
-          </Caption1>
-        )}
+      <Subtitle2>{state.probe.title}</Subtitle2>
+      <Caption1 className={styles.muted}>{playlistSummary(state.probe)}</Caption1>
+      {saved > 0 && (
+        <Caption1 className={styles.muted}>
+          {saved === 1 ? 'One of them is already' : saved === state.probe.entries.length ? 'All of them are already' : `${saved} of them are already`}{' '}
+          in your library.
+        </Caption1>
+      )}
+      <div className={styles.batch}>
+        <Field size="small" label="Album">
+          <Input size="small" value={state.batch.album} onChange={textField('album')} />
+        </Field>
+        <Field size="small" label="Year">
+          <Input
+            size="small"
+            type="number"
+            min={0}
+            max={9999}
+            value={state.batch.year === null ? '' : String(state.batch.year)}
+            onChange={number('year')}
+          />
+        </Field>
+        <Field size="small" label="Album artist">
+          <Input size="small" value={state.batch.albumArtist} onChange={textField('albumArtist')} />
+        </Field>
+        <Field size="small" label="Genre">
+          <Input size="small" value={state.batch.genre} onChange={textField('genre')} />
+        </Field>
       </div>
+      <Checkbox
+        label="Number the tracks in order"
+        checked={state.batch.numbered}
+        onChange={(_, data) => onBatch({ numbered: data.checked === true })}
+      />
       <div className={styles.entries}>
-        {probe.entries.map((entry, index) => {
+        {state.probe.entries.map((entry, index) => {
           const download = downloads.get(entry.url);
+          const track = final[index]!.track;
           return (
             <div key={`${entry.url}-${index}`} className={styles.entry}>
               <span
                 className={mergeClasses(download ? undefined : styles.muted, styles.entryIndex)}
                 title={download ? describeJob(download) : undefined}
               >
-                {download ? <StatusIcon job={download} /> : index + 1}
+                {download ? <StatusIcon job={download} /> : state.batch.numbered ? index + 1 : ''}
               </span>
-              <span className={styles.entryTitle} title={entry.title}>
-                {entry.title}
-              </span>
+              <div className={styles.grow}>
+                <Input
+                  size="small"
+                  aria-label={`Title of track ${index + 1}`}
+                  value={track.title}
+                  // The app is already carrying this track, so an edit here would be lost; one that failed or was cancelled can be corrected before it is queued again.
+                  disabled={download !== undefined && isActive(download.status)}
+                  onChange={(_, data) => onTrack(index, { title: data.value })}
+                />
+                <Input
+                  size="small"
+                  aria-label={`Artist of track ${index + 1}`}
+                  value={track.artist}
+                  // The app is already carrying this track, so an edit here would be lost; one that failed or was cancelled can be corrected before it is queued again.
+                  disabled={download !== undefined && isActive(download.status)}
+                  onChange={(_, data) => onTrack(index, { artist: data.value })}
+                />
+              </div>
             </div>
           );
         })}
       </div>
+      {incomplete && (
+        <Caption1 className={styles.failed}>
+          Track {state.probe.entries.indexOf(incomplete) + 1} needs a title and an artist.
+        </Caption1>
+      )}
     </div>
   );
 }

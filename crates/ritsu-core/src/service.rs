@@ -43,6 +43,18 @@ fn video_id_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The tags a job starts with for a playlist entry, and whether they are
+/// final. An entry sent back with a title in its `track` was seen and
+/// confirmed, so its video is not looked up again; otherwise they are what
+/// the video's title says, to be looked up before downloading.
+fn entry_tags(entry: &PlaylistEntry) -> (TrackMeta, bool) {
+    if entry.is_tagged() {
+        (entry.track.clone(), true)
+    } else {
+        (metadata::provisional(entry), false)
+    }
+}
+
 /// Brings the main window to the front.
 pub type WindowHook = Arc<dyn Fn() + Send + Sync>;
 /// Receives a job that just finished.
@@ -102,6 +114,11 @@ pub struct Service {
     adapter: Mutex<Option<EventSink>>,
     hooks: Mutex<Hooks>,
     version: Mutex<String>,
+    /// Serializes the library mutations that rename files (reordering,
+    /// retagging, album edits, covers, a download being filed): they assume
+    /// the folder stays still while they run, which a drag racing a drag or
+    /// racing a download would break. Shared with the queue worker.
+    library_write_lock: Arc<Mutex<()>>,
 }
 
 fn display(path: &Path) -> String {
@@ -129,12 +146,23 @@ impl Service {
         let settings = Arc::new(ConfigStore::load(&paths)?);
         let db = Arc::new(Db::open(&paths.db_file())?);
         let engine = Arc::new(EngineManager::new(paths.clone()));
-        let queue = if start_worker {
-            Queue::start(Arc::clone(&db), Arc::clone(&settings), Arc::clone(&engine))
-        } else {
-            Queue::dormant(Arc::clone(&db), Arc::clone(&settings), Arc::clone(&engine))
-        };
         let (events, _) = broadcast::channel(512);
+        let library_write_lock = Arc::new(Mutex::new(()));
+        let queue = if start_worker {
+            Queue::start(
+                Arc::clone(&db),
+                Arc::clone(&settings),
+                Arc::clone(&engine),
+                Arc::clone(&library_write_lock),
+            )
+        } else {
+            Queue::dormant(
+                Arc::clone(&db),
+                Arc::clone(&settings),
+                Arc::clone(&engine),
+                Arc::clone(&library_write_lock),
+            )
+        };
         let service = Arc::new(Self {
             paths,
             settings,
@@ -145,6 +173,7 @@ impl Service {
             adapter: Mutex::new(None),
             hooks: Mutex::new(Hooks::default()),
             version: Mutex::new(VERSION.clone()),
+            library_write_lock,
         });
         if !start_worker {
             return Ok(service);
@@ -299,6 +328,8 @@ impl Service {
     }
 
     /// Queues the videos of a playlist as individual jobs that share a batch.
+    /// Entries that come with tags were seen by the user and are used as they
+    /// are; for the others the worker works the tags out before downloading.
     pub fn enqueue_playlist(
         &self,
         title: &str,
@@ -309,10 +340,11 @@ impl Service {
             .iter()
             .take(MAX_PLAYLIST_ENTRIES)
             .map(|entry| {
-                let mut job = self.draft(&entry.url, None, source)?;
-                // Flat playlist entries already know their title and channel;
-                // the worker looks up the full tags before downloading.
-                job.track = metadata::provisional(entry);
+                let (track, confirmed) = entry_tags(entry);
+                let mut job = self.draft(&entry.url, confirmed.then_some(&track), source)?;
+                if !confirmed {
+                    job.track = track;
+                }
                 job.title = entry.title.clone();
                 Ok(job)
             })
@@ -448,6 +480,7 @@ impl Service {
     }
 
     pub fn remove(&self, id: i64, delete_file: bool) -> Result<()> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let job = self.job(id)?;
         if job.status.is_active() {
             return Err(Error::invalid_request(
@@ -537,6 +570,9 @@ impl Service {
     // -- Library ----------------------------------------------------------------
 
     pub fn library_scan(&self) -> Result<LibraryTree> {
+        // Scanning also restores what an interrupted reordering left parked,
+        // so it takes the write lock with the renames it guards.
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         self.library()?.scan()
     }
 
@@ -550,12 +586,14 @@ impl Service {
 
     /// Gives a track, or a whole album, a new cover.
     pub fn library_set_cover(&self, target: &CoverTarget, source: &CoverSource) -> Result<usize> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let also_save_file = self.settings.get().save_album_art_file;
         self.library()?.set_cover(target, source, also_save_file)
     }
 
     /// Changes an album's tags for all of its tracks.
     pub fn library_edit_album(&self, folder: &str, patch: &AlbumPatch) -> Result<AlbumEdit> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let template = self.settings.get().layout_template;
         let rewritten = self.library()?.edit_album(folder, patch, &template)?;
         for entry in &rewritten {
@@ -572,7 +610,35 @@ impl Service {
         })
     }
 
+    /// Numbers an album's tracks in a new order, 1 onward. Returns where
+    /// each file came from and ended up, in the new order. A rename that
+    /// cannot be done is reported, but the history of the ones that moved —
+    /// and of the one parked beside its old name — still follows them.
+    pub fn library_reorder(&self, folder: &str, order: &[String]) -> Result<Vec<Rewritten>> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
+        let template = self.settings.get().layout_template;
+        let outcome = self.library()?.reorder(folder, order, &template)?;
+        // Renames can trade places, so the history is moved in one pass —
+        // before the failure is reported, so that it stays consistent with
+        // the files that did move.
+        let renames = outcome
+            .rewritten
+            .iter()
+            .chain(outcome.misplaced.iter())
+            .map(|entry| (entry.old_path.clone(), entry.new_path.clone()));
+        self.db.retarget_all(&renames.collect::<Vec<_>>())?;
+        if outcome.failed_renames > 0 {
+            return Err(Error::internal(format!(
+                "The tracks were renumbered, but {} file(s) could not be renamed; \
+                 the rest are in their new order",
+                outcome.failed_renames
+            )));
+        }
+        Ok(outcome.rewritten)
+    }
+
     pub fn library_write_tags(&self, file: &str, meta: &TrackMeta) -> Result<Rewritten> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
         let template = self.settings.get().layout_template;
         let rewritten = self
             .library()?
@@ -704,6 +770,176 @@ mod tests {
             thumbnail: None,
             duration_sec: None,
         }
+    }
+
+    #[test]
+    fn an_unconfirmed_playlist_entry_keeps_its_lookup() {
+        let service = service();
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let engine = service.paths().engine_dir();
+        fs::create_dir_all(engine.join("ffmpeg")).unwrap();
+        fs::write(engine.join("yt-dlp.exe"), b"").unwrap();
+        fs::write(engine.join("ffmpeg").join("ffmpeg.exe"), b"").unwrap();
+
+        let mut entry = PlaylistEntry {
+            url: "https://youtu.be/abc".into(),
+            title: "Alohaii - Here We Go [MV]".into(),
+            channel: Some("Alohaii".into()),
+            duration_sec: Some(189),
+            track: TrackMeta::pending(),
+        };
+        // A cleared title marks the entry as not seen by anyone.
+        entry.track.title.clear();
+        let jobs = service
+            .enqueue_playlist("Virtual Paradise", &[entry], JobSource::App)
+            .unwrap();
+        let job = jobs.first().unwrap();
+        // The tags are what the title says, and the worker looks the video up
+        // before downloading, which is where the real metadata comes from.
+        assert!(job.probe_pending);
+        assert_eq!(job.track.title, "Here We Go");
+        assert_eq!(job.track.artist, "Alohaii");
+    }
+
+    #[test]
+    fn a_reorder_through_the_service_moves_the_history_with_the_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library_dir = root.join("music").to_string_lossy().into_owned();
+        let service = Service::idle(AppPaths {
+            roaming: root.join("roaming"),
+            local: root.join("local"),
+        })
+        .unwrap();
+        service
+            .save_settings(Settings {
+                library_dir: Some(library_dir.clone()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let write = |name: &str, title: &str, number: u32| {
+            let path = root.join(format!("music/Artist/Album/{name}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut frame = vec![0xFF, 0xFB, 0x90, 0x64];
+            frame.resize(417, 0);
+            fs::write(&path, frame.repeat(4)).unwrap();
+            let tags = TrackMeta {
+                title: title.into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                album_artist: String::new(),
+                track_number: Some(number),
+                year: None,
+                genre: String::new(),
+            };
+            crate::tags::write(&path, &tags, None).unwrap();
+            let mut job = Job::new(format!("https://youtu.be/{title}"), JobSource::App);
+            job.track.title = title.into();
+            job.file_path = Some(format!("Artist/Album/{name}"));
+            job.set_status(JobStatus::Done);
+            service.db.insert(&job).unwrap()
+        };
+        let one = write("01 - One.mp3", "One", 1);
+        let two = write("02 - Two.mp3", "Two", 2);
+
+        let rewritten = service
+            .library_reorder(
+                "Artist/Album",
+                &[
+                    "Artist/Album/02 - Two.mp3".into(),
+                    "Artist/Album/01 - One.mp3".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(rewritten.len(), 2);
+        // The history follows the files.
+        assert_eq!(
+            service.job(one.id).unwrap().file_path.as_deref(),
+            Some("Artist/Album/02 - One.mp3")
+        );
+        assert_eq!(
+            service.job(two.id).unwrap().file_path.as_deref(),
+            Some("Artist/Album/01 - Two.mp3")
+        );
+    }
+
+    #[test]
+    fn a_confirmed_playlist_entry_is_persisted_final() {
+        let service = service();
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        // The queue checks its engine before it takes an entry; the test's
+        // stand-in files are never run, as nothing reaches downloading here.
+        let engine = service.paths().engine_dir();
+        fs::create_dir_all(engine.join("ffmpeg")).unwrap();
+        fs::write(engine.join("yt-dlp.exe"), b"").unwrap();
+        fs::write(engine.join("ffmpeg").join("ffmpeg.exe"), b"").unwrap();
+
+        let mut entry = PlaylistEntry {
+            url: "https://youtu.be/abc".into(),
+            title: "Alohaii - Here We Go [MV]".into(),
+            channel: Some("Alohaii".into()),
+            duration_sec: Some(189),
+            track: TrackMeta::pending(),
+        };
+        entry.track = TrackMeta {
+            title: "Here We Go (feat. kyOresu)".into(),
+            artist: "Alohaii, Kyoresu".into(),
+            album: "Virtual Paradise".into(),
+            album_artist: "Alohaii".into(),
+            track_number: Some(1),
+            year: Some(2023),
+            genre: String::new(),
+        };
+        let jobs = service
+            .enqueue_playlist("Virtual Paradise", &[entry], JobSource::App)
+            .unwrap();
+        let job = jobs.first().unwrap();
+        // Exactly what was reviewed, and no lookup that would overwrite it.
+        assert!(!job.probe_pending);
+        assert_eq!(job.track.title, "Here We Go (feat. kyOresu)");
+        assert_eq!(job.track.album_artist, "Alohaii");
+        assert_eq!(job.track.track_number, Some(1));
+    }
+
+    #[test]
+    fn playlist_entries_seen_by_the_user_are_not_looked_up_again() {
+        let mut entry = PlaylistEntry {
+            url: "https://youtu.be/abc".into(),
+            title: "Alohaii - Here We Go [MV]".into(),
+            channel: Some("Alohaii".into()),
+            duration_sec: None,
+            track: TrackMeta::pending(),
+        };
+        // Without tags (or with none worth the name): what the title says, and a lookup before downloading.
+        entry.track.title.clear();
+        let (tags, confirmed) = entry_tags(&entry);
+        assert!(!confirmed);
+        assert_eq!(tags.title, "Here We Go");
+        assert_eq!(tags.artist, "Alohaii");
+
+        // With tags: exactly those, final.
+        entry.track = TrackMeta {
+            title: "Here We Go (feat. kyOresu)".into(),
+            artist: "Alohaii, Kyoresu".into(),
+            album: "Virtual Paradise".into(),
+            album_artist: "Alohaii".into(),
+            track_number: Some(1),
+            year: Some(2023),
+            genre: String::new(),
+        };
+        let (tags, confirmed) = entry_tags(&entry);
+        assert!(confirmed);
+        assert_eq!(tags, entry.track);
     }
 
     #[test]

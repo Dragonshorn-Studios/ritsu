@@ -147,10 +147,36 @@ impl ConfigStore {
             },
             Err(_) => None,
         };
-        Ok(Self {
+        // Albums are filed under their own artist now: a layout left at the
+        // earlier default follows once, and the marker laid down afterwards
+        // keeps a later, deliberate return to the old layout from being
+        // undone. The settings are written before the marker: if that write
+        // cannot be had right now (the file is locked, the disk is full),
+        // no marker is laid and the migration is simply tried again next
+        // start — the app starts either way. The marker is a file of its
+        // own, beside the settings rather than a field in them: a field
+        // there would make every earlier build unable to read the settings
+        // file, and reset everything.
+        let marker = paths.roaming.join(".layout-migrated");
+        let migrated_now = !marker.exists();
+        let loaded = loaded.map(|mut settings| {
+            if migrated_now && settings.layout_template == library::LEGACY_DEFAULT_TEMPLATE {
+                settings.layout_template = library::DEFAULT_TEMPLATE.to_string();
+            }
+            settings
+        });
+        let store = Self {
             path: paths.config_file(),
             settings: Mutex::new(loaded.unwrap_or_default()),
-        })
+        };
+        if migrated_now && store.update(store.get()).is_ok() {
+            let _ = fs::write(
+                &marker,
+                b"albums are filed under their artist
+",
+            );
+        }
+        Ok(store)
     }
 
     pub fn get(&self) -> Settings {
@@ -219,6 +245,74 @@ mod tests {
         assert!(validate(&bad_layout).is_err());
 
         assert!(validate(&Settings::default()).is_ok());
+    }
+
+    #[test]
+    fn a_layout_left_at_the_earlier_default_moves_to_the_new_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().to_path_buf(),
+            local: dir.path().join("local"),
+        };
+        let write = |template: &str| {
+            let settings = Settings {
+                layout_template: template.into(),
+                ..Settings::default()
+            };
+            fs::write(
+                paths.config_file(),
+                serde_json::to_string(&settings).unwrap(),
+            )
+            .unwrap();
+        };
+
+        write(library::LEGACY_DEFAULT_TEMPLATE);
+        let store = ConfigStore::load(&paths).unwrap();
+        assert_eq!(store.get().layout_template, library::DEFAULT_TEMPLATE);
+
+        // A layout of the user's own is not touched.
+        let own = "{artist}/[{year}] {album}/{track} - {title}";
+        write(own);
+        assert_eq!(
+            ConfigStore::load(&paths).unwrap().get().layout_template,
+            own
+        );
+    }
+
+    #[test]
+    fn a_deliberate_return_to_the_earlier_layout_is_kept_once_the_marker_is_laid_down() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().to_path_buf(),
+            local: dir.path().join("local"),
+        };
+        let write = |template: &str| {
+            let settings = Settings {
+                layout_template: template.into(),
+                ..Settings::default()
+            };
+            fs::write(
+                paths.config_file(),
+                serde_json::to_string(&settings).unwrap(),
+            )
+            .unwrap();
+        };
+        let marker = paths.roaming.join(".layout-migrated");
+
+        // The first load migrates and lays the marker down...
+        write(library::LEGACY_DEFAULT_TEMPLATE);
+        assert_eq!(
+            ConfigStore::load(&paths).unwrap().get().layout_template,
+            library::DEFAULT_TEMPLATE
+        );
+        assert!(marker.exists());
+
+        // ...and a later, deliberate return to the earlier layout is kept.
+        write(library::LEGACY_DEFAULT_TEMPLATE);
+        assert_eq!(
+            ConfigStore::load(&paths).unwrap().get().layout_template,
+            library::LEGACY_DEFAULT_TEMPLATE
+        );
     }
 
     #[test]

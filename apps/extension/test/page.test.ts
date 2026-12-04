@@ -1,14 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
-import { trackMetaSchema, type Job, type PlaylistInfo, type ProbeResult } from '@ritsu/protocol';
+import { trackMetaSchema, type Job, type PlaylistInfo, type ProbeResult, type TrackMeta } from '@ritsu/protocol';
 
 import {
   after,
   againOf,
   downloadsOf,
   editOf,
+  justVideo,
   openPage,
-  playlistItems,
+  reviewItems,
+  reviewOf,
   settledView,
   singleAlbum,
   tagsOf,
@@ -51,6 +53,9 @@ const job = (overrides: Partial<Job>): Job => ({
   ...overrides,
 });
 
+/** A playlist entry as one sent without tags to check. */
+const untagged: TrackMeta = { title: '', artist: '', album: '', albumArtist: '', trackNumber: null, year: null, genre: '' };
+
 describe('a single', () => {
   it('is filed under its title, without touching the tags it was given', () => {
     const track = job({}).track;
@@ -92,9 +97,9 @@ describe('settledView', () => {
 describe('downloadsOf', () => {
   it('finds a playlist entry’s download through any spelling of its link, preferring one still running', () => {
     const entries = [
-      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3', title: 'A', channel: null, durationSec: null },
-      { url: 'https://www.youtube.com/watch?v=abc123DEF-_', title: 'B', channel: null, durationSec: null },
-      { url: 'https://example.com/other', title: 'C', channel: null, durationSec: null },
+      { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3', title: 'A', channel: null, durationSec: null, track: untagged },
+      { url: 'https://www.youtube.com/watch?v=abc123DEF-_', title: 'B', channel: null, durationSec: null, track: untagged },
+      { url: 'https://example.com/other', title: 'C', channel: null, durationSec: null, track: untagged },
     ];
     const downloads = downloadsOf(
       entries,
@@ -166,8 +171,8 @@ const playlist: PlaylistProbe = {
   count: 2,
   truncated: false,
   entries: [
-    { url: watch, title: 'First', channel: null, durationSec: null },
-    { url: 'https://youtu.be/abc123DEF-_', title: 'Second', channel: null, durationSec: null },
+    { url: watch, title: 'First', channel: null, durationSec: null, track: untagged },
+    { url: 'https://youtu.be/abc123DEF-_', title: 'Second', channel: null, durationSec: null, track: untagged },
   ],
 };
 
@@ -293,33 +298,101 @@ describe('after', () => {
     });
   });
 
-  it('fills a kept playlist with what the app has for its entries', () => {
+  it('fills a kept playlist with what the app has for its entries, keeping what was typed', () => {
     const kept = after({ step: 'kept', probe: playlist }, { kind: 'paste' });
     expect(kept).toMatchObject({ kind: 'playlist', known: [] });
+    if (kept.kind !== 'playlist') throw new Error('not a playlist');
+    // The user typed an album while the app was being asked.
+    kept.batch.album = 'Typed album';
     const known = job({});
-    expect(after({ step: 'playlist', probe: playlist, known: [known] }, kept)).toMatchObject({
+    const merged = after({ step: 'playlist', probe: playlist, known: [known] }, kept);
+    expect(merged).toEqual({
       kind: 'playlist',
+      probe: playlist,
       known: [known],
+      batch: kept.batch,
     });
   });
 });
 
-describe('downloading a whole playlist', () => {
-  it('asks for each entry to be tagged from its own metadata', () => {
-    const entries: PlaylistInfo['entries'] = [
-      { url: 'https://www.youtube.com/watch?v=aaa', title: 'First', channel: null, durationSec: 100 },
-      { url: 'https://www.youtube.com/watch?v=bbb', title: 'Second', channel: null, durationSec: null },
-    ];
-    const playlist: PlaylistInfo = {
-      url: 'https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ',
-      title: 'Mix - Rick Astley',
-      count: 25,
-      truncated: true,
-      entries,
-    };
-    expect(playlistItems(playlist)).toEqual([
-      { url: entries[0]!.url, track: null, title: 'First', durationSec: 100 },
-      { url: entries[1]!.url, track: null, title: 'Second', durationSec: null },
+describe('a video inside an album opens on the album', () => {
+  const album: PlaylistInfo = {
+    url: 'https://www.youtube.com/playlist?list=OLAK5uy_abc',
+    title: 'Virtual Paradise',
+    count: 1,
+    truncated: false,
+    entries: [{ url: watch, title: 'Here We Go', channel: null, durationSec: null, track: untagged }],
+  };
+  const withAlbum = (): TrackProbe => ({ ...track(), playlist: album });
+
+  it('opens on the album, with the video a click away', async () => {
+    const { source, asked } = fake({ probe: withAlbum() });
+    const steps = await show(watch, source);
+    expect(steps).toEqual([
+      { step: 'looking' },
+      {
+        step: 'playlist',
+        probe: expect.objectContaining({ kind: 'playlist', title: 'Virtual Paradise' }),
+        known: [],
+        video: withAlbum(),
+      },
+    ]);
+    expect(asked).toEqual([`kept ${watch}`, `history ${watch}`, `probe ${watch}`, `history ${watch}`]);
+  });
+
+  it('is the view a kept answer opens on, too', () => {
+    const state: PageState = after({ step: 'kept', probe: withAlbum() }, { kind: 'paste' });
+    expect(state.kind).toBe('playlist');
+    if (state.kind === 'playlist') {
+      expect(state.video).toEqual(withAlbum());
+      expect(state.batch.album).toBe('Virtual Paradise');
+    }
+  });
+});
+
+describe('justVideo and reviewItems', () => {
+  const album: PlaylistInfo = {
+    url: 'https://www.youtube.com/playlist?list=OLAK5uy_abc',
+    title: 'Virtual Paradise',
+    count: 1,
+    truncated: false,
+    entries: [{ url: watch, title: 'Here We Go', channel: null, durationSec: null, track: untagged }],
+  };
+
+  it('opens a form that goes back to the album', () => {
+    const review = reviewOf(album, [], { ...track(), playlist: album });
+    const form = justVideo(review);
+    expect(form).not.toBeNull();
+    if (form) {
+      expect(form.kind).toBe('form');
+      expect(form.back).toBe(review);
+    }
+    // An album opened on its own has no video to fall back to.
+    expect(justVideo(reviewOf(album, []))).toBeNull();
+  });
+
+  it('sends exactly what was reviewed', () => {
+    const review = reviewOf(album, []);
+    review.batch.album = 'Virtual Paradise';
+    review.batch.albumArtist = 'Alohaii';
+    review.batch.year = 2023;
+    const first = review.probe.entries[0]!;
+    first.track = { ...untagged, title: 'Here We Go', artist: 'Alohaii, Kyoresu' };
+    expect(reviewItems(review)).toEqual([
+      {
+        url: watch,
+        track: {
+          title: 'Here We Go',
+          artist: 'Alohaii, Kyoresu',
+          album: 'Virtual Paradise',
+          albumArtist: 'Alohaii',
+          trackNumber: 1,
+          year: 2023,
+          genre: '',
+        },
+        title: 'Here We Go',
+        durationSec: null,
+      },
     ]);
   });
 });

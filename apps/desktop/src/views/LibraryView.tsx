@@ -7,6 +7,7 @@ import {
   Image20Regular,
   MusicNote220Regular,
   Play20Regular,
+  ReOrderDotsVertical20Regular,
 } from '@fluentui/react-icons';
 import {
   Body1,
@@ -138,6 +139,12 @@ const useStyles = makeStyles({
   trackList: { overflowY: 'auto', minHeight: '0', flex: '1' },
   number: { width: '28px', flexShrink: 0, textAlign: 'right' },
   actions: { display: 'flex', flexShrink: '0', gap: '2px' },
+  // A track being dragged into a new place in its album.
+  handle: { display: 'flex', flexShrink: 0, cursor: 'grab', color: 'var(--text-secondary)' },
+  dropHere: { boxShadow: '0 -2px 0 0 var(--brand)' },
+  // Dragged downward, the track lands below the row it is over.
+  dropBelow: { boxShadow: '0 2px 0 0 var(--brand)' },
+  lifted: { opacity: 0.45 },
   trackCover: {
     display: 'flex',
     flexDirection: 'column',
@@ -226,6 +233,19 @@ export function LibraryView() {
     } finally {
       setCoverBusy(false);
     }
+  };
+
+  /** Numbers the album's tracks in a new order. */
+  const reorder = async (paths: string[]) => {
+    try {
+      await api.libraryReorder(selection?.albumPath ?? '', paths);
+      notify(`Renumbered ${paths.length} ${paths.length === 1 ? 'track' : 'tracks'}`, 'success');
+    } catch (error) {
+      // The files may have moved even on a failure: the view is refreshed
+      // either way, below.
+      report(error);
+    }
+    await scan();
   };
 
   /** Opens whichever folder the album's tracks ended up in. */
@@ -426,6 +446,8 @@ export function LibraryView() {
                   onEdit={setEditing}
                   onCover={setCovering}
                   onRun={run}
+                  // The loose files at the top are no album to number.
+                  onReorder={isLoose ? null : reorder}
                 />
               </>
             )}
@@ -543,15 +565,21 @@ function TrackList({
   onEdit,
   onCover,
   onRun,
+  onReorder,
 }: {
   tracks: TrackView[];
   loading: boolean;
   onEdit: (track: TrackView) => void;
   onCover: (track: TrackView) => void;
   onRun: (action: () => Promise<unknown>) => Promise<void>;
+  /** Numbers the tracks in the order of the paths given; `null` where they cannot be put in order. */
+  onReorder: ((paths: string[]) => Promise<void>) | null;
 }) {
   const styles = useStyles();
   const common = useCommonStyles();
+  // The track being dragged, and the one it is over, by their place in the list.
+  const [dragging, setDragging] = useState<number | null>(null);
+  const [over, setOver] = useState<number | null>(null);
   if (loading) {
     return <Spinner label="Reading tags" />;
   }
@@ -560,10 +588,60 @@ function TrackList({
   }
   return (
     <div className={styles.trackList}>
-      {tracks.map((track) => {
+      {tracks.map((track, index) => {
         const title = track.meta.title || track.fileName;
         return (
-          <div key={track.path} className={common.item}>
+          <div
+            key={track.path}
+            className={mergeClasses(
+              common.item,
+              over === index && styles.dropHere,
+              over === index && dragging !== null && dragging < index && styles.dropBelow,
+              dragging === index && styles.lifted,
+            )}
+            onDragOver={(event) => {
+              if (!onReorder) {
+                return;
+              }
+              event.preventDefault();
+              event.dataTransfer.dropEffect = 'move';
+              setOver(index);
+            }}
+            onDrop={(event) => {
+              event.preventDefault();
+              const from = dragging;
+              setDragging(null);
+              setOver(null);
+              if (!onReorder || from === null || from === index) {
+                return;
+              }
+              // The dragged track takes the place of the one it is dropped on; the rest move down.
+              const paths = tracks.map((item) => item.path);
+              const [moved] = paths.splice(from, 1);
+              if (moved) {
+                paths.splice(index, 0, moved);
+              }
+              void onReorder(paths);
+            }}
+          >
+            {onReorder && (
+              <span
+                className={styles.handle}
+                title="Drag to put the album in order"
+                draggable
+                onDragStart={(event) => {
+                  setDragging(index);
+                  event.dataTransfer.effectAllowed = 'move';
+                  event.dataTransfer.setData('text/plain', String(index));
+                }}
+                onDragEnd={() => {
+                  setDragging(null);
+                  setOver(null);
+                }}
+              >
+                <ReOrderDotsVertical20Regular />
+              </span>
+            )}
             <span className={mergeClasses(styles.number, common.muted)}>
               {track.meta.trackNumber ?? ''}
             </span>

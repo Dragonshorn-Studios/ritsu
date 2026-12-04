@@ -87,6 +87,20 @@ on most links to videos opened from a playlist, an album or an "up next"
 mix. Ritsu reads both and offers either, the video or the whole playlist. For
 an album the album is the main button; for any other list the video is.
 
+The playlist opens as a review before anything is downloaded: every track's
+title and artist, worked out from the video's title and editable, the file
+each track becomes, and what the batch shares — album, album artist, year,
+genre, and whether the tracks are numbered in order. The tracks are
+downloaded with what you see. In the Library, an album's tracks can be put
+into a new order by dragging; the numbers follow, and the files are renamed
+to match.
+
+Finished files land under the album's artist by default
+(`{album_artist}/{album}/{track} - {title}`), with the track's own artist
+when the album has none, so that an album stays in one folder whoever of its
+tracks made which song. A music folder set up before this default keeps its
+layout; the earlier default is carried over to the new one.
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/add-light.webp">
   <img alt="The download dialog: the video's title and thumbnail, its tags filled in, and the path the file will be saved to" src="docs/add-dark.webp" width="1180">
@@ -97,8 +111,8 @@ Titles lose their decorations, such as "(Official Video)", "[Cover]",
 stays: "(Live at Wembley)", "(Acoustic)", "(Karaoke)".
 
 Finished files land in the music folder according to the layout in Settings,
-by default `{artist}/{album}/{track} - {title}`. Tracks without an album go
-straight under the artist.
+by default `{album_artist}/{album}/{track} - {title}`. Tracks without an
+album go straight under the artist.
 
 ### The queue
 
