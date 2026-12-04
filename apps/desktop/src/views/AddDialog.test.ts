@@ -17,6 +17,8 @@ vi.mock('../lib/ritsu', () => ({
 
 // Fluent draws a dialog's surface through a portal, which a static render
 // leaves out. A plain element in its place shows what the dialog puts inside.
+// It needs no gate of its own: `Dialog` mounts no surface while closed, which
+// "shows nothing while closed" below holds the real one to.
 vi.mock('@fluentui/react-components', async (original) => ({
   ...(await original<typeof import('@fluentui/react-components')>()),
   DialogSurface: ({ children }: { children?: ReactNode }) => createElement('div', { role: 'dialog' }, children),
@@ -95,6 +97,8 @@ describe('the add dialog', () => {
   });
 
   it('shows nothing while closed', () => {
+    // The real `Dialog`'s doing, not the stand-in's: it mounts no surface
+    // while closed, whatever the stand-in would render.
     expect(openedWith(null)).not.toContain('role="dialog"');
   });
 });
