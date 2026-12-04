@@ -13,6 +13,7 @@ import {
   Spinner,
   makeStyles,
   mergeClasses,
+  tokens,
 } from '@fluentui/react-components';
 import {
   ArrowDownload20Regular,
@@ -87,9 +88,9 @@ const useStyles = makeStyles({
     borderTop: '1px solid rgba(128, 128, 128, 0.18)',
   },
   // The row a dragged track is over, and the row being dragged.
-  dropHere: { boxShadow: '0 -2px 0 0 var(--brand)' },
+  dropHere: { boxShadow: `0 -2px 0 0 ${tokens.colorBrandForeground1}` },
   // Dragged downward, the track lands below the row it is over.
-  dropBelow: { boxShadow: '0 2px 0 0 var(--brand)' },
+  dropBelow: { boxShadow: `0 2px 0 0 ${tokens.colorBrandForeground1}` },
   lifted: { opacity: 0.45 },
   handle: { display: 'flex', cursor: 'grab', color: 'var(--text-secondary)' },
   number: { textAlign: 'right' },

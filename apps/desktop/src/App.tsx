@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import {
   FluentProvider,
   Spinner,
@@ -18,8 +19,6 @@ import { SettingsView } from './views/SettingsView';
 import { SetupDialog } from './views/SetupDialog';
 
 const useStyles = makeStyles({
-  // Transparent, so that the Windows material behind the window shows.
-  provider: { height: '100%', backgroundColor: 'transparent' },
   app: {
     display: 'flex',
     flexDirection: 'column',
@@ -30,6 +29,15 @@ const useStyles = makeStyles({
   view: { display: 'flex', flexDirection: 'column', flex: '1', minWidth: '0', minHeight: '0' },
 });
 
+/**
+ * Fills the window and stays transparent, so that the Windows material
+ * behind it shows. It goes on as `style`, not as a class: Fluent copies the
+ * provider's class onto every portal it opens, and one with `height: 100%`
+ * made each tooltip's container a sheet over the whole window that stole
+ * the hover from the icon under the cursor.
+ */
+const PROVIDER_STYLE: CSSProperties = { height: '100%', backgroundColor: 'transparent' };
+
 function Shell() {
   const styles = useStyles();
   const common = useCommonStyles();
@@ -39,7 +47,7 @@ function Shell() {
   // still hidden at this point anyway.
   if (failure) {
     return (
-      <FluentProvider theme={theme} className={styles.provider}>
+      <FluentProvider theme={theme} style={PROVIDER_STYLE}>
         <div className={common.empty}>
           <Title2>Ritsu could not start</Title2>
           <Body1>{failure}</Body1>
@@ -49,7 +57,7 @@ function Shell() {
   }
   if (!ready || !snapshot) {
     return (
-      <FluentProvider theme={theme} className={styles.provider}>
+      <FluentProvider theme={theme} style={PROVIDER_STYLE}>
         <div className={common.empty}>
           <Spinner size="medium" label="Starting Ritsu" />
         </div>
@@ -60,7 +68,7 @@ function Shell() {
   const needsSetup = !settings.libraryDir || !snapshot.engine.ready;
 
   return (
-    <FluentProvider theme={theme} className={styles.provider}>
+    <FluentProvider theme={theme} style={PROVIDER_STYLE}>
       <div className={styles.app}>
         <TitleBar />
         <div className={styles.body}>
