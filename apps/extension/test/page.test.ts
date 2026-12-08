@@ -123,6 +123,14 @@ describe('videoOf', () => {
       channel: null,
     });
   });
+
+  it('keeps what the app said about the song being a cover', () => {
+    const cover = { originalArtist: 'The Beatles' };
+    expect(videoOf(job({ cover })).cover).toEqual(cover);
+    // And says nothing when the app said nothing.
+    expect(videoOf(job({})).cover).toBeUndefined();
+    expect(videoOf(job({ cover: null })).cover).toBeNull();
+  });
 });
 
 describe('a video already in the library', () => {
@@ -150,6 +158,11 @@ describe('a video already in the library', () => {
       back: { kind: 'saved', job: saved },
     });
     expect(form.kind === 'form' && form.probe).toMatchObject({ kind: 'track', url: saved.url, title: saved.title });
+  });
+
+  it('opens that form with the cover hint still on it', () => {
+    const form = editOf(job({ cover: { originalArtist: 'The Beatles' } }));
+    expect(form.kind === 'form' && form.probe.cover).toEqual({ originalArtist: 'The Beatles' });
   });
 });
 

@@ -1,5 +1,6 @@
 //! The queue and history of downloads, kept in SQLite.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -67,7 +68,7 @@ fn to_u64(value: Option<i64>) -> Option<u64> {
 fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
     let status: String = row.get("status")?;
     let source: String = row.get("source")?;
-    Ok(Job {
+    let mut job = Job {
         id: row.get("id")?,
         url: row.get("url")?,
         video_id: row.get("video_id")?,
@@ -81,6 +82,7 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
             year: row.get("year")?,
             genre: row.get("genre")?,
         },
+        cover: None,
         status: JobStatus::parse(&status).unwrap_or(JobStatus::Failed),
         progress: row.get("progress")?,
         speed_bps: to_u64(row.get("speed_bps")?),
@@ -96,7 +98,11 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
         updated_at: row.get("updated_at")?,
         finished_at: row.get("finished_at")?,
         probe_pending: row.get::<_, i64>("probe_pending")? != 0,
-    })
+    };
+    // Not a column: what the titles say is worked out on every read, so
+    // that it cannot fall behind them.
+    job.refresh_cover();
+    Ok(job)
 }
 
 pub struct Db {
@@ -152,10 +158,13 @@ impl Db {
                 job.probe_pending as i64,
             ],
         )?;
-        Ok(Job {
+        // As a read would give it back: the hint is worked out from the titles.
+        let mut stored = Job {
             id: conn.last_insert_rowid(),
             ..job.clone()
-        })
+        };
+        stored.refresh_cover();
+        Ok(stored)
     }
 
     /// Writes back every mutable field of a job.
@@ -336,6 +345,27 @@ impl Db {
             .optional()?)
     }
 
+    /// The video title each library file was downloaded from, by its path
+    /// relative to the library; the newest job for a file wins. Paths are
+    /// kept current by `retarget` and `retarget_all`, so this still holds
+    /// after a track has been renamed.
+    ///
+    /// The whole history is read rather than a list of paths: a library can
+    /// hold more files than SQLite takes bound values in one statement.
+    pub fn source_titles(&self) -> Result<HashMap<String, String>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut statement = conn.prepare(
+            "SELECT file_path, title, MAX(id) FROM jobs \
+             WHERE file_path IS NOT NULL AND title <> '' GROUP BY file_path",
+        )?;
+        let titles = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(titles)
+    }
+
     /// Puts jobs that were mid-flight when the app last closed back in the
     /// queue.
     pub fn requeue_interrupted(&self) -> Result<Vec<Job>> {
@@ -421,7 +451,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::model::{JobSource, TrackMeta};
+    use crate::model::{CoverHint, JobSource, TrackMeta};
 
     fn job(url: &str) -> Job {
         let mut job = Job::new(url, JobSource::Extension);
@@ -436,6 +466,7 @@ mod tests {
             genre: String::new(),
         };
         job.probe_pending = false;
+        job.refresh_cover();
         job
     }
 
@@ -453,6 +484,23 @@ mod tests {
         assert!(!loaded.probe_pending);
         assert_eq!(loaded.source, JobSource::Extension);
         assert!(db.get(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_cover_hint_is_worked_out_from_the_titles_on_every_read() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let mut draft = job("https://youtu.be/abc");
+        draft.title = "Alohaii - Here We Go (The Beatles cover)".into();
+        draft.refresh_cover();
+        let stored = db.insert(&draft).unwrap();
+        assert_eq!(
+            db.get(stored.id).unwrap().unwrap().cover,
+            Some(CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
+        assert_eq!(db.insert(&job("https://youtu.be/def")).unwrap().cover, None);
     }
 
     #[test]
@@ -652,6 +700,44 @@ mod tests {
             found.iter().map(|job| job.id).collect::<Vec<_>>(),
             vec![saved.id]
         );
+    }
+
+    #[test]
+    fn the_video_title_behind_a_library_file_is_kept_with_the_file() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let with_file = |url: &str, title: &str, file: Option<&str>| {
+            let mut job = db.insert(&job(url)).unwrap();
+            job.title = title.into();
+            job.file_path = file.map(str::to_string);
+            db.update(&job).unwrap();
+            job
+        };
+        with_file(
+            "https://youtu.be/one",
+            "Someone - Yesterday (Cover)",
+            Some("A/01.mp3"),
+        );
+        // The same file downloaded again later: the newer title wins.
+        with_file(
+            "https://youtu.be/one-again",
+            "Someone - Yesterday (Acoustic Cover)",
+            Some("A/01.mp3"),
+        );
+        // A job that never reached the library, and one with no title yet.
+        with_file("https://youtu.be/two", "Never downloaded", None);
+        with_file("https://youtu.be/three", "", Some("A/03.mp3"));
+
+        let titles = db.source_titles().unwrap();
+        assert_eq!(titles.len(), 1);
+        assert_eq!(
+            titles.get("A/01.mp3").map(String::as_str),
+            Some("Someone - Yesterday (Acoustic Cover)")
+        );
+
+        // A rename keeps the title with the file.
+        db.retarget("A/01.mp3", "B/01.mp3").unwrap();
+        assert!(db.source_titles().unwrap().contains_key("B/01.mp3"));
     }
 
     #[test]

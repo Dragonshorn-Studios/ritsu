@@ -21,7 +21,7 @@ use crate::engine::{EngineKind, EngineManager, EngineStatus};
 use crate::error::{Error, Result};
 use crate::events::{EventSink, ENGINE_PROGRESS, JOBS_CHANGED, JOBS_UPDATED, SETTINGS_CHANGED};
 use crate::ids::{IDS, VERSION};
-use crate::library::{AlbumDetail, AlbumPatch, Library, LibraryTree, Rewritten};
+use crate::library::{AlbumDetail, AlbumPatch, CoverSweep, Library, LibraryTree, Rewritten};
 use crate::metadata;
 use crate::model::{
     EnqueueItem, Job, JobSource, JobStatus, NativeRequest, PlaylistEntry, ProbeResult, TrackMeta,
@@ -649,6 +649,16 @@ impl Service {
         Ok(rewritten)
     }
 
+    /// Marks the tracks whose title says they are covers: in one folder, or
+    /// in the whole library when no folder is given. The video title a track
+    /// was downloaded from is read from the history, so that a "(Cover)" the
+    /// title was cleaned of is still found.
+    pub fn library_mark_covers(&self, folder: Option<&str>) -> Result<CoverSweep> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
+        let titles = self.db.source_titles()?;
+        self.library()?.mark_covers(folder, &titles)
+    }
+
     pub fn open_file(&self, file: &str) -> Result<()> {
         let path = self.library()?.resolve(file)?;
         shell::open_in_default_app(&path)
@@ -792,6 +802,7 @@ mod tests {
             channel: Some("Alohaii".into()),
             duration_sec: Some(189),
             track: TrackMeta::pending(),
+            cover: None,
         };
         // A cleared title marks the entry as not seen by anyone.
         entry.track.title.clear();
@@ -837,7 +848,7 @@ mod tests {
                 year: None,
                 genre: String::new(),
             };
-            crate::tags::write(&path, &tags, None).unwrap();
+            crate::tags::write(&path, &tags, None, None).unwrap();
             let mut job = Job::new(format!("https://youtu.be/{title}"), JobSource::App);
             job.track.title = title.into();
             job.file_path = Some(format!("Artist/Album/{name}"));
@@ -890,6 +901,7 @@ mod tests {
             channel: Some("Alohaii".into()),
             duration_sec: Some(189),
             track: TrackMeta::pending(),
+            cover: None,
         };
         entry.track = TrackMeta {
             title: "Here We Go (feat. kyOresu)".into(),
@@ -919,6 +931,7 @@ mod tests {
             channel: Some("Alohaii".into()),
             duration_sec: None,
             track: TrackMeta::pending(),
+            cover: None,
         };
         // Without tags (or with none worth the name): what the title says, and a lookup before downloading.
         entry.track.title.clear();

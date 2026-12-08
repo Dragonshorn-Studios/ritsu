@@ -111,6 +111,19 @@ impl TrackMeta {
 // Jobs
 // ---------------------------------------------------------------------------
 
+/// What a title says about a track being a cover of someone else's song.
+///
+/// Carried beside the tags rather than in them: it is a hint for whoever is
+/// about to download, and the file is marked from the titles when it is
+/// written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverHint {
+    /// Whom the song was originally by; `None` when the title does not say.
+    #[serde(default)]
+    pub original_artist: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum JobStatus {
@@ -195,6 +208,11 @@ pub struct Job {
     /// The video's own title, kept for display.
     pub title: String,
     pub track: TrackMeta,
+    /// What the titles say about the track being a cover. Worked out from
+    /// them, so it is left out when neither says so, and read as none from
+    /// a job stored before it was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<CoverHint>,
     pub status: JobStatus,
     /// Fraction of the download finished, 0..1.
     pub progress: f64,
@@ -226,6 +244,7 @@ impl Job {
             video_id: String::new(),
             title: String::new(),
             track: TrackMeta::pending(),
+            cover: None,
             status: JobStatus::Queued,
             progress: 0.0,
             speed_bps: None,
@@ -261,6 +280,12 @@ impl Job {
             self.error = None;
         }
     }
+
+    /// Brings the cover hint in line with the titles it is worked out from.
+    /// Call it whenever the video's title or the track's changes.
+    pub fn refresh_cover(&mut self) {
+        self.cover = crate::metadata::cover_hint(&self.title, &self.track.title);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +314,11 @@ pub struct PlaylistEntry {
     /// was seen, and the video is not looked up again.
     #[serde(default = "unset_track")]
     pub track: TrackMeta,
+    /// What the video's title says about the track being a cover. The app
+    /// fills it in for every entry it lists; read as none from an app that
+    /// predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<CoverHint>,
 }
 
 impl PlaylistEntry {
@@ -318,7 +348,13 @@ pub enum ProbeResult {
         url: String,
         video_id: String,
         title: String,
-        track: TrackMeta,
+        /// Boxed to keep the enum small: with the tags inline, this variant
+        /// is several times the size of a playlist's.
+        track: Box<TrackMeta>,
+        /// What the video's title says about the track being a cover; read
+        /// as none from an app that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cover: Option<CoverHint>,
         duration_sec: Option<u64>,
         thumbnail: Option<String>,
         channel: Option<String>,
@@ -578,6 +614,7 @@ mod tests {
             channel: None,
             duration_sec: None,
             track: TrackMeta::pending(),
+            cover: None,
         }];
         let playlist = PlaylistInfo {
             url: "https://www.youtube.com/playlist?list=OLAK5uy_abc".into(),
@@ -611,6 +648,45 @@ mod tests {
         assert_eq!(job.track.track_number, Some(1));
         let encoded = serde_json::to_value(&job).unwrap();
         assert_eq!(encoded, raw[2]["data"][0]);
+    }
+
+    #[test]
+    fn a_job_carries_what_the_titles_say_about_a_cover() {
+        let raw = fixture("native-responses.json");
+        let job: Job = serde_json::from_value(raw[7]["data"][0].clone()).unwrap();
+        assert_eq!(
+            job.cover,
+            Some(CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw[7]["data"][0]);
+    }
+
+    #[test]
+    fn answers_from_before_the_hint_read_as_none() {
+        let track: ProbeResult = serde_json::from_value(fixture("probe-track.json")).unwrap();
+        let ProbeResult::Track { cover, .. } = &track else {
+            panic!("expected a track");
+        };
+        assert_eq!(*cover, None);
+
+        let raw = fixture("native-responses.json");
+        let job: Job = serde_json::from_value(raw[2]["data"][0].clone()).unwrap();
+        assert_eq!(job.cover, None);
+        // And nothing is added to them on the way out.
+        assert!(serde_json::to_value(&job).unwrap().get("cover").is_none());
+
+        let cover: ProbeResult = serde_json::from_value(fixture("probe-cover.json")).unwrap();
+        let ProbeResult::Track { cover, .. } = &cover else {
+            panic!("expected a track");
+        };
+        assert_eq!(
+            *cover,
+            Some(CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
     }
 
     #[test]

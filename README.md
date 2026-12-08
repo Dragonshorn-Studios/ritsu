@@ -184,8 +184,11 @@ so, with a "Download again" button. What the app answered about a page is
 kept for an hour, for the twenty pages seen last, so opening the popup again
 on the same page is instant; an app too old for the question costs only
 that. A **Single** checkbox files a track under its own title, as
-`<Title> (Single)`. On any link to a YouTube video, the context menu has
-"Download audio with Ritsu".
+`<Title> (Single)`. A video whose title says the song is a cover of someone
+else's shows a **Cover** badge and, when the title names one, the original
+artist; the app marks the file from the same titles when it downloads it. On
+any link to a YouTube video, the context menu has "Download audio with
+Ritsu".
 
 <table>
   <tr>

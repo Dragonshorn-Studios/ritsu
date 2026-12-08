@@ -9,7 +9,7 @@ use ritsu_core::covers::{CoverSource, CoverTarget};
 use ritsu_core::db::JobFilter;
 use ritsu_core::engine::{EngineKind, EngineStatus};
 use ritsu_core::error::{Error, Result};
-use ritsu_core::library::{AlbumDetail, AlbumPatch, LibraryTree, Rewritten};
+use ritsu_core::library::{AlbumDetail, AlbumPatch, CoverSweep, LibraryTree, Rewritten};
 use ritsu_core::model::{EnqueueItem, Job, JobSource, PlaylistEntry, ProbeResult, TrackMeta};
 use ritsu_core::registration::RegistrationStatus;
 use ritsu_core::service::{AlbumEdit, Service, Snapshot};
@@ -193,6 +193,16 @@ pub async fn library_write_tags(
 ) -> Result<Rewritten> {
     blocking(service.inner(), move |service| {
         service.library_write_tags(&path, &meta)
+    })
+    .await
+}
+
+/// Marks the tracks whose title says they are covers, in one folder or in
+/// the whole library when `folder` is left out.
+#[tauri::command]
+pub async fn library_mark_covers(folder: Option<String>, service: Core<'_>) -> Result<CoverSweep> {
+    blocking(service.inner(), move |service| {
+        service.library_mark_covers(folder.as_deref())
     })
     .await
 }

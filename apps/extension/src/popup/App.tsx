@@ -3,6 +3,7 @@ import type { CSSProperties, ChangeEvent } from 'react';
 import {
   ArrowClockwise20Regular,
   ArrowDownload20Regular,
+  ArrowRepeatAll20Regular,
   CheckmarkCircle16Filled,
   DismissCircle16Filled,
   Open20Regular,
@@ -22,6 +23,7 @@ import {
   makeStyles,
   mergeClasses,
   shorthands,
+  tokens,
 } from '@fluentui/react-components';
 import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
@@ -35,6 +37,7 @@ import {
   playlistSummary,
   withBatch,
   type BatchTags,
+  type CoverHint,
   type EnqueueItem,
   type Job,
   type PlaylistEntry,
@@ -100,6 +103,26 @@ const useStyles = makeStyles({
   // A playlist the video's link named, offered beside the video.
   playlist: { display: 'flex', ...shorthands.gap('10px'), alignItems: 'center', marginTop: '12px', minWidth: 0 },
   saved: { display: 'flex', alignItems: 'center', flexShrink: 0, ...shorthands.gap('6px'), fontWeight: 600 },
+  // Says a track is someone else's song, at a glance.
+  coverChip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    ...shorthands.gap('4px'),
+    flexShrink: 0,
+    height: '20px',
+    ...shorthands.padding('0', '8px'),
+    borderRadius: '10px',
+    backgroundColor: tokens.colorBrandBackground2,
+    color: tokens.colorBrandForeground1,
+    fontSize: '12px',
+    fontWeight: tokens.fontWeightSemibold,
+    lineHeight: '20px',
+    whiteSpace: 'nowrap',
+  },
+  // Where the word would crowd out what the chip sits beside: the icon alone.
+  coverChipCompact: { width: '20px', ...shorthands.padding('0'), justifyContent: 'center' },
+  coverLabel: { display: 'inline-flex', alignItems: 'center', ...shorthands.gap('6px') },
+  coverNote: { display: 'flex', alignItems: 'center', ...shorthands.gap('6px'), marginTop: '4px' },
   path: { display: 'block', marginTop: '12px', overflowWrap: 'anywhere' },
   fields: { display: 'grid', gridTemplateColumns: '1fr 1fr', ...shorthands.gap('8px', '10px'), marginTop: '12px' },
   wide: { gridColumn: '1 / -1' },
@@ -133,15 +156,39 @@ function count(s: string): number | null {
   return s.trim() && Number.isFinite(value) ? Math.min(9999, Math.max(0, value)) : null;
 }
 
+/** Says the song is someone else's, at a glance. */
+function CoverChip({
+  cover,
+  compact = false,
+}: {
+  cover: CoverHint;
+  /** The icon alone, where the word would crowd out what the chip sits beside. */
+  compact?: boolean;
+}) {
+  const styles = useStyles();
+  return (
+    <span
+      className={mergeClasses(styles.coverChip, compact && styles.coverChipCompact)}
+      title={cover.originalArtist ? `A cover of ${cover.originalArtist}` : 'A cover of another artist’s song'}
+    >
+      <ArrowRepeatAll20Regular fontSize="12px" />
+      {!compact && 'Cover'}
+    </span>
+  );
+}
+
 /** The tags of the video, compact enough for a popup. */
 function TrackFields({
   value,
   single,
+  cover,
   onChange,
   onSingleChange,
 }: {
   value: TrackMeta;
   single: boolean;
+  /** What the app said about the song being a cover, when it is one. */
+  cover?: CoverHint | null;
   onChange: (track: TrackMeta) => void;
   onSingleChange: (single: boolean) => void;
 }) {
@@ -180,6 +227,28 @@ function TrackFields({
           disabled={single}
         />
       </Field>
+      {cover && (
+        // Worked out by the app from the video's title, which marks the file
+        // from the same titles when it downloads: shown, not typed.
+        <Field
+          className={styles.wide}
+          size="small"
+          label={
+            <span className={styles.coverLabel}>
+              <CoverChip cover={cover} />
+              Original artist
+            </span>
+          }
+        >
+          <Input
+            size="small"
+            readOnly
+            value={cover.originalArtist ?? ''}
+            placeholder="Not named in the video’s title"
+            title="Ritsu marks the file as a cover when it downloads it"
+          />
+        </Field>
+      )}
       <Field size="small" label="Track #">
         <Input
           size="small"
@@ -293,6 +362,12 @@ function SavedView({ job, onEdit, onDownloadAgain }: { job: Job; onEdit: () => v
             <Caption1 className={styles.muted}>
               {[job.track.artist, job.track.album || job.track.year].filter(Boolean).join('  ·  ')}
             </Caption1>
+            {job.cover && (
+              <Caption1 className={styles.coverNote}>
+                <CoverChip cover={job.cover} />
+                {job.cover.originalArtist ? `Originally by ${job.cover.originalArtist}` : 'Original artist not named'}
+              </Caption1>
+            )}
           </div>
         </div>
         {job.filePath && (
@@ -705,7 +780,13 @@ function FormView({
             onReview={() => onReview(playlist)}
           />
         )}
-        <TrackFields value={state.track} single={state.single} onChange={onTrack} onSingleChange={onSingle} />
+        <TrackFields
+          value={state.track}
+          single={state.single}
+          cover={state.probe.cover}
+          onChange={onTrack}
+          onSingleChange={onSingle}
+        />
       </div>
       <div className={styles.actions}>
         <Button
@@ -818,6 +899,7 @@ function PlaylistReview({ state, onTrack, onBatch }: {
                   size="small"
                   aria-label={`Title of track ${index + 1}`}
                   value={track.title}
+                  contentAfter={entry.cover ? <CoverChip cover={entry.cover} compact /> : undefined}
                   // The app is already carrying this track, so an edit here would be lost; one that failed or was cancelled can be corrected before it is queued again.
                   disabled={download !== undefined && isActive(download.status)}
                   onChange={(_, data) => onTrack(index, { title: data.value })}

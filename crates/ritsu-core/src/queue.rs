@@ -93,9 +93,12 @@ impl Worker {
                     // Tags the user confirmed in the app or the extension
                     // win over what the video says.
                     if job.probe_pending {
-                        job.track = track;
+                        job.track = *track;
                     }
                     job.probe_pending = false;
+                    // What the titles now say about being a cover, for the
+                    // popup following this download.
+                    job.refresh_cover();
                 }
                 ProbeResult::Playlist { .. } => {
                     return Err(Error::invalid_request(
@@ -145,12 +148,16 @@ impl Worker {
         // The file is about to land in the library: hold the same lock the
         // reordering holds, so the folder stays still while it does.
         let _guard = self.library_write_lock.lock().expect("library write lock");
+        // What the video's title said about being a cover, before the title
+        // was cleaned of its decorations. A title the user typed is read too.
+        let mark = metadata::cover_mark(&job.title, &track.title);
         let file_path = library.finalize(
             job.id,
             &output.file,
             cover.as_deref(),
             &track,
             &settings.layout_template,
+            &mark,
         )?;
         job.file_path = Some(file_path);
         job.progress = 1.0;

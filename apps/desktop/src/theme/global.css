@@ -13,6 +13,8 @@
   /* Popups and toasts need an opaque surface of their own. */
   --flyout: #f9f9f9;
   --window: #f3f3f3;
+  --scrollbar-thumb: rgba(0, 0, 0, 0.32);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.5);
 }
 
 :root[data-mode='dark'] {
@@ -24,6 +26,8 @@
   --text-secondary: rgba(255, 255, 255, 0.62);
   --flyout: #2b2b2b;
   --window: #202020;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.3);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.48);
 }
 
 /* Without a material to show through, the window paints a plain color. */
@@ -54,7 +58,7 @@ img {
   -webkit-user-drag: none;
 }
 
-/* Windows 11 style scrollbars: a slim thumb that fades in on hover. */
+/* Windows 11 style scrollbars: a slim thumb on a track of nothing. */
 ::-webkit-scrollbar {
   width: 12px;
   height: 12px;
@@ -63,13 +67,36 @@ img {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(128, 128, 128, 0.45);
+  background: var(--scrollbar-thumb);
   background-clip: padding-box;
   border: 4px solid transparent;
   border-radius: 8px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(128, 128, 128, 0.75);
+  background: var(--scrollbar-thumb-hover);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+}
+
+/*
+ * A list that scrolls on its own (the library's columns) keeps its thumb out
+ * of sight until the list is pointed at, as Windows 11 does. The space for it
+ * is kept either way, so nothing shifts as it appears.
+ *
+ * The class is set from the page rather than with `:hover`: a scrollbar thumb
+ * is not repainted when the element it belongs to becomes hovered, only when
+ * something else about it changes.
+ */
+.pane-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  background-clip: padding-box;
+}
+.pane-scroll.pointed::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+.pane-scroll.pointed::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
   border: 3px solid transparent;
 }

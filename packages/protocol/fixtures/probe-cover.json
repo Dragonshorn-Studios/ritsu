@@ -1,0 +1,19 @@
+{
+  "kind": "track",
+  "url": "https://www.youtube.com/watch?v=abc123DEF-_",
+  "videoId": "abc123DEF-_",
+  "title": "Alohaii - Here We Go (The Beatles cover)",
+  "track": {
+    "title": "Here We Go (The Beatles cover)",
+    "artist": "Alohaii",
+    "album": "",
+    "albumArtist": "",
+    "trackNumber": null,
+    "year": null,
+    "genre": ""
+  },
+  "cover": { "originalArtist": "The Beatles" },
+  "durationSec": 189,
+  "thumbnail": null,
+  "channel": "Alohaii"
+}

@@ -103,5 +103,41 @@
         "finishedAt": 1790000213
       }
     ]
+  },
+  {
+    "id": 8,
+    "ok": true,
+    "data": [
+      {
+        "id": 10,
+        "url": "https://www.youtube.com/watch?v=abc123DEF-_",
+        "videoId": "abc123DEF-_",
+        "title": "Alohaii - Here We Go (The Beatles cover)",
+        "track": {
+          "title": "Here We Go (The Beatles cover)",
+          "artist": "Alohaii",
+          "album": "",
+          "albumArtist": "",
+          "trackNumber": null,
+          "year": null,
+          "genre": ""
+        },
+        "cover": { "originalArtist": "The Beatles" },
+        "status": "done",
+        "progress": 1.0,
+        "speedBps": null,
+        "etaSec": null,
+        "error": null,
+        "filePath": "Alohaii/Here We Go/01 - Here We Go.mp3",
+        "source": "extension",
+        "batchId": null,
+        "batchTitle": null,
+        "thumbnail": null,
+        "durationSec": 189,
+        "createdAt": 1790000000,
+        "updatedAt": 1790000189,
+        "finishedAt": 1790000189
+      }
+    ]
   }
 ]

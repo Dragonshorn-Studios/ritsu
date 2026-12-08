@@ -144,6 +144,24 @@ export interface TrackView {
   fileName: string;
   meta: TrackMeta;
   durationSec: number | null;
+  /** Whether the file's tags say it is a cover of someone else's song. */
+  isCover: boolean;
+  /** Whom it was originally by, when the tags say. */
+  originalArtist: string;
+}
+
+/** What a search for covers came to. */
+export interface CoverSweep {
+  /** Files that were looked at. */
+  scanned: number;
+  /** Files that were not marked as covers and are now. */
+  marked: number;
+  /** Covers that were already marked and gained or changed their original artist. */
+  updated: number;
+  /** Files that could not be read or written. */
+  failed: number;
+  /** Why the first of those failed. */
+  firstError: string | null;
 }
 
 export interface AlbumDetail {

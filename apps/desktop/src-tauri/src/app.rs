@@ -66,6 +66,7 @@ pub fn run() {
             commands::library_edit_album,
             commands::library_reorder,
             commands::library_write_tags,
+            commands::library_mark_covers,
             commands::open_file,
             commands::reveal_file,
             commands::open_library_folder,

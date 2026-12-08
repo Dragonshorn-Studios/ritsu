@@ -123,6 +123,7 @@ export function videoOf(job: Job): TrackProbe {
     videoId: job.videoId,
     title: job.title,
     track: job.track,
+    cover: job.cover,
     durationSec: job.durationSec,
     thumbnail: job.thumbnail,
     channel: null,

@@ -41,6 +41,19 @@ export const trackMetaSchema = z.object({
 });
 export type TrackMeta = z.infer<typeof trackMetaSchema>;
 
+/**
+ * What a video's title says about the song being a cover of someone else's.
+ *
+ * The app works it out from the titles, and marks the file from the same
+ * titles when it downloads: this is a hint for whoever is about to download,
+ * not something to send back.
+ */
+export const coverHintSchema = z.object({
+  /** Whom the song was originally by, when the title names one. */
+  originalArtist: z.string().trim().max(500).nullable(),
+});
+export type CoverHint = z.infer<typeof coverHintSchema>;
+
 export const jobStatusSchema = z.enum([
   'queued',
   'probing',
@@ -61,6 +74,11 @@ export const jobSchema = z.object({
   /** The video's own title, kept for display. */
   title: z.string().max(1000),
   track: trackMetaSchema,
+  /**
+   * What the titles say about the track being a cover. Absent when they do
+   * not say so, and from an app too old to say.
+   */
+  cover: coverHintSchema.nullish(),
   status: jobStatusSchema,
   /** Fraction of the download finished, 0..1. */
   progress: z.number().min(0).max(1),
@@ -94,6 +112,11 @@ export const playlistEntrySchema = z.object({
    * from an app that predates it.
    */
   track: trackMetaSchema.nullish(),
+  /**
+   * What the video's title says about the track being a cover. Absent when
+   * it does not say so, and from an app too old to say.
+   */
+  cover: coverHintSchema.nullish(),
 });
 export type PlaylistEntry = z.infer<typeof playlistEntrySchema>;
 
@@ -115,6 +138,11 @@ export const probeResultSchema = z.discriminatedUnion('kind', [
     videoId: z.string().max(200),
     title: z.string().max(1000),
     track: trackMetaSchema,
+    /**
+     * What the video's title says about the track being a cover. Absent when
+     * it does not say so, and from an app too old to say.
+     */
+    cover: coverHintSchema.nullish(),
     durationSec: z.number().nonnegative().nullable(),
     thumbnail: z.string().max(2000).nullable(),
     channel: z.string().max(500).nullable(),

@@ -11,15 +11,47 @@ use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::Accessor;
 use lofty::probe::Probe;
 use lofty::tag::items::Timestamp;
-use lofty::tag::{ItemKey, Tag, TagType};
+use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
 
 use crate::error::{Error, Result};
 use crate::model::TrackMeta;
+
+/// ID3v2's predefined genre for a cover, which players that know the keyword
+/// show as "Cover". `lofty` turns it into that word when it reads a tag.
+const COVER_GENRE: &str = "CR";
+
+/// What says a track is a cover of someone else's song.
+///
+/// ID3v2 has no frame for it, so it is said the way the specification
+/// offers: the `CR` genre keyword beside the track's own genre, and `TOPE`,
+/// the original artist, when it is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoverMark {
+    pub is_cover: bool,
+    /// Whom the song was originally by, empty when it is not known.
+    pub original_artist: String,
+}
+
+impl CoverMark {
+    /// Both marks together: a cover if either says so, and the original
+    /// artist from whichever names one.
+    pub fn merged(&self, other: &Self) -> Self {
+        Self {
+            is_cover: self.is_cover || other.is_cover,
+            original_artist: if self.original_artist.trim().is_empty() {
+                other.original_artist.trim().to_string()
+            } else {
+                self.original_artist.trim().to_string()
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackTags {
     pub meta: TrackMeta,
     pub duration_sec: Option<u64>,
+    pub cover: CoverMark,
 }
 
 fn open(path: &Path, with_properties: bool) -> Result<lofty::file::TaggedFile> {
@@ -44,6 +76,59 @@ fn pick_tag(file: &lofty::file::TaggedFile) -> Option<&Tag> {
 
 fn text_of(value: Option<std::borrow::Cow<'_, str>>) -> String {
     value.map(|v| v.trim().to_string()).unwrap_or_default()
+}
+
+/// Whether a genre value is the cover keyword. `lofty` reads ID3's `CR` back
+/// as "Cover", so both spellings have to be recognised.
+fn is_cover_genre(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case(COVER_GENRE) || value.eq_ignore_ascii_case("cover")
+}
+
+/// The genres a tag lists, in order.
+fn genres_of(tag: &Tag) -> impl Iterator<Item = &str> {
+    tag.get_items(ItemKey::Genre)
+        .filter_map(|item| item.value().text())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// The track's own genre: the first one that is not the cover keyword, which
+/// is not a genre and is reported as part of `cover` instead.
+fn genre_of(tag: &Tag) -> String {
+    genres_of(tag)
+        .find(|value| !is_cover_genre(value))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn cover_mark_of(tag: &Tag) -> CoverMark {
+    CoverMark {
+        is_cover: genres_of(tag).any(is_cover_genre),
+        original_artist: tag
+            .get_string(ItemKey::OriginalArtist)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    }
+}
+
+/// Puts the mark into a tag: the keyword beside the genres already there,
+/// and the original artist when there is one.
+fn apply_mark(tag: &mut Tag, mark: &CoverMark) {
+    if !mark.is_cover {
+        return;
+    }
+    if !genres_of(tag).any(is_cover_genre) {
+        tag.push(TagItem::new(
+            ItemKey::Genre,
+            ItemValue::Text(COVER_GENRE.to_string()),
+        ));
+    }
+    let original_artist = mark.original_artist.trim();
+    if !original_artist.is_empty() {
+        tag.insert_text(ItemKey::OriginalArtist, original_artist.to_string());
+    }
 }
 
 /// How tags are written.
@@ -87,7 +172,7 @@ pub fn read(path: &Path) -> Result<TrackTags> {
                 .to_string(),
             track_number: tag.track(),
             year: tag.date().map(|date| date.year as u32),
-            genre: text_of(tag.genre()),
+            genre: genre_of(tag),
         },
         None => TrackMeta {
             title: String::new(),
@@ -102,6 +187,7 @@ pub fn read(path: &Path) -> Result<TrackTags> {
     Ok(TrackTags {
         meta,
         duration_sec: Some(file.properties().duration().as_secs()),
+        cover: tag.map(cover_mark_of).unwrap_or_default(),
     })
 }
 
@@ -132,7 +218,15 @@ pub fn read_cover(path: &Path) -> Result<Option<(String, Vec<u8>)>> {
 ///
 /// `cover` embeds a new JPEG front cover; without one the existing cover is
 /// kept, so retagging a file never loses its artwork.
-pub fn write(path: &Path, meta: &TrackMeta, cover: Option<&[u8]>) -> Result<()> {
+///
+/// `mark` says whether the track is a cover. Left out, the file keeps what
+/// it says already, so that editing a track's tags never loses the mark.
+pub fn write(
+    path: &Path,
+    meta: &TrackMeta,
+    cover: Option<&[u8]>,
+    mark: Option<&CoverMark>,
+) -> Result<()> {
     let tag_type = tag_type_for(path).ok_or_else(|| {
         Error::invalid_request(format!(
             "{} is not a format Ritsu can tag (mp3, flac and m4a are).",
@@ -140,6 +234,12 @@ pub fn write(path: &Path, meta: &TrackMeta, cover: Option<&[u8]>) -> Result<()> 
         ))
     })?;
     let mut file = open(path, false)?;
+    // A fresh tag is written, which drops whatever Ritsu does not map (other
+    // taggers' frames), so the mark has to be carried over by hand.
+    let kept_mark = match mark {
+        Some(mark) => mark.clone(),
+        None => pick_tag(&file).map(cover_mark_of).unwrap_or_default(),
+    };
 
     let mut tag = Tag::new(tag_type);
     tag.set_title(meta.title.clone());
@@ -170,6 +270,7 @@ pub fn write(path: &Path, meta: &TrackMeta, cover: Option<&[u8]>) -> Result<()> 
             ..Timestamp::default()
         });
     }
+    apply_mark(&mut tag, &kept_mark);
 
     let picture = match cover {
         Some(bytes) if !bytes.is_empty() => Some(
@@ -187,6 +288,36 @@ pub fn write(path: &Path, meta: &TrackMeta, cover: Option<&[u8]>) -> Result<()> 
     file.insert_tag(tag);
     file.save_to_path(path, write_options())
         .map_err(|e| Error::internal(format!("Could not write tags to {}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// Marks a file as a cover, or gives one already marked its original artist.
+///
+/// Unlike `write`, this edits the tag the file already has, so nothing else
+/// in it changes — not the genres, and not the frames of other taggers that
+/// Ritsu knows nothing about.
+pub fn mark_cover(path: &Path, mark: &CoverMark) -> Result<()> {
+    let tag_type = tag_type_for(path).ok_or_else(|| {
+        Error::invalid_request(format!(
+            "{} is not a format Ritsu can tag (mp3, flac and m4a are).",
+            path.display()
+        ))
+    })?;
+    let mut file = open(path, false)?;
+    // The mark goes with the file's other tags; a file without any gets some.
+    if file.tag(tag_type).is_none() {
+        file.insert_tag(Tag::new(tag_type));
+    }
+    let tag = file
+        .tag_mut(tag_type)
+        .ok_or_else(|| Error::internal("The file's tag vanished while it was being changed."))?;
+    apply_mark(tag, mark);
+    file.save_to_path(path, write_options()).map_err(|e| {
+        Error::internal(format!(
+            "Could not write the cover mark to {}: {e}",
+            path.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -266,7 +397,13 @@ mod tests {
         let path = dir.path().join("03 - Song.mp3");
         sample(&path);
 
-        write(&path, &meta(), Some(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3])).unwrap();
+        write(
+            &path,
+            &meta(),
+            Some(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]),
+            None,
+        )
+        .unwrap();
         let tags = read(&path).unwrap();
         assert_eq!(tags.meta, meta());
         assert_eq!(tags.duration_sec, Some(0));
@@ -281,7 +418,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("song.mp3");
         sample(&path);
-        write(&path, &meta(), Some(&[0xFF, 0xD8, 9])).unwrap();
+        write(&path, &meta(), Some(&[0xFF, 0xD8, 9]), None).unwrap();
 
         let sparse = TrackMeta {
             title: "New Title".into(),
@@ -292,7 +429,7 @@ mod tests {
             year: None,
             genre: String::new(),
         };
-        write(&path, &sparse, None).unwrap();
+        write(&path, &sparse, None, None).unwrap();
 
         let tags = read(&path).unwrap();
         assert_eq!(tags.meta, sparse);
@@ -324,7 +461,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("song.mp3");
         sample(&path);
-        write(&path, &meta(), Some(&[0xFF, 0xD8, 1])).unwrap();
+        write(&path, &meta(), Some(&[0xFF, 0xD8, 1]), None).unwrap();
         assert_eq!(id3_version(&path), 3);
     }
 
@@ -335,18 +472,18 @@ mod tests {
         sample(&path);
         let mut tags = meta();
         tags.album_artist = String::new();
-        write(&path, &tags, None).unwrap();
+        write(&path, &tags, None, None).unwrap();
         assert_eq!(read(&path).unwrap().meta.album_artist, "Artist");
 
         // Without an album there is nothing to group, so nothing is invented.
         tags.album = String::new();
-        write(&path, &tags, None).unwrap();
+        write(&path, &tags, None, None).unwrap();
         assert_eq!(read(&path).unwrap().meta.album_artist, "");
 
         // An album artist of its own is left alone.
         tags.album = "Album".into();
         tags.album_artist = "Someone Else".into();
-        write(&path, &tags, None).unwrap();
+        write(&path, &tags, None, None).unwrap();
         assert_eq!(read(&path).unwrap().meta.album_artist, "Someone Else");
     }
 
@@ -355,7 +492,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("song.mp3");
         sample(&path);
-        write(&path, &meta(), None).unwrap();
+        write(&path, &meta(), None, None).unwrap();
 
         set_cover(&path, Some(&[0xFF, 0xD8, 7, 7])).unwrap();
         assert_eq!(
@@ -388,6 +525,154 @@ mod tests {
         );
         assert_eq!(tag_type_for(Path::new("a.m4a")), Some(TagType::Mp4Ilst));
         assert_eq!(tag_type_for(Path::new("a.wav")), None);
-        assert!(write(Path::new("a.wav"), &meta(), None).is_err());
+        assert!(write(Path::new("a.wav"), &meta(), None, None).is_err());
+    }
+
+    fn mark(original_artist: &str) -> CoverMark {
+        CoverMark {
+            is_cover: true,
+            original_artist: original_artist.into(),
+        }
+    }
+
+    /// How many genres the file's tag lists, the cover keyword included.
+    fn genre_count(path: &Path) -> usize {
+        let file = open(path, false).unwrap();
+        pick_tag(&file).map_or(0, |tag| tag.get_items(ItemKey::Genre).count())
+    }
+
+    #[test]
+    fn a_cover_mark_sits_beside_the_genre() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+
+        write(&path, &meta(), None, Some(&mark("The Beatles"))).unwrap();
+        let tags = read(&path).unwrap();
+        // The track's own genre is untouched, and the keyword is not a genre.
+        assert_eq!(tags.meta, meta());
+        assert_eq!(
+            tags.cover,
+            CoverMark {
+                is_cover: true,
+                original_artist: "The Beatles".into()
+            }
+        );
+        assert_eq!(genre_count(&path), 2);
+        assert_eq!(id3_version(&path), 3);
+    }
+
+    #[test]
+    fn a_cover_without_a_genre_or_an_artist_is_still_marked() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        let plain = TrackMeta {
+            genre: String::new(),
+            ..meta()
+        };
+
+        write(&path, &plain, None, Some(&mark(""))).unwrap();
+        let tags = read(&path).unwrap();
+        assert_eq!(tags.meta.genre, "");
+        assert_eq!(
+            tags.cover,
+            CoverMark {
+                is_cover: true,
+                original_artist: String::new()
+            }
+        );
+        assert_eq!(genre_count(&path), 1);
+    }
+
+    #[test]
+    fn retagging_keeps_the_mark_and_a_given_one_replaces_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), None, Some(&mark("The Beatles"))).unwrap();
+
+        // Editing the track's tags does not lose what says it is a cover.
+        let renamed = TrackMeta {
+            title: "New Title".into(),
+            ..meta()
+        };
+        write(&path, &renamed, None, None).unwrap();
+        assert_eq!(read(&path).unwrap().cover, mark("The Beatles"));
+
+        // A mark that is given wins, and can also take the mark away.
+        write(&path, &renamed, None, Some(&mark("Someone Else"))).unwrap();
+        assert_eq!(read(&path).unwrap().cover, mark("Someone Else"));
+        write(&path, &renamed, None, Some(&CoverMark::default())).unwrap();
+        assert_eq!(read(&path).unwrap().cover, CoverMark::default());
+        assert_eq!(genre_count(&path), 1);
+    }
+
+    #[test]
+    fn marking_a_file_leaves_the_rest_of_its_tags_alone() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), Some(&[0xFF, 0xD8, 5]), None).unwrap();
+
+        mark_cover(&path, &mark("The Beatles")).unwrap();
+        let tags = read(&path).unwrap();
+        assert_eq!(tags.meta, meta());
+        assert_eq!(tags.cover, mark("The Beatles"));
+        assert_eq!(read_cover(&path).unwrap().unwrap().1, vec![0xFF, 0xD8, 5]);
+        assert_eq!(id3_version(&path), 3);
+    }
+
+    #[test]
+    fn marking_twice_does_not_double_the_keyword_or_the_artist() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), None, None).unwrap();
+
+        mark_cover(&path, &mark("The Beatles")).unwrap();
+        mark_cover(&path, &mark("The Beatles")).unwrap();
+        assert_eq!(genre_count(&path), 2);
+        assert_eq!(read(&path).unwrap().cover, mark("The Beatles"));
+
+        // A later run with a name of its own replaces the one there.
+        mark_cover(&path, &mark("The Rolling Stones")).unwrap();
+        assert_eq!(read(&path).unwrap().cover, mark("The Rolling Stones"));
+        assert_eq!(genre_count(&path), 2);
+    }
+
+    #[test]
+    fn marking_keeps_the_frames_of_other_taggers() {
+        use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame};
+        use lofty::prelude::TagExt;
+        use lofty::TextEncoding;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        let mut tag = Id3v2Tag::new();
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::new("TIT2").unwrap(),
+            TextEncoding::UTF8,
+            "Song".to_string(),
+        )));
+        tag.insert_user_text("SOME_TAGGER".to_string(), "keep me".to_string());
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::new("TZZZ").unwrap(),
+            TextEncoding::UTF8,
+            "a frame lofty does not know".to_string(),
+        )));
+        tag.save_to_path(&path, write_options()).unwrap();
+
+        mark_cover(&path, &mark("The Beatles")).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        for frame in [b"TXXX", b"TZZZ", b"TOPE", b"TCON"] {
+            assert!(
+                bytes.windows(4).any(|window| window == frame),
+                "{} should still be in the file",
+                String::from_utf8_lossy(frame)
+            );
+        }
+        assert_eq!(read(&path).unwrap().cover, mark("The Beatles"));
     }
 }

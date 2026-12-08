@@ -8,6 +8,7 @@ import type {
   AlbumEdit,
   AlbumPatch,
   CoverSource,
+  CoverSweep,
   CoverTarget,
   EngineStatus,
   LibraryTree,
@@ -70,6 +71,9 @@ export const api = {
     invoke<number>('library_set_cover', { target, source }),
   libraryEditAlbum: (path: string, patch: AlbumPatch) =>
     invoke<AlbumEdit>('library_edit_album', { path, patch }),
+  /** Marks the tracks whose title says they are covers, in one folder or in the whole library. */
+  libraryMarkCovers: (folder: string | null) =>
+    invoke<CoverSweep>('library_mark_covers', { folder }),
   /** Numbers an album's tracks in the given order; returns where each file ended up. */
   libraryReorder: (path: string, order: string[]) =>
     invoke<Rewritten[]>('library_reorder', { path, order }),

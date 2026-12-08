@@ -17,6 +17,7 @@ import {
   probeResultSchema,
   trackMetaSchema,
   type PlaylistInfo,
+  type ProbeResult,
 } from './index';
 
 const fixture = (name: string): unknown => JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8'));
@@ -64,6 +65,27 @@ describe('fixtures decode on the TypeScript side', () => {
   it('probe results', () => {
     expect(probeResultSchema.safeParse(fixture('probe-track.json')).success).toBe(true);
     expect(probeResultSchema.safeParse(fixture('probe-playlist.json')).success).toBe(true);
+    expect(probeResultSchema.safeParse(fixture('probe-cover.json')).success).toBe(true);
+  });
+
+  it('carries what a title says about a cover, and nothing when it says nothing', () => {
+    const coverOf = (probe: ProbeResult) => (probe.kind === 'track' ? probe.cover : undefined);
+    expect(coverOf(probeResultSchema.parse(fixture('probe-cover.json')))).toEqual({ originalArtist: 'The Beatles' });
+    // An answer from an app from before the hint has none...
+    expect(coverOf(probeResultSchema.parse(fixture('probe-track.json')))).toBeUndefined();
+    // ...and so has one that says outright that the song is not a cover.
+    expect(coverOf(probeResultSchema.parse({ ...(fixture('probe-track.json') as object), cover: null }))).toBeNull();
+    // A cover whose title names nobody is still a cover.
+    const unnamed = { ...(fixture('probe-cover.json') as object), cover: { originalArtist: null } };
+    expect(coverOf(probeResultSchema.parse(unnamed))).toEqual({ originalArtist: null });
+
+    const responses = fixture('native-responses.json') as Array<{ id: number; data?: unknown }>;
+    const jobs = (id: number) => (responses.find((response) => response.id === id)?.data as unknown[]).map((job) => jobSchema.parse(job));
+    // A job says it too, so that the popup can say so for a video already in the library.
+    expect(jobs(8)[0]?.cover).toEqual({ originalArtist: 'The Beatles' });
+    expect(jobs(3)[0]?.cover).toBeUndefined();
+    // And so does a playlist entry, which is checked before anything is downloaded.
+    expect(playlistEntrySchema.safeParse({ url: 'https://youtu.be/x', title: 'Song (Cover)', channel: null, durationSec: null, cover: { originalArtist: null } }).success).toBe(true);
   });
 
   it('a playlist entry without tags reads as an older app wrote it', () => {

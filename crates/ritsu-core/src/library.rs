@@ -7,7 +7,7 @@
 //! Downloads are staged in a hidden folder inside the library itself so that
 //! the final move is an atomic rename.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -20,6 +20,7 @@ use walkdir::WalkDir;
 use crate::covers::{CoverSource, CoverTarget};
 use crate::error::{Error, Result};
 use crate::model::TrackMeta;
+use crate::tags::CoverMark;
 use crate::util::{collapse_ws, natural_cmp, truncate_chars};
 
 pub const STAGING_DIR: &str = ".ritsu-staging";
@@ -443,6 +444,27 @@ pub struct TrackView {
     pub file_name: String,
     pub meta: TrackMeta,
     pub duration_sec: Option<u64>,
+    /// Whether the file's tags say it is a cover of someone else's song.
+    pub is_cover: bool,
+    /// Whom it was originally by, when the tags say.
+    pub original_artist: String,
+}
+
+/// What a search for covers came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverSweep {
+    /// Files that were looked at.
+    pub scanned: usize,
+    /// Files that were not marked as covers and are now.
+    pub marked: usize,
+    /// Covers that were already marked and gained or changed their original
+    /// artist.
+    pub updated: usize,
+    /// Files that could not be read or written.
+    pub failed: usize,
+    /// Why the first of those failed.
+    pub first_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,10 +577,11 @@ impl Library {
         cover: Option<&[u8]>,
         meta: &TrackMeta,
         template: &str,
+        mark: &CoverMark,
     ) -> Result<String> {
         let meta = meta.for_disk();
         meta.validate()?;
-        crate::tags::write(staged_file, &meta, cover)?;
+        crate::tags::write(staged_file, &meta, cover, Some(mark))?;
 
         let extension = staged_file
             .extension()
@@ -726,6 +749,7 @@ impl Library {
                     ..TrackMeta::pending()
                 },
                 duration_sec: None,
+                cover: CoverMark::default(),
             });
             if cover.is_none() {
                 cover = crate::tags::read_cover(path)
@@ -746,6 +770,8 @@ impl Library {
                 meta,
                 duration_sec: tags.duration_sec,
                 file_name: file_name.clone(),
+                is_cover: tags.cover.is_cover,
+                original_artist: tags.cover.original_artist,
             });
         }
 
@@ -892,6 +918,80 @@ impl Library {
         }
     }
 
+    /// Marks the tracks whose title says they are covers, in one folder or in
+    /// the whole library. `source_titles` gives the video title each file was
+    /// downloaded from, by its path relative to the library; a file the
+    /// history knows nothing about is read by its own title.
+    ///
+    /// Only marks are added: a track that is already marked stays marked even
+    /// when nothing in its title says "cover" any more, and a file that
+    /// cannot be read or written is counted rather than stopping the rest.
+    pub fn mark_covers(
+        &self,
+        relative_dir: Option<&str>,
+        source_titles: &HashMap<String, String>,
+    ) -> Result<CoverSweep> {
+        let files: Vec<PathBuf> = match relative_dir {
+            Some(dir) => {
+                let folder = self.folder(dir)?;
+                Self::audio_files_in(&folder)
+                    .into_iter()
+                    .map(|(_, path)| path)
+                    .collect()
+            }
+            None => {
+                let tree = self.scan()?;
+                tree.unsorted
+                    .iter()
+                    .chain(
+                        tree.artists
+                            .iter()
+                            .flat_map(|artist| artist.albums.iter())
+                            .flat_map(|album| album.tracks.iter()),
+                    )
+                    .map(|track| self.root.join(&track.path))
+                    .collect()
+            }
+        };
+
+        let mut sweep = CoverSweep::default();
+        for path in files {
+            sweep.scanned += 1;
+            let tags = match crate::tags::read(&path) {
+                Ok(tags) => tags,
+                Err(error) => {
+                    sweep.failed += 1;
+                    sweep.first_error.get_or_insert(error.message);
+                    continue;
+                }
+            };
+            let relative = self.relative_string(&path).unwrap_or_default();
+            let downloaded_from = source_titles.get(&relative).map(String::as_str);
+            // The video's own title is what said "(Cover)"; the file's title
+            // has usually had that stripped, but a title typed by hand may
+            // still carry it.
+            let wanted =
+                crate::metadata::cover_mark(downloaded_from.unwrap_or_default(), &tags.meta.title);
+            if !wanted.is_cover {
+                continue;
+            }
+            let names_an_artist = !wanted.original_artist.is_empty()
+                && wanted.original_artist != tags.cover.original_artist;
+            if tags.cover.is_cover && !names_an_artist {
+                continue;
+            }
+            match crate::tags::mark_cover(&path, &wanted) {
+                Ok(()) if tags.cover.is_cover => sweep.updated += 1,
+                Ok(()) => sweep.marked += 1,
+                Err(error) => {
+                    sweep.failed += 1;
+                    sweep.first_error.get_or_insert(error.message);
+                }
+            }
+        }
+        Ok(sweep)
+    }
+
     /// Changes what makes the tracks in a folder an album (its name, its
     /// artist, year and genre) for every track, and re-files each one where
     /// the folder layout puts it now. Returns where each file ended up.
@@ -958,7 +1058,7 @@ impl Library {
         meta.validate()?;
         let old_path = self.relative_string(&path)?;
 
-        crate::tags::write(&path, &meta, None)?;
+        crate::tags::write(&path, &meta, None, None)?;
 
         let extension = path
             .extension()
@@ -1095,7 +1195,7 @@ impl Library {
         let mut write_failures = 0;
         let mut first_write_failure = None;
         for (path, meta) in tracks.iter().zip(&metas) {
-            if let Err(error) = crate::tags::write(path, meta, None) {
+            if let Err(error) = crate::tags::write(path, meta, None, None) {
                 write_failures += 1;
                 first_write_failure.get_or_insert(error);
             }
@@ -1104,7 +1204,7 @@ impl Library {
             // Put the tags of the files that were written back, and leave
             // the file names alone.
             for (path, meta) in tracks.iter().zip(&original_metas) {
-                let _ = crate::tags::write(path, meta, None);
+                let _ = crate::tags::write(path, meta, None, None);
             }
             return Err(Error::internal(format!(
                 "{} of {} tracks could not be renumbered{}: {}",
@@ -1153,7 +1253,7 @@ impl Library {
                 // were never parked, whose numbers were rewritten with all
                 // the others.
                 for (path, meta) in tracks.iter().zip(&original_metas) {
-                    if crate::tags::write(path, meta, None).is_err() {
+                    if crate::tags::write(path, meta, None, None).is_err() {
                         unrestored += 1;
                     }
                 }
@@ -1532,7 +1632,14 @@ mod tests {
         fs::write(&staged, b"not really audio").unwrap();
         // Tagging a non-audio file must fail rather than move it.
         assert!(library
-            .finalize(7, &staged, None, &meta(), DEFAULT_TEMPLATE)
+            .finalize(
+                7,
+                &staged,
+                None,
+                &meta(),
+                DEFAULT_TEMPLATE,
+                &CoverMark::default()
+            )
             .is_err());
         assert!(staged.exists());
     }
@@ -1622,7 +1729,7 @@ mod tests {
         let mut m = meta();
         m.title = "Real Title".into();
         m.year = Some(2001);
-        crate::tags::write(&tagged, &m, None).unwrap();
+        crate::tags::write(&tagged, &m, None, None).unwrap();
 
         let detail = Library::new(root).album("Artist/Album").unwrap();
         assert_eq!(detail.name, "Album");
@@ -1652,6 +1759,183 @@ mod tests {
     }
 
     #[test]
+    fn the_album_view_says_which_tracks_are_covers() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let album_dir = root.join("Artist/Album");
+        fs::create_dir_all(&album_dir).unwrap();
+        let mut m = meta();
+        m.genre = "Pop".into();
+        for (name, mark) in [
+            ("01 - Plain.mp3", CoverMark::default()),
+            (
+                "02 - Cover.mp3",
+                CoverMark {
+                    is_cover: true,
+                    original_artist: "The Beatles".into(),
+                },
+            ),
+        ] {
+            let path = album_dir.join(name);
+            fs::write(&path, sample_mp3()).unwrap();
+            crate::tags::write(&path, &m, None, Some(&mark)).unwrap();
+        }
+
+        let detail = Library::new(root).album("Artist/Album").unwrap();
+        let covers: Vec<(bool, &str)> = detail
+            .tracks
+            .iter()
+            .map(|track| (track.is_cover, track.original_artist.as_str()))
+            .collect();
+        assert_eq!(covers, vec![(false, ""), (true, "The Beatles")]);
+        // The keyword is not shown as a genre of its own.
+        assert_eq!(detail.tracks[1].meta.genre, "Pop");
+        assert_eq!(detail.genre, "Pop");
+    }
+
+    /// A library with one album of tagged files, and the video titles the
+    /// history knows them by.
+    fn library_with_covers() -> (TempDir, Library, HashMap<String, String>) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        let album = root.join("Artist/Album");
+        fs::create_dir_all(&album).unwrap();
+        for (name, title) in [
+            ("01 - Yesterday.mp3", "Yesterday"),
+            ("02 - Something.mp3", "Something"),
+            ("03 - Plain.mp3", "Plain"),
+            ("04 - Hand Typed.mp3", "Hand Typed (Cover)"),
+        ] {
+            let path = album.join(name);
+            fs::write(&path, sample_mp3()).unwrap();
+            let mut m = meta();
+            m.title = title.into();
+            crate::tags::write(&path, &m, None, None).unwrap();
+        }
+        let mut titles = HashMap::new();
+        titles.insert(
+            "Artist/Album/01 - Yesterday.mp3".to_string(),
+            "Someone - Yesterday (Cover)".to_string(),
+        );
+        titles.insert(
+            "Artist/Album/02 - Something.mp3".to_string(),
+            "Someone - Something (originally by The Beatles)".to_string(),
+        );
+        titles.insert(
+            "Artist/Album/03 - Plain.mp3".to_string(),
+            "Someone - Plain (Official Video)".to_string(),
+        );
+        (dir, library, titles)
+    }
+
+    #[test]
+    fn marking_covers_reads_the_title_a_track_was_downloaded_from() {
+        let (_dir, library, mut titles) = library_with_covers();
+
+        let sweep = library.mark_covers(Some("Artist/Album"), &titles).unwrap();
+        assert_eq!(
+            sweep,
+            CoverSweep {
+                scanned: 4,
+                marked: 3,
+                updated: 0,
+                failed: 0,
+                first_error: None,
+            }
+        );
+
+        let detail = library.album("Artist/Album").unwrap();
+        let covers: Vec<(bool, &str)> = detail
+            .tracks
+            .iter()
+            .map(|track| (track.is_cover, track.original_artist.as_str()))
+            .collect();
+        // The third track's video title says nothing about a cover, and the
+        // fourth is known to no history but says so in its own title.
+        assert_eq!(
+            covers,
+            vec![(true, ""), (true, "The Beatles"), (false, ""), (true, "")]
+        );
+
+        // Running it again finds nothing new to do.
+        let again = library.mark_covers(Some("Artist/Album"), &titles).unwrap();
+        assert_eq!(again.marked, 0);
+        assert_eq!(again.updated, 0);
+
+        // A cover that learns whom it was by is updated, not marked again.
+        titles.insert(
+            "Artist/Album/01 - Yesterday.mp3".to_string(),
+            "Someone - Yesterday (The Beatles cover)".to_string(),
+        );
+        let updated = library.mark_covers(Some("Artist/Album"), &titles).unwrap();
+        assert_eq!(updated.marked, 0);
+        assert_eq!(updated.updated, 1);
+        let detail = library.album("Artist/Album").unwrap();
+        assert_eq!(detail.tracks[0].original_artist, "The Beatles");
+        // Still one keyword, beside the track's own genre.
+        let tags = crate::tags::read(&library.resolve("Artist/Album/01 - Yesterday.mp3").unwrap())
+            .unwrap();
+        assert_eq!(tags.meta.title, "Yesterday");
+    }
+
+    #[test]
+    fn marking_covers_only_touches_the_folder_it_is_given() {
+        let (_dir, library, mut titles) = library_with_covers();
+        let other = library.root.join("Other/Album");
+        fs::create_dir_all(&other).unwrap();
+        let path = other.join("01 - Else.mp3");
+        fs::write(&path, sample_mp3()).unwrap();
+        crate::tags::write(&path, &meta(), None, None).unwrap();
+        titles.insert(
+            "Other/Album/01 - Else.mp3".to_string(),
+            "Someone - Else (Cover)".to_string(),
+        );
+
+        let folder = library.mark_covers(Some("Artist/Album"), &titles).unwrap();
+        assert_eq!(folder.scanned, 4);
+        assert_eq!(folder.marked, 3);
+        assert!(!library.album("Other/Album").unwrap().tracks[0].is_cover);
+
+        // With no folder, the whole library is looked at.
+        let whole = library.mark_covers(None, &titles).unwrap();
+        assert_eq!(whole.scanned, 5);
+        assert_eq!(whole.marked, 1);
+        assert!(library.album("Other/Album").unwrap().tracks[0].is_cover);
+    }
+
+    #[test]
+    fn marking_covers_counts_the_files_it_cannot_read() {
+        let (_dir, library, titles) = library_with_covers();
+        fs::write(
+            library.root.join("Artist/Album/05 - Broken.mp3"),
+            b"not audio",
+        )
+        .unwrap();
+
+        let sweep = library.mark_covers(Some("Artist/Album"), &titles).unwrap();
+        assert_eq!(sweep.scanned, 5);
+        assert_eq!(sweep.marked, 3);
+        assert_eq!(sweep.failed, 1);
+        assert!(sweep.first_error.is_some());
+    }
+
+    #[test]
+    fn a_marked_track_stays_marked_when_its_title_no_longer_says_so() {
+        let (_dir, library, mut titles) = library_with_covers();
+        library.mark_covers(Some("Artist/Album"), &titles).unwrap();
+
+        titles.insert(
+            "Artist/Album/01 - Yesterday.mp3".to_string(),
+            "Someone - Yesterday (Official Video)".to_string(),
+        );
+        let sweep = library.mark_covers(Some("Artist/Album"), &titles).unwrap();
+        assert_eq!(sweep.marked, 0);
+        assert_eq!(sweep.updated, 0);
+        assert!(library.album("Artist/Album").unwrap().tracks[0].is_cover);
+    }
+
+    #[test]
     fn write_tags_retags_and_refiles() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
@@ -1659,7 +1943,7 @@ mod tests {
         let file = root.join("Old Artist/Old Album/01 - Old.mp3");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, sample_mp3()).unwrap();
-        crate::tags::write(&file, &meta(), None).unwrap();
+        crate::tags::write(&file, &meta(), None, None).unwrap();
 
         let mut m = meta();
         m.artist = "New Artist".into();
@@ -1796,7 +2080,7 @@ mod tests {
             let mut tags = meta();
             tags.title = if first { "One" } else { "Two" }.into();
             tags.track_number = Some(if first { 1 } else { 2 });
-            crate::tags::write(&path, &tags, None).unwrap();
+            crate::tags::write(&path, &tags, None, None).unwrap();
         }
 
         let patch = AlbumPatch {
@@ -1859,7 +2143,7 @@ mod tests {
             let mut tags = meta();
             tags.title = title.into();
             tags.track_number = Some(number);
-            crate::tags::write(&path, &tags, None).unwrap();
+            crate::tags::write(&path, &tags, None, None).unwrap();
         };
         write("01 - One.mp3", "One", 1);
         write("02 - Two.mp3", "Two", 2);
@@ -1869,7 +2153,7 @@ mod tests {
         let mut tags = meta();
         tags.title = "Three".into();
         tags.track_number = Some(3);
-        crate::tags::write(&parked, &tags, None).unwrap();
+        crate::tags::write(&parked, &tags, None, None).unwrap();
         let path_of = |name: &str| format!("Artist/Album/{name}");
         let names_in = |dir: &Path| -> Vec<String> {
             let mut names = WalkDir::new(dir)
@@ -1937,7 +2221,7 @@ mod tests {
             let mut tags = meta();
             tags.title = title.into();
             tags.track_number = Some(number);
-            crate::tags::write(&path, &tags, None).unwrap();
+            crate::tags::write(&path, &tags, None, None).unwrap();
         };
         let path_of = |name: &str| format!("Artist/Album/{name}");
         let names_in = |dir: &Path| -> Vec<String> {
@@ -2050,7 +2334,7 @@ mod tests {
             tags.title = title.into();
             tags.artist = artist.into();
             tags.album_artist = album_artist.into();
-            crate::tags::write(&path, &tags, None).unwrap();
+            crate::tags::write(&path, &tags, None, None).unwrap();
         };
         write("01 - First.mp3", "First", "Alohaii", "Alohaii");
         write("02 - Second.mp3", "Second", "Alohaii, Kyoresu", "");
@@ -2091,7 +2375,7 @@ mod tests {
             tags.title = title.into();
             tags.artist = artist.into();
             tags.album_artist = "Alohaii".into();
-            crate::tags::write(&path, &tags, None).unwrap();
+            crate::tags::write(&path, &tags, None, None).unwrap();
         };
         write("01 - First.mp3", "First", "Alohaii");
         write("02 - Second.mp3", "Second", "Alohaii, Kyoresu");

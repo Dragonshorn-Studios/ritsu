@@ -9,7 +9,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::model::{PlaylistEntry, PlaylistInfo, ProbeResult, TrackMeta};
+use crate::model::{CoverHint, PlaylistEntry, PlaylistInfo, ProbeResult, TrackMeta};
+use crate::tags::CoverMark;
 use crate::util::collapse_ws;
 
 /// Bracketed groups made only of these words say nothing about the song and
@@ -298,11 +299,14 @@ pub fn track_from_info(info: &Value) -> TrackMeta {
 
 /// Builds the probe answer for a single video.
 pub fn track_probe(info: &Value, url: &str) -> ProbeResult {
+    let title = text(info, "title").unwrap_or_default().to_string();
+    let track = track_from_info(info);
     ProbeResult::Track {
         url: url.to_string(),
         video_id: text(info, "id").unwrap_or_default().to_string(),
-        title: text(info, "title").unwrap_or_default().to_string(),
-        track: track_from_info(info),
+        cover: cover_hint(&title, &track.title),
+        title,
+        track: Box::new(track),
         duration_sec: number(info, "duration").map(|d| d.round().max(0.0) as u64),
         thumbnail: text(info, "thumbnail").map(str::to_string),
         channel: ["uploader", "channel", "creator"]
@@ -340,9 +344,11 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
                             .map(str::to_string),
                         duration_sec: number(entry, "duration").map(|d| d.round().max(0.0) as u64),
                         track: TrackMeta::pending(),
+                        cover: None,
                     };
                     // So that the tags can be checked before anything is downloaded.
                     listed.track = provisional(&listed);
+                    listed.cover = cover_hint(&listed.title, &listed.track.title);
                     Some(listed)
                 })
                 .collect()
@@ -395,6 +401,235 @@ fn artist_of_channel(channel: &str) -> String {
             .strip_suffix(" - Topic")
             .unwrap_or(channel.trim()),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Covers
+// ---------------------------------------------------------------------------
+//
+// A bare "cover" in a title says nothing — "Cover Me" and "The Cover" are
+// songs — so only explicit markers count: a bracketed "(Cover)" or
+// "[Acoustic Cover]", and the phrases "cover of", "cover by", "cover version"
+// and "originally by". The original artist is only taken where the title
+// cannot mean anything else: "originally by X", "cover of … by X" and
+// "(X cover)". "Cover of X" alone names the song, and "cover by X" names
+// whoever played the cover, so neither is read as the original artist.
+
+/// Words that make a bracketed "cover" about something other than a
+/// recording of the song: "(Cover Art)", "(Album cover photo)".
+const NOT_A_COVER: &[&str] = &[
+    "art",
+    "artwork",
+    "photo",
+    "photos",
+    "picture",
+    "image",
+    "thumbnail",
+    "reaction",
+    "review",
+    "tutorial",
+    "lesson",
+    "tabs",
+];
+
+/// Ways of playing a song, which say nothing about whose it is: the words
+/// before "cover" in "(Piano Cover)" name no artist.
+const COVER_STYLES: &[&str] = &[
+    "acoustic",
+    "cappella",
+    "banjo",
+    "bass",
+    "blues",
+    "cello",
+    "chill",
+    "choir",
+    "drum",
+    "drums",
+    "duo",
+    "electric",
+    "flute",
+    "full",
+    "guitar",
+    "harp",
+    "harpsichord",
+    "jazz",
+    "karaoke",
+    "live",
+    "lofi",
+    "male",
+    "female",
+    "metal",
+    "orchestral",
+    "organ",
+    "piano",
+    "pop",
+    "rock",
+    "sax",
+    "saxophone",
+    "solo",
+    "string",
+    "strings",
+    "synth",
+    "trio",
+    "trumpet",
+    "ukulele",
+    "unplugged",
+    "violin",
+    "vocal",
+    "vocals",
+];
+
+/// Words that stand in for a name rather than being one.
+const NOT_A_NAME: &[&str] = &[
+    "song", "songs", "track", "tracks", "original", "artist", "band", "version", "versions",
+    "tribute", "style", "medley", "mix", "edit", "demo", "me", "you", "it", "him", "her", "them",
+    "us", "this", "that", "these", "those", "mine", "yours",
+];
+
+/// The phrases that mark a cover anywhere in a title.
+static COVER_PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\bcover(?:s|ed)?\s+(?:of|by|de)\b|\bcover\s+version\b|\boriginally\s+(?:performed\s+|recorded\s+)?by\b",
+    )
+    .expect("valid regex")
+});
+
+/// "originally by", "originally performed by": whoever is named next made
+/// the original.
+static ORIGINALLY_BY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\boriginally\s+(?:performed\s+|recorded\s+)?by\b").expect("valid regex")
+});
+
+/// "cover of … by": the "by" of the song's own credit.
+static COVER_OF_BY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bcover(?:s|ed)?\s+of\b[^()\[\]{}|]{0,120}?\bby\b").expect("valid regex")
+});
+
+/// A group that ends in the word "cover": "(The Beatles cover)".
+static TRAILING_COVER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bcover(?:s)?[\s!.)\]]*$").expect("valid regex"));
+
+/// The letters and digits of a text, lower-cased, as words.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The inside of every bracket group in a title, in order.
+fn bracket_groups(title: &str) -> impl Iterator<Item = &str> {
+    BRACKET_GROUP.find_iter(title).map(|group| {
+        let text = group.as_str();
+        // The brackets may take more than one byte each, as the CJK ones do.
+        let open = text.chars().next().map_or(0, char::len_utf8);
+        let close = text.chars().next_back().map_or(0, char::len_utf8);
+        &text[open..text.len() - close]
+    })
+}
+
+/// The name a title gives after "originally by" or "cover of … by", up to
+/// the next bracket, pipe or dash that separates names from the rest.
+fn name_after(text: &str) -> Option<String> {
+    const STOPS: &[char] = &[
+        '|', '(', ')', '[', ']', '{', '}', '（', '）', '「', '」', '『', '』', '【', '】', '〈',
+        '〉', '《', '》', '〔', '〕',
+    ];
+    let mut end = text
+        .find(|c: char| STOPS.contains(&c))
+        .unwrap_or(text.len());
+    // " - " ends a name; "AC/DC" and "Jay-Z" do not.
+    for dash in [" - ", " – ", " — "] {
+        if let Some(at) = text[..end].find(dash) {
+            end = at;
+        }
+    }
+    let name = collapse_ws(
+        text[..end]
+            .trim()
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', '-', '–', '—']),
+    );
+    let name_words = words(&name);
+    if name_words.is_empty()
+        || name_words.len() > 6
+        || name_words
+            .iter()
+            .all(|w| w.chars().all(|c| c.is_ascii_digit()))
+        || name_words.iter().any(|w| NOT_A_NAME.contains(&w.as_str()))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// What a video's title says about the track being a cover.
+pub fn detect_cover(title: &str) -> CoverMark {
+    let mut mark = CoverMark::default();
+    for group in bracket_groups(title) {
+        let group_words = words(group);
+        if !group_words.iter().any(|w| w == "cover" || w == "covers") {
+            continue;
+        }
+        if group_words
+            .iter()
+            .any(|w| NOT_A_COVER.contains(&w.as_str()))
+        {
+            continue;
+        }
+        mark.is_cover = true;
+        if mark.original_artist.is_empty() {
+            mark.original_artist = artist_before_cover(group).unwrap_or_default();
+        }
+    }
+    if COVER_PHRASE.is_match(title) {
+        mark.is_cover = true;
+    }
+    if mark.original_artist.is_empty() {
+        let named = ORIGINALLY_BY
+            .find(title)
+            .or_else(|| COVER_OF_BY.find(title))
+            .and_then(|found| name_after(&title[found.end()..]));
+        mark.original_artist = named.unwrap_or_default();
+    }
+    mark
+}
+
+/// "(The Beatles cover)" names the artist the song was by; "(Piano Cover)"
+/// names only how it is played, and "(cover by The Beatles)" names the
+/// cover's own player.
+fn artist_before_cover(group: &str) -> Option<String> {
+    let head = TRAILING_COVER.replace(group, "");
+    let name = collapse_ws(head.trim());
+    let name_words = words(&name);
+    if name_words.is_empty()
+        || name_words.len() > 4
+        || name_words.iter().any(|w| {
+            w == "cover"
+                || w == "covers"
+                || COVER_STYLES.contains(&w.as_str())
+                || NOT_A_NAME.contains(&w.as_str())
+                || NOT_A_COVER.contains(&w.as_str())
+        })
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// The mark a download is given: what the video's own title says, which
+/// keeps the decorations that were cleaned off the track's, and what the
+/// title the track is tagged with says.
+pub fn cover_mark(video_title: &str, track_title: &str) -> CoverMark {
+    detect_cover(video_title).merged(&detect_cover(track_title))
+}
+
+/// What the titles say about the track being a cover, for whoever is about
+/// to download it. `None` when neither marks it as one.
+pub fn cover_hint(video_title: &str, track_title: &str) -> Option<CoverHint> {
+    let mark = cover_mark(video_title, track_title);
+    mark.is_cover.then(|| CoverHint {
+        original_artist: Some(mark.original_artist).filter(|artist| !artist.is_empty()),
+    })
 }
 
 #[cfg(test)]
@@ -626,6 +861,7 @@ mod tests {
             channel: channel.map(str::to_string),
             duration_sec: None,
             track: TrackMeta::pending(),
+            cover: None,
         }
     }
 
@@ -694,5 +930,168 @@ mod tests {
             playlist.entries[0].title,
             "Alohaii - Here We Go (feat. kyOresu) [MV]"
         );
+    }
+
+    #[test]
+    fn a_bracketed_cover_marks_the_track() {
+        for title in [
+            "Song (Cover)",
+            "Song [cover]",
+            "Song (COVER)",
+            "Song (Covers)",
+            "Song (Acoustic Cover)",
+            "Song (Piano cover) [4K]",
+            "Song (Metal Cover) (Official Video)",
+            "Song「Cover」",
+            "Song (cover version)",
+        ] {
+            let mark = detect_cover(title);
+            assert!(mark.is_cover, "{title} should be a cover");
+            assert_eq!(mark.original_artist, "", "{title} names no artist");
+        }
+    }
+
+    #[test]
+    fn a_bare_cover_word_is_not_a_marker() {
+        for title in [
+            "Cover Me",
+            "The Cover",
+            "Song cover",
+            "Song covers",
+            "Cover",
+            "Song (Cover Art)",
+            "Song (Album cover photo)",
+            "Song (cover reaction)",
+            "Song (Guitar tabs)",
+        ] {
+            assert!(!detect_cover(title).is_cover, "{title} is not a cover");
+        }
+    }
+
+    #[test]
+    fn the_phrases_that_name_a_cover_mark_it() {
+        for title in [
+            "My cover of Yesterday",
+            "Song (cover of Yesterday)",
+            "Song - cover by Someone",
+            "Song covered by Someone",
+            "Song (cover de Yesterday)",
+            "Song originally by The Beatles",
+            "Song (originally performed by The Beatles)",
+        ] {
+            assert!(detect_cover(title).is_cover, "{title} should be a cover");
+        }
+    }
+
+    #[test]
+    fn the_original_artist_is_read_where_the_title_cannot_mean_anything_else() {
+        let artist = |title: &str| detect_cover(title).original_artist;
+        assert_eq!(artist("Song (originally by The Beatles)"), "The Beatles");
+        assert_eq!(
+            artist("Song - originally performed by The Beatles (Official Video)"),
+            "The Beatles"
+        );
+        assert_eq!(
+            artist("My cover of Yesterday by The Beatles"),
+            "The Beatles"
+        );
+        assert_eq!(
+            artist("Song (cover of 'Yesterday' by The Beatles) [4K]"),
+            "The Beatles"
+        );
+        assert_eq!(artist("Song (The Beatles cover)"), "The Beatles");
+        assert_eq!(artist("Song (Beatles cover) (Official Video)"), "Beatles");
+        assert_eq!(artist("Song (originally by AC/DC)"), "AC/DC");
+        assert_eq!(artist("Song (originally by Jay-Z)"), "Jay-Z");
+        assert_eq!(
+            artist("Song (originally by The Beatles | Official Audio)"),
+            "The Beatles"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_or_missing_name_gives_no_original_artist() {
+        let artist = |title: &str| detect_cover(title).original_artist;
+        // "cover of X" names the song, "cover by X" the cover's own player.
+        assert_eq!(artist("My cover of Bohemian Rhapsody"), "");
+        assert_eq!(artist("Song (cover by Someone)"), "");
+        assert_eq!(artist("Song (Cover)"), "");
+        // How it is played, not whose it is.
+        assert_eq!(artist("Song (Piano Cover)"), "");
+        assert_eq!(artist("Song (Acoustic cover)"), "");
+        assert_eq!(artist("Song (Full band cover)"), "");
+        // Words that stand in for a name.
+        assert_eq!(artist("Song (originally by the song's writer)"), "");
+        assert_eq!(artist("Song (originally by)"), "");
+        assert_eq!(artist("Song (cover of Yesterday by)"), "");
+    }
+
+    #[test]
+    fn the_hint_is_what_either_title_says() {
+        let named = |video: &str, track: &str| cover_hint(video, track);
+        // The video's title keeps what was cleaned off the track's.
+        assert_eq!(
+            named("Alohaii - Here We Go (The Beatles cover)", "Here We Go"),
+            Some(CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
+        // A title typed by hand counts as much.
+        assert_eq!(
+            named("Alohaii - Here We Go", "Here We Go (Cover)"),
+            Some(CoverHint {
+                original_artist: None
+            })
+        );
+        // Nothing said, nothing hinted.
+        assert_eq!(named("Alohaii - Here We Go [MV]", "Here We Go"), None);
+    }
+
+    #[test]
+    fn a_probe_says_when_the_video_is_a_cover() {
+        let info = json!({
+            "id": "abc123DEF-_",
+            "title": "Alohaii - Here We Go (The Beatles cover)",
+            "uploader": "Alohaii"
+        });
+        let ProbeResult::Track { cover, track, .. } = track_probe(&info, "https://youtu.be/abc")
+        else {
+            panic!("expected a track");
+        };
+        // A bracket that names an artist stays in the title; the hint is
+        // worked out either way.
+        assert_eq!(track.title, "Here We Go (The Beatles cover)");
+        assert_eq!(
+            cover,
+            Some(CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
+
+        let info = json!({ "id": "dQw4w9WgXcQ", "title": "Rick Astley - Never Gonna Give You Up" });
+        let ProbeResult::Track { cover, .. } = track_probe(&info, "https://youtu.be/dQw4w9WgXcQ")
+        else {
+            panic!("expected a track");
+        };
+        assert_eq!(cover, None);
+    }
+
+    #[test]
+    fn a_listed_entry_says_when_its_video_is_a_cover() {
+        let info = json!({
+            "title": "An album",
+            "entries": [
+                { "id": "aaa", "title": "Alohaii - Here We Go (The Beatles cover)", "uploader": "Alohaii" },
+                { "id": "bbb", "title": "Alohaii - Let Me Dance [MV]", "uploader": "Alohaii" }
+            ]
+        });
+        let playlist = playlist_from_info(&info, "https://www.youtube.com/playlist?list=X", 25);
+        assert_eq!(
+            playlist.entries[0].cover,
+            Some(CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
+        assert_eq!(playlist.entries[1].cover, None);
     }
 }

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Album20Regular,
+  ArrowRepeatAll20Regular,
   ArrowSync20Regular,
   Edit20Regular,
   FolderOpen20Regular,
@@ -8,6 +9,7 @@ import {
   MusicNote220Regular,
   Play20Regular,
   ReOrderDotsVertical20Regular,
+  Search20Regular,
 } from '@fluentui/react-icons';
 import {
   Body1,
@@ -60,15 +62,54 @@ interface Selection {
 const LOOSE_FILES = 'Loose files';
 /** What the library calls the tracks of an artist that have no album. */
 const NO_ALBUM = '(no album)';
+/**
+ * Marks a list that scrolls on its own, so that it gets the Windows 11
+ * scrollbar: one that shows itself only while the list is pointed at.
+ */
+const PANE_SCROLL = 'pane-scroll';
+/** Marks such a list while its scrollbar is to show. */
+const POINTED = 'pointed';
+
+/**
+ * Whether the pointer is over an element, so that its scrollbar can show. A
+ * scrollbar thumb is not repainted when the element it belongs to becomes
+ * hovered, but it is when a class on that element changes: hence the state.
+ */
+function usePointed() {
+  const [pointed, setPointed] = useState(false);
+  return {
+    pointed,
+    handlers: {
+      onPointerEnter: () => setPointed(true),
+      onPointerLeave: () => setPointed(false),
+    },
+  };
+}
 
 const useStyles = makeStyles({
-  pane: { display: 'flex', minHeight: '0' },
+  // The three columns, each scrolling on its own inside the page's padding.
+  pane: {
+    display: 'flex',
+    flex: '1',
+    minHeight: '0',
+    overflow: 'hidden',
+    ...shorthands.padding('0', '24px', '24px', '24px'),
+  },
   column: {
     display: 'flex',
     flexDirection: 'column',
-    flexShrink: 0,
-    width: '236px',
+    // Gives way before the track list does, down to a width that still shows a name.
+    flex: '0 1 236px',
+    minWidth: '168px',
     minHeight: '0',
+    overflowX: 'hidden',
+    overflowY: 'auto',
+    // Nothing above the pane scrolls, so a wheel at the end of a column must
+    // not travel on to the window.
+    overscrollBehavior: 'contain',
+    // The gutter is kept whether or not there is anything to scroll, so that
+    // names do not shift sideways as a thumb appears.
+    scrollbarGutter: 'stable',
     ...shorthands.padding('0', '12px', '0', '0'),
   },
   entry: {
@@ -110,8 +151,11 @@ const useStyles = makeStyles({
     display: 'flex',
     flexDirection: 'column',
     flex: '1',
-    minWidth: '0',
+    // A title and the row actions need this much; the columns give way first.
+    minWidth: '280px',
     minHeight: '0',
+    // The rows below adapt to how wide this pane is, not to the window.
+    containerType: 'inline-size',
   },
   header: {
     display: 'flex',
@@ -119,6 +163,11 @@ const useStyles = makeStyles({
     ...shorthands.gap('16px'),
     alignItems: 'flex-start',
     ...shorthands.margin('0', '0', '12px', '0'),
+    // In a short window the header gives the tracks their room back.
+    '@media (max-height: 620px)': {
+      ...shorthands.gap('12px'),
+      ...shorthands.margin('0', '0', '8px', '0'),
+    },
   },
   cover: {
     width: '120px',
@@ -128,16 +177,68 @@ const useStyles = makeStyles({
     borderRadius: '8px',
     backgroundColor: 'var(--layer)',
   },
+  // The cover of the album being looked at, which is smaller in a short window.
+  headerCover: {
+    '@media (max-height: 620px)': {
+      width: '72px',
+      height: '72px',
+      borderRadius: '6px',
+    },
+  },
   coverEmpty: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
     color: 'var(--text-secondary)',
   },
-  headerBody: { display: 'flex', flexDirection: 'column', flex: '1', minWidth: '0', gap: '6px' },
+  headerBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    flex: '1',
+    minWidth: '0',
+    gap: '6px',
+    '@media (max-height: 620px)': { gap: '4px' },
+  },
   headerActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' },
-  trackList: { overflowY: 'auto', minHeight: '0', flex: '1' },
+  // The note beside "Edit album…" is the first thing to go in a short window.
+  headerNote: { '@media (max-height: 620px)': { display: 'none' } },
+  trackList: {
+    overflowX: 'hidden',
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
+    scrollbarGutter: 'stable',
+    minHeight: '0',
+    flex: '1',
+  },
   number: { width: '28px', flexShrink: 0, textAlign: 'right' },
+  // Says a track is someone else's song, at a glance.
+  coverBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '4px',
+    flexShrink: 0,
+    height: '20px',
+    ...shorthands.padding('0', '8px'),
+    borderRadius: '10px',
+    backgroundColor: tokens.colorBrandBackground2,
+    color: tokens.colorBrandForeground1,
+    fontSize: '12px',
+    fontWeight: tokens.fontWeightSemibold,
+    lineHeight: '20px',
+    whiteSpace: 'nowrap',
+    cursor: 'default',
+    // Where there is no room for the word, the badge is its icon alone.
+    '@container (max-width: 360px)': {
+      width: '20px',
+      ...shorthands.padding('0'),
+      justifyContent: 'center',
+    },
+  },
+  coverBadgeText: { '@container (max-width: 360px)': { display: 'none' } },
+  // How long a track is: the first thing a row gives up when the pane is too
+  // narrow to show a title and it at once. At this width the title still has
+  // about 120px.
+  duration: { '@container (max-width: 360px)': { display: 'none' } },
   actions: { display: 'flex', flexShrink: '0', gap: '2px' },
   // A track being dragged into a new place in its album.
   handle: { display: 'flex', flexShrink: 0, cursor: 'grab', color: 'var(--text-secondary)' },
@@ -168,6 +269,10 @@ export function LibraryView() {
   const [editingAlbum, setEditingAlbum] = useState(false);
   const [covering, setCovering] = useState<TrackView | null>(null);
   const [coverBusy, setCoverBusy] = useState(false);
+  /** Which search for covers is running: the whole library's, this album's, or none. */
+  const [sweeping, setSweeping] = useState<'library' | 'album' | null>(null);
+  const artistPane = usePointed();
+  const albumPane = usePointed();
 
   const scan = useCallback(async () => {
     try {
@@ -186,6 +291,12 @@ export function LibraryView() {
     selection && selection.artistPath
       ? (tree?.artists.find((candidate) => candidate.path === selection.artistPath) ?? null)
       : null;
+
+  // Each artist starts at the top of their albums, wherever the last one was left.
+  const albumColumn = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    albumColumn.current?.scrollTo({ top: 0 });
+  }, [selection?.artistPath]);
 
   // `tree` is a dependency so that the album reloads after a rescan.
   useEffect(() => {
@@ -248,6 +359,39 @@ export function LibraryView() {
     await scan();
   };
 
+  /**
+   * Marks the tracks whose title says they are covers, in one folder or in
+   * the whole library, and says what came of it.
+   */
+  const markCovers = async (folder: string | null, scope: 'library' | 'album') => {
+    setSweeping(scope);
+    try {
+      const sweep = await api.libraryMarkCovers(folder);
+      const tracks = `${sweep.scanned} ${sweep.scanned === 1 ? 'track' : 'tracks'}`;
+      const nothing = sweep.marked + sweep.updated + sweep.failed === 0;
+      notify(
+        nothing
+          ? `No covers found among ${tracks}`
+          : [
+              `Looked at ${tracks}`,
+              sweep.marked > 0
+                ? `marked ${sweep.marked} ${sweep.marked === 1 ? 'cover' : 'covers'}`
+                : '',
+              sweep.updated > 0 ? `updated ${sweep.updated}` : '',
+              sweep.failed > 0 ? `${sweep.failed} could not be read` : '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+        sweep.failed > 0 ? 'info' : 'success',
+      );
+      await scan();
+    } catch (error) {
+      report(error);
+    } finally {
+      setSweeping(null);
+    }
+  };
+
   /** Opens whichever folder the album's tracks ended up in. */
   const albumEdited = (result: AlbumEdit) => {
     notify(`${result.files} ${result.files === 1 ? 'track' : 'tracks'} updated`, 'success');
@@ -291,6 +435,7 @@ export function LibraryView() {
   const albumOpen = selection?.albumPath !== null && selection?.albumPath !== undefined;
   const albumPath = selection?.albumPath ?? '';
   const isLoose = albumOpen && albumPath === '';
+  const coverCount = detail?.tracks.filter((track) => track.isCover).length ?? 0;
 
   return (
     <div className={common.page}>
@@ -298,6 +443,14 @@ export function LibraryView() {
         <Title2>Library</Title2>
         {tree && <Caption1 className={common.muted}>{countTracks(tree)} tracks</Caption1>}
         <div className={common.pageSpacing} />
+        <Button
+          appearance="secondary"
+          icon={sweeping === 'library' ? <Spinner size="tiny" /> : <Search20Regular />}
+          disabled={sweeping !== null}
+          onClick={() => void markCovers(null, 'library')}
+        >
+          Find covers
+        </Button>
         <Button appearance="secondary" icon={<ArrowSync20Regular />} onClick={() => void scan()}>
           Rescan
         </Button>
@@ -320,8 +473,11 @@ export function LibraryView() {
           <Body1>The music folder is empty. Downloads appear here, filed by artist.</Body1>
         </div>
       ) : (
-        <div className={`${common.scroll} ${styles.pane}`}>
-          <div className={styles.column}>
+        <div className={styles.pane}>
+          <div
+            className={mergeClasses(styles.column, PANE_SCROLL, artistPane.pointed && POINTED)}
+            {...artistPane.handlers}
+          >
             {tree.unsorted.length > 0 && (
               <button
                 type="button"
@@ -353,7 +509,11 @@ export function LibraryView() {
             ))}
           </div>
 
-          <div className={styles.column}>
+          <div
+            ref={albumColumn}
+            className={mergeClasses(styles.column, PANE_SCROLL, albumPane.pointed && POINTED)}
+            {...albumPane.handlers}
+          >
             {artist
               ? artist.albums.map((album) => (
                   <button
@@ -389,9 +549,13 @@ export function LibraryView() {
               <>
                 <div className={styles.header}>
                   {detail?.cover ? (
-                    <img src={detail.cover} alt="Album cover" className={styles.cover} />
+                    <img
+                      src={detail.cover}
+                      alt="Album cover"
+                      className={mergeClasses(styles.cover, styles.headerCover)}
+                    />
                   ) : (
-                    <div className={mergeClasses(styles.cover, styles.coverEmpty)}>
+                    <div className={mergeClasses(styles.cover, styles.coverEmpty, styles.headerCover)}>
                       <Album20Regular fontSize="48px" />
                     </div>
                   )}
@@ -409,6 +573,9 @@ export function LibraryView() {
                           detail.genre,
                           detail.tracks.length
                             ? `${detail.tracks.length} ${detail.tracks.length === 1 ? 'track' : 'tracks'}`
+                            : '',
+                          coverCount
+                            ? `${coverCount} ${coverCount === 1 ? 'cover' : 'covers'}`
                             : '',
                         ]
                           .filter(Boolean)
@@ -432,7 +599,22 @@ export function LibraryView() {
                           >
                             Edit album…
                           </Button>
-                          <Caption1 className={common.muted}>
+                          <Tooltip
+                            content="Marks the tracks in this folder whose title says they are a cover"
+                            relationship="description"
+                          >
+                            <Button
+                              size="small"
+                              icon={
+                                sweeping === 'album' ? <Spinner size="tiny" /> : <Search20Regular />
+                              }
+                              disabled={sweeping !== null}
+                              onClick={() => void markCovers(albumPath, 'album')}
+                            >
+                              Find covers
+                            </Button>
+                          </Tooltip>
+                          <Caption1 className={mergeClasses(common.muted, styles.headerNote)}>
                             Cover and album details apply to every track in this folder.
                           </Caption1>
                         </div>
@@ -580,6 +762,7 @@ function TrackList({
   // The track being dragged, and the one it is over, by their place in the list.
   const [dragging, setDragging] = useState<number | null>(null);
   const [over, setOver] = useState<number | null>(null);
+  const trackPane = usePointed();
   if (loading) {
     return <Spinner label="Reading tags" />;
   }
@@ -587,7 +770,16 @@ function TrackList({
     return <Body1 className={common.muted}>No audio files here.</Body1>;
   }
   return (
-    <div className={styles.trackList}>
+    <div
+      // A track on its way to a new place needs the scrollbar to aim by, and
+      // the pointer has left the list by then.
+      className={mergeClasses(
+        styles.trackList,
+        PANE_SCROLL,
+        (trackPane.pointed || dragging !== null) && POINTED,
+      )}
+      {...trackPane.handlers}
+    >
       {tracks.map((track, index) => {
         const title = track.meta.title || track.fileName;
         return (
@@ -648,7 +840,24 @@ function TrackList({
             <span className={styles.text} title={title}>
               {title}
             </span>
-            <span className={common.muted}>{formatDuration(track.durationSec)}</span>
+            {track.isCover && (
+              <Tooltip
+                content={
+                  track.originalArtist
+                    ? `A cover of ${track.originalArtist}`
+                    : 'A cover of another artist’s song'
+                }
+                relationship="description"
+              >
+                <span className={styles.coverBadge}>
+                  <ArrowRepeatAll20Regular fontSize="12px" />
+                  <span className={styles.coverBadgeText}>Cover</span>
+                </span>
+              </Tooltip>
+            )}
+            <span className={mergeClasses(common.muted, styles.duration)}>
+              {formatDuration(track.durationSec)}
+            </span>
             <div className={styles.actions}>
               <Tooltip content="Play" relationship="label">
                 <Button
