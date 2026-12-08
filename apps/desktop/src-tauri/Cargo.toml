@@ -1,6 +1,6 @@
 [package]
 name = "ritsu"
-version = "0.1.8"
+version = "0.1.9"
 license = "MIT"
 description = "Ritsu - download MP3s from YouTube and keep them sorted"
 edition.workspace = true

@@ -2,7 +2,7 @@
   "name": "@ritsu/desktop",
   "private": true,
   "license": "MIT",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Ritsu desktop app (Tauri)",
   "type": "module",
   "scripts": {
