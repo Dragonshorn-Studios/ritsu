@@ -1,7 +1,15 @@
 /** Typed calls into the app's Rust half. */
 
 import { invoke } from '@tauri-apps/api/core';
-import type { EnqueueItem, Job, PlaylistEntry, ProbeResult, TrackMeta } from '@ritsu/protocol';
+import type {
+  CoverMark,
+  EnqueueItem,
+  Job,
+  OriginalArtistCandidate,
+  PlaylistEntry,
+  ProbeResult,
+  TrackMeta,
+} from '@ritsu/protocol';
 
 import type {
   AlbumDetail,
@@ -9,7 +17,6 @@ import type {
   AlbumPatch,
   CoverSource,
   CoverSweep,
-  CoverMark,
   CoverTarget,
   EngineStatus,
   LibraryTree,
@@ -44,6 +51,9 @@ export const api = {
   snapshot: () => invoke<Snapshot>('get_snapshot'),
 
   probe: (url: string) => invoke<ProbeResult>('probe', { url }),
+  /** Videos of a song, for finding whom it was originally by: the candidates, the ones named most often first. */
+  findOriginalArtists: (title: string) =>
+    invoke<OriginalArtistCandidate[]>('find_original_artists', { title }),
   enqueue: (items: EnqueueItem[]) => invoke<Job[]>('enqueue', { items }),
   enqueuePlaylist: (title: string, entries: PlaylistEntry[]) =>
     invoke<Job[]>('enqueue_playlist', { title, entries }),

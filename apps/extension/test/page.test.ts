@@ -148,21 +148,36 @@ describe('a video already in the library', () => {
     ]);
   });
 
+  it('downloads again with the cover it was marked as', () => {
+    const marked = job({ cover: { originalArtist: 'The Beatles' } });
+    expect(againOf(marked)).toMatchObject([{ cover: { isCover: true, originalArtist: 'The Beatles' } }]);
+    // Said to be a cover, but with nobody named.
+    expect(againOf(job({ cover: { originalArtist: null } }))).toMatchObject([
+      { cover: { isCover: true, originalArtist: '' } },
+    ]);
+    // Nothing said: left to the titles, with no `cover` key sent at all.
+    const plain = againOf(job({}))[0];
+    expect(plain?.cover).toBeUndefined();
+    expect(plain && 'cover' in plain).toBe(false);
+  });
+
   it('opens a form that starts from those tags and goes back to where it came from', () => {
     const form = editOf(saved);
     expect(form).toMatchObject({
       kind: 'form',
       track: saved.track,
       single: false,
+      cover: { isCover: false, originalArtist: '' },
       checking: false,
       back: { kind: 'saved', job: saved },
     });
     expect(form.kind === 'form' && form.probe).toMatchObject({ kind: 'track', url: saved.url, title: saved.title });
   });
 
-  it('opens that form with the cover hint still on it', () => {
+  it('opens that form with the cover hint still on it, as the controls start out', () => {
     const form = editOf(job({ cover: { originalArtist: 'The Beatles' } }));
     expect(form.kind === 'form' && form.probe.cover).toEqual({ originalArtist: 'The Beatles' });
+    expect(form.cover).toEqual({ isCover: true, originalArtist: 'The Beatles' });
   });
 });
 
@@ -286,16 +301,18 @@ describe('after', () => {
       probe: track(),
       track: { ...job({}).track, title: 'Typed meanwhile' },
       single: true,
+      cover: { isCover: true, originalArtist: 'The Beatles' },
       checking: true,
       back: { kind: 'paste' },
     };
     expect(after({ step: 'form', probe: track() }, typed)).toEqual({ ...typed, checking: false });
-    // A fresh answer replaces whatever was on screen.
+    // A fresh answer replaces whatever was on screen, cover controls included.
     expect(after({ step: 'form', probe: track('abc123DEF-_') }, typed)).toMatchObject({
       kind: 'form',
       checking: false,
       track: job({}).track,
       single: false,
+      cover: { isCover: false, originalArtist: '' },
     });
   });
 
@@ -308,6 +325,21 @@ describe('after', () => {
     expect(after({ step: 'settled', view: { kind: 'saved', job: saved } }, { kind: 'paste' })).toEqual({
       kind: 'saved',
       job: saved,
+    });
+  });
+
+  it('starts the cover controls from what the titles say', () => {
+    const named: TrackProbe = { ...track(), cover: { originalArtist: 'The Beatles' } };
+    expect(after({ step: 'kept', probe: named }, { kind: 'loading', message: '' })).toMatchObject({
+      cover: { isCover: true, originalArtist: 'The Beatles' },
+    });
+    // A cover whose title names nobody, and no cover at all.
+    const unnamed: TrackProbe = { ...track(), cover: { originalArtist: null } };
+    expect(after({ step: 'form', probe: unnamed }, { kind: 'paste' })).toMatchObject({
+      cover: { isCover: true, originalArtist: '' },
+    });
+    expect(after({ step: 'form', probe: track() }, { kind: 'paste' })).toMatchObject({
+      cover: { isCover: false, originalArtist: '' },
     });
   });
 

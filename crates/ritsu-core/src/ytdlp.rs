@@ -20,7 +20,7 @@ use url::Url;
 use crate::config::AudioQuality;
 use crate::error::{Error, Result};
 use crate::metadata;
-use crate::model::ProbeResult;
+use crate::model::{OriginalArtistCandidate, ProbeResult};
 use crate::process;
 use crate::util::{classify_url, playlist_in_link, UrlKind};
 
@@ -215,6 +215,17 @@ impl YtDlp {
         serde_json::from_str(out.trim()).map_err(|_| {
             Error::probe_failed("yt-dlp returned the playlist in a shape Ritsu did not expect.")
         })
+    }
+
+    /// Videos YouTube finds for a song, as candidates for whom it was
+    /// originally by. A few times as many results as there are candidates
+    /// are asked for, so that the ones naming the same artist can be
+    /// counted together.
+    pub fn search(&self, title: &str, candidates: usize) -> Result<Vec<OriginalArtistCandidate>> {
+        let results = candidates * 3;
+        let query = format!("ytsearch{results}:\"{}\" original", title.replace('"', ""));
+        let info = self.list_playlist(&query, results)?;
+        Ok(metadata::original_artist_candidates(&info, candidates))
     }
 
     /// What a link is: a video, a playlist, or, for a link that names both, a

@@ -9,7 +9,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::model::{CoverHint, PlaylistEntry, PlaylistInfo, ProbeResult, TrackMeta};
+use crate::model::{
+    CoverHint, OriginalArtistCandidate, PlaylistEntry, PlaylistInfo, ProbeResult, TrackMeta,
+};
 use crate::tags::CoverMark;
 use crate::util::collapse_ws;
 
@@ -403,6 +405,13 @@ fn artist_of_channel(channel: &str) -> String {
     )
 }
 
+/// The name before a " - " in a title, when something follows it.
+fn artist_before_dash(title: &str) -> Option<String> {
+    let (left, right) = title.split_once(" - ")?;
+    let (left, right) = (collapse_ws(left), collapse_ws(right));
+    (!left.is_empty() && !right.is_empty()).then_some(left)
+}
+
 // ---------------------------------------------------------------------------
 // Covers
 // ---------------------------------------------------------------------------
@@ -630,6 +639,68 @@ pub fn cover_hint(video_title: &str, track_title: &str) -> Option<CoverHint> {
     mark.is_cover.then(|| CoverHint {
         original_artist: Some(mark.original_artist).filter(|artist| !artist.is_empty()),
     })
+}
+
+/// Whom a song was originally by, going by the videos YouTube finds for its
+/// title: each result's artist, as its title or channel names it. Results
+/// naming the same artist are counted together, and the ones named most
+/// often come first, in the order YouTube listed them among equals. A
+/// result that is a cover itself is no evidence of its own artist, only of
+/// the original artist its title names, when it names one.
+pub fn original_artist_candidates(info: &Value, max: usize) -> Vec<OriginalArtistCandidate> {
+    let mut found: Vec<(String, OriginalArtistCandidate, usize)> = Vec::new();
+    for entry in info
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(title) = text(entry, "title") else {
+            continue;
+        };
+        let channel = ["channel", "uploader", "creator"]
+            .iter()
+            .find_map(|key| text(entry, key))
+            .unwrap_or_default();
+        let mark = detect_cover(title);
+        let is_cover = mark.is_cover;
+        let artist = if is_cover {
+            mark.original_artist
+        } else {
+            split_artist_title(title, channel)
+                .map(|(artist, _)| artist)
+                // A search result whose channel is not known, or does not
+                // agree, still names its artist before the song more often
+                // than not.
+                .or_else(|| artist_before_dash(title))
+                .unwrap_or_else(|| artist_of_channel(channel))
+        };
+        let channel = if is_cover { "" } else { channel };
+        let key = squish(&artist);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(at) = found.iter().position(|(seen, _, _)| *seen == key) {
+            found[at].2 += 1;
+            continue;
+        }
+        found.push((
+            key,
+            OriginalArtistCandidate {
+                artist,
+                title: title.to_string(),
+                channel: (!channel.is_empty()).then(|| channel.to_string()),
+            },
+            1,
+        ));
+    }
+    // A stable sort: among equals, YouTube's order stands.
+    found.sort_by_key(|a| std::cmp::Reverse(a.2));
+    found
+        .into_iter()
+        .take(max)
+        .map(|(_, candidate, _)| candidate)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1093,5 +1164,37 @@ mod tests {
             })
         );
         assert_eq!(playlist.entries[1].cover, None);
+    }
+
+    #[test]
+    fn original_artists_come_from_what_youtube_finds_for_a_title() {
+        let info = json!({
+            "entries": [
+                { "title": "The Beatles - Here We Go (Official Video)", "channel": "The Beatles" },
+                { "title": "Here We Go (Official Audio)", "channel": "The Beatles - Topic" },
+                { "title": "Alohaii - Here We Go (The Beatles cover)", "channel": "Alohaii" },
+                { "title": "Someone - Here We Go (Piano Cover)", "channel": "Someone" },
+                { "title": "The Beatles - Here We Go (Live at Wembley)", "uploader": "The Beatles Official" },
+                { "title": "The Beatles - Here We Go (Remastered 2009)" },
+                { "title": "Here We Go (Originally by The Rolling Stones)", "channel": "A Covers Channel" },
+                { "title": "[Private video]", "channel": null },
+                { "title": null }
+            ]
+        });
+        let found = original_artist_candidates(&info, 6);
+        // Counted together under one name, the most often named first, with
+        // YouTube's first result as the example; a cover that names nobody
+        // says nothing, and an unreadable entry less still.
+        assert_eq!(
+            found.iter().map(|c| c.artist.as_str()).collect::<Vec<_>>(),
+            ["The Beatles", "The Rolling Stones"]
+        );
+        assert_eq!(found[0].title, "The Beatles - Here We Go (Official Video)");
+        assert_eq!(found[0].channel.as_deref(), Some("The Beatles"));
+        // A cover's result names the original, and not the channel that played it.
+        assert_eq!(found[1].channel, None);
+        assert_eq!(original_artist_candidates(&info, 1).len(), 1);
+        assert!(original_artist_candidates(&json!({ "entries": [] }), 6).is_empty());
+        assert!(original_artist_candidates(&json!({}), 6).is_empty());
     }
 }

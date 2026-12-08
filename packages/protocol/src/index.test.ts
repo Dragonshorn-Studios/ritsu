@@ -5,11 +5,13 @@ import {
   IDS,
   CHROME_DEV_EXTENSION_ID,
   chromeExtensionIdSchema,
+  enqueueItemSchema,
   isAlbumPlaylist,
   jobSchema,
   nativeEventSchema,
   nativeRequestSchema,
   nativeResponseSchema,
+  originalArtistCandidateSchema,
   playlistChoice,
   playlistEntrySchema,
   playlistSummary,
@@ -60,6 +62,27 @@ describe('fixtures decode on the TypeScript side', () => {
     expect(nativeRequestSchema.safeParse({ id: 1, type: 'history', urls: [] }).success).toBe(false);
     expect(nativeRequestSchema.safeParse({ id: 1, type: 'history', urls: [''] }).success).toBe(false);
     expect(nativeRequestSchema.safeParse({ id: 1, type: 'history' }).success).toBe(false);
+  });
+
+  it('a download may say what the track is a cover of, or leave it to the titles', () => {
+    const item = { url: 'https://youtu.be/dQw4w9WgXcQ', track: null };
+    expect(enqueueItemSchema.safeParse(item).success).toBe(true);
+    expect(enqueueItemSchema.safeParse({ ...item, cover: null }).success).toBe(true);
+    const parsed = enqueueItemSchema.parse({ ...item, cover: { isCover: true, originalArtist: ' The Beatles ' } });
+    expect(parsed.cover).toEqual({ isCover: true, originalArtist: 'The Beatles' });
+    // Only a whole mark says anything.
+    expect(enqueueItemSchema.safeParse({ ...item, cover: { isCover: true } }).success).toBe(false);
+    expect(enqueueItemSchema.safeParse({ ...item, cover: { originalArtist: 'The Beatles' } }).success).toBe(false);
+  });
+
+  it('asks after the original artist of a named song', () => {
+    expect(nativeRequestSchema.safeParse({ id: 8, type: 'findOriginal', title: 'Here We Go' }).success).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 8, type: 'findOriginal', title: '  ' }).success).toBe(false);
+    expect(nativeRequestSchema.safeParse({ id: 8, type: 'findOriginal' }).success).toBe(false);
+    const candidate = { artist: 'The Beatles', title: 'The Beatles - Here We Go (Official Video)', channel: 'The Beatles' };
+    expect(originalArtistCandidateSchema.safeParse(candidate).success).toBe(true);
+    expect(originalArtistCandidateSchema.safeParse({ ...candidate, channel: null }).success).toBe(true);
+    expect(originalArtistCandidateSchema.safeParse({ ...candidate, artist: '' }).success).toBe(false);
   });
 
   it('probe results', () => {

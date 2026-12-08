@@ -80,7 +80,10 @@ Uninstalling removes the first, not the second.
 Paste a link at the top of the Queue and press Enter, or send the page from
 the browser. Before anything is downloaded, Ritsu shows what it worked out:
 the tags, the cover from the video, and the path the file will get. Change
-whatever is wrong and press Download.
+whatever is wrong and press Download. A **Cover** checkbox, ticked already
+when the video's title says the song is someone else's, names the original
+artist; **Find** asks YouTube for the song and offers whoever its videos
+name most often.
 
 A link can name a video *and* the playlist it sits in: YouTube puts a `list`
 on most links to videos opened from a playlist, an album or an "up next"
@@ -184,11 +187,13 @@ so, with a "Download again" button. What the app answered about a page is
 kept for an hour, for the twenty pages seen last, so opening the popup again
 on the same page is instant; an app too old for the question costs only
 that. A **Single** checkbox files a track under its own title, as
-`<Title> (Single)`. A video whose title says the song is a cover of someone
-else's shows a **Cover** badge and, when the title names one, the original
-artist; the app marks the file from the same titles when it downloads it. On
-any link to a YouTube video, the context menu has "Download audio with
-Ritsu".
+`<Title> (Single)`. A **Cover** checkbox says the song is someone else's; it
+is ticked already when the video's title says so, and **Original artist**
+names whose song it is. Both are written to the file when it downloads (the
+cover genre keyword, and `TOPE`, the original artist), and win over what the
+titles say. **Find** asks YouTube for the song and offers whoever its videos
+name most often, to fill the name in with a click. On any link to a YouTube
+video, the context menu has "Download audio with Ritsu".
 
 <table>
   <tr>
@@ -284,6 +289,7 @@ Two other things come in handy:
 ```sh
 cargo run -p ritsu-core --example cli -- engine-setup    # fetch yt-dlp and ffmpeg without the window
 cargo run -p ritsu-core --example cli -- probe <url>     # what yt-dlp reports about a link
+cargo run -p ritsu-core --example cli -- find-original <title>   # whom YouTube says a song was originally by
 node scripts/nmh-smoke.mjs                               # pretend to be the browser, against the running app
 ```
 

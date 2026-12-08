@@ -129,6 +129,121 @@ describe('RitsuConnection', () => {
     connection.close();
   });
 
+  it('omits an empty cover field on ordinary downloads', async () => {
+    const { connection } = await connect();
+    const request = connection.enqueue([{ url: 'https://youtu.be/x', track: null, cover: undefined }]);
+    const sent = vi.mocked(fakePort.postMessage).mock.lastCall?.[0] as {
+      id: number;
+      type: string;
+      items: Record<string, unknown>[];
+    };
+    expect(sent).toEqual({ id: 1, type: 'enqueue', items: [{ url: 'https://youtu.be/x', track: null }] });
+    expect(Object.keys(sent.items[0] ?? {})).not.toContain('cover');
+    reply(1, [job({ id: 4 })]);
+    await expect(request).resolves.toMatchObject([{ id: 4 }]);
+    connection.close();
+  });
+
+  it('retries enqueue without cover when an older app rejects the unknown cover field', async () => {
+    const { connection, disconnects } = await connect();
+    const request = connection.enqueue([
+      {
+        url: 'https://youtu.be/x',
+        track: null,
+        cover: { isCover: true, originalArtist: 'The Beatles' },
+      },
+    ]);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 1,
+      type: 'enqueue',
+      items: [
+        {
+          url: 'https://youtu.be/x',
+          track: null,
+          cover: { isCover: true, originalArtist: 'The Beatles' },
+        },
+      ],
+    });
+    // What an older app (0.1.1-0.1.8) answers when EnqueueItem has deny_unknown_fields.
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message:
+          'Ritsu did not understand that request (unknown field `cover`, expected one of `url`, `track`, `title`, `thumbnail`, `durationSec`).',
+      },
+    });
+    await Promise.resolve();
+    const retry = vi.mocked(fakePort.postMessage).mock.lastCall?.[0] as {
+      id: number;
+      type: string;
+      items: Record<string, unknown>[];
+    };
+    expect(retry).toEqual({ id: 2, type: 'enqueue', items: [{ url: 'https://youtu.be/x', track: null }] });
+    expect(Object.keys(retry.items[0] ?? {})).not.toContain('cover');
+    reply(2, [job({ id: 5 })]);
+    await expect(request).resolves.toMatchObject([{ id: 5 }]);
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
+  it('also retries enqueue without cover when a pre-0.1.1 app refuses it under no id', async () => {
+    const { connection, disconnects } = await connect();
+    const request = connection.enqueue([
+      {
+        url: 'https://youtu.be/x',
+        track: null,
+        cover: { isCover: true, originalArtist: 'The Beatles' },
+      },
+    ]);
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message:
+          'Ritsu did not understand that request (unknown field `cover`, expected one of `url`, `track`, `title`, `thumbnail`, `durationSec`).',
+      },
+    });
+    await Promise.resolve();
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 2,
+      type: 'enqueue',
+      items: [{ url: 'https://youtu.be/x', track: null }],
+    });
+    reply(2, [job({ id: 6 })]);
+    await expect(request).resolves.toMatchObject([{ id: 6 }]);
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
+  it('does not retry enqueue on a real validation error for cover', async () => {
+    const { connection } = await connect();
+    const before = vi.mocked(fakePort.postMessage).mock.calls.length;
+    const request = connection.enqueue([
+      {
+        url: 'https://youtu.be/x',
+        track: null,
+        cover: { isCover: true, originalArtist: 'x'.repeat(501) },
+      },
+    ]);
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'The original artist is too long (500 characters at most).',
+      },
+    });
+    await expect(request).rejects.toMatchObject({
+      code: 'invalid_request',
+      message: 'The original artist is too long (500 characters at most).',
+    });
+    expect(vi.mocked(fakePort.postMessage).mock.calls.length).toBe(before + 1);
+    connection.close();
+  });
+
   it('asks for the history of links and gets jobs back', async () => {
     const { connection } = await connect();
     const history = connection.history(['https://youtu.be/x', 'https://youtu.be/y']);
@@ -139,6 +254,57 @@ describe('RitsuConnection', () => {
     });
     reply(1, [job({ id: 9, status: 'done', progress: 1 })]);
     await expect(history).resolves.toMatchObject([{ id: 9, status: 'done' }]);
+    connection.close();
+  });
+
+  it('asks whom a song was originally by and gets candidates back', async () => {
+    const { connection } = await connect();
+    const found = connection.findOriginal('Here We Go');
+    expect(fakePort.postMessage).toHaveBeenCalledWith({ id: 1, type: 'findOriginal', title: 'Here We Go' });
+    const candidate = { artist: 'The Beatles', title: 'The Beatles - Here We Go (Official Video)', channel: null };
+    reply(1, [candidate]);
+    await expect(found).resolves.toEqual([candidate]);
+    connection.close();
+  });
+
+  it('takes an older app’s refusal of the lookup (with or without id) as "unsupported", not as trouble', async () => {
+    const { connection, disconnects } = await connect();
+    const withoutId = connection.findOriginal('Here We Go');
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown variant `findOriginal`).',
+      },
+    });
+    await expect(withoutId).rejects.toMatchObject({ code: 'unsupported' });
+
+    // An app from 0.1.1-0.1.8 echoes the id on parse errors.
+    const withId = connection.findOriginal('Here We Go');
+    listeners.message[0]?.({
+      id: 2,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message:
+          'Ritsu did not understand that request (unknown variant `findOriginal`, expected one of `ping`, `probe`, `enqueue`, `jobs`, `history`, `cancel`, `show`).',
+      },
+    });
+    await expect(withId).rejects.toMatchObject({ code: 'unsupported' });
+
+    // A real validation failure from a newer app stays invalid_request.
+    const blank = connection.findOriginal('   ');
+    listeners.message[0]?.({
+      id: 3,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Name the song to look for its original artist.',
+      },
+    });
+    await expect(blank).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(disconnects).toEqual([]);
     connection.close();
   });
 

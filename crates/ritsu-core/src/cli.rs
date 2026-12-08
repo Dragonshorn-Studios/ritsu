@@ -21,7 +21,7 @@ use crate::paths::AppPaths;
 use crate::util::validate_http_url;
 use crate::ytdlp::CancelToken;
 
-const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | download <url> --library <folder>>";
+const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | find-original <title> | download <url> --library <folder>>";
 
 /// Runs a command and returns a process exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -30,6 +30,10 @@ pub fn run(args: &[String]) -> i32 {
         Some("engine-status") => engine_status(),
         Some("probe") => match args.get(1) {
             Some(url) => probe(url),
+            None => Err(Error::invalid_request(USAGE)),
+        },
+        Some("find-original") => match args.get(1) {
+            Some(title) => find_original(title),
             None => Err(Error::invalid_request(USAGE)),
         },
         Some("download") => match args.get(1) {
@@ -89,6 +93,12 @@ fn probe(url: &str) -> Result<String> {
     let ytdlp = EngineManager::new(AppPaths::detect()?).resolve()?;
     // A video, a playlist, or a video with the playlist its link names.
     Ok(serde_json::to_string_pretty(&ytdlp.lookup(&url, 25)?)?)
+}
+
+/// Whom a song was originally by, going by what YouTube finds for its title.
+fn find_original(title: &str) -> Result<String> {
+    let ytdlp = EngineManager::new(AppPaths::detect()?).resolve()?;
+    Ok(serde_json::to_string_pretty(&ytdlp.search(title, 6)?)?)
 }
 
 fn download(url: &str, rest: &[String]) -> Result<String> {

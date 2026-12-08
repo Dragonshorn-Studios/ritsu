@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::model::TrackMeta;
+use crate::util::collapse_ws;
 
 /// ID3v2's predefined genre for a cover, which players that know the keyword
 /// show as "Cover". `lofty` turns it into that word when it reads a tag.
@@ -47,6 +48,20 @@ impl CoverMark {
                 other.original_artist.trim().to_string()
             } else {
                 self.original_artist.trim().to_string()
+            },
+        }
+    }
+
+    /// A mark as it is kept and written: single spaces, and no original
+    /// artist when it is not a cover, as there is no one for it to be
+    /// originally by.
+    pub fn normalized(&self) -> Self {
+        Self {
+            is_cover: self.is_cover,
+            original_artist: if self.is_cover {
+                collapse_ws(self.original_artist.trim())
+            } else {
+                String::new()
             },
         }
     }
@@ -548,6 +563,21 @@ mod tests {
             is_cover: true,
             original_artist: original_artist.into(),
         }
+    }
+
+    #[test]
+    fn a_mark_is_kept_tidy_and_names_nobody_when_it_is_no_cover() {
+        let messy = CoverMark {
+            is_cover: true,
+            original_artist: "  The   Beatles ".into(),
+        };
+        assert_eq!(messy.normalized(), mark("The Beatles"));
+        // Not a cover: there is no one for it to be originally by.
+        let unticked = CoverMark {
+            is_cover: false,
+            original_artist: "The Beatles".into(),
+        };
+        assert_eq!(unticked.normalized(), CoverMark::default());
     }
 
     /// How many genres the file's tag lists, the cover keyword included.

@@ -23,6 +23,8 @@ import {
 import {
   batchFor,
   countOf,
+  coverAsked,
+  coverFrom,
   entryTrack,
   formatDuration,
   incompleteTrack,
@@ -32,6 +34,7 @@ import {
   playlistSummary,
   withBatch,
   type BatchTags,
+  type CoverMark,
   type PlaylistEntry,
   type PlaylistInfo,
   type ProbeResult,
@@ -44,6 +47,7 @@ import { api } from '../lib/api';
 import { renderLayout } from '../lib/layout';
 import { findInLibrary, libraryNotes } from '../lib/libraryMatch';
 import { useRitsu } from '../lib/ritsu';
+import { CoverFields, NOT_A_COVER } from '../components/CoverFields';
 import { useCommonStyles } from '../components/styles';
 import { isTrackMetaValid, TrackForm } from '../components/TrackForm';
 import type { LibraryTree } from '../lib/types';
@@ -138,6 +142,9 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   const [tracks, setTracks] = useState<PlaylistEntry[]>([]);
   const [batch, setBatch] = useState<BatchTags>(FALLBACK_BATCH);
   const [meta, setMeta] = useState<TrackMeta | null>(null);
+  // What the video is said to be a cover of: what the app worked out from
+  // the titles, until it is changed.
+  const [cover, setCover] = useState<CoverMark>(NOT_A_COVER);
   // What the library holds, for the review to say when a name is already there.
   const [library, setLibrary] = useState<LibraryTree | null>(null);
   // The tracks the app is already carrying: their rows are locked, since
@@ -172,6 +179,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
     setTracks(playlist?.entries.map(normalizeEntry) ?? []);
     setBatch(playlist ? batchFor(playlist) : FALLBACK_BATCH);
     setMeta(video?.track ?? null);
+    setCover(video ? coverFrom(video.cover) : NOT_A_COVER);
   }
 
   return (
@@ -203,6 +211,8 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             video={video}
             meta={meta}
             setMeta={setMeta}
+            cover={cover}
+            setCover={setCover}
             playlist={playlist}
             busy={busy}
             setBusy={setBusy}
@@ -226,6 +236,8 @@ function VideoForm({
   video,
   meta,
   setMeta,
+  cover,
+  setCover,
   playlist,
   busy,
   setBusy,
@@ -236,6 +248,9 @@ function VideoForm({
   /** The tags, kept by the dialog so the round trip keeps what was typed. */
   meta: TrackMeta;
   setMeta: Dispatch<SetStateAction<TrackMeta | null>>;
+  /** What the video is said to be a cover of, kept the same way. */
+  cover: CoverMark;
+  setCover: Dispatch<SetStateAction<CoverMark>>;
   /** The playlist the link named besides the video, when it named one. */
   playlist: PlaylistInfo | null;
   onReview: () => void;
@@ -254,6 +269,9 @@ function VideoForm({
         {
           url: video.url,
           track: meta,
+          // What the controls say about the cover once the titles said
+          // anything; left to the titles when neither does.
+          cover: coverAsked(cover, video.cover),
           title: video.title,
           thumbnail: video.thumbnail,
           durationSec: video.durationSec,
@@ -307,6 +325,13 @@ function VideoForm({
           </div>
         )}
         <TrackForm value={meta} onChange={setMeta} disabled={busy} />
+        <CoverFields
+          title={meta.title}
+          artist={meta.artist}
+          cover={cover}
+          onChange={setCover}
+          disabled={busy}
+        />
         <div className={common.muted}>
           Saves to <span className={common.monospace}>{target || '(nothing to save yet)'}</span>
         </div>

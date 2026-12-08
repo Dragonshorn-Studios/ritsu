@@ -4,10 +4,12 @@
  */
 import {
   batchFor,
+  coverFrom,
   isAlbumPlaylist,
   isActive,
   withBatch,
   type BatchTags,
+  type CoverMark,
   type EnqueueItem,
   type Job,
   type PlaylistEntry,
@@ -29,6 +31,8 @@ export type Form = {
   probe: TrackProbe;
   track: TrackMeta;
   single: boolean;
+  /** What the video is said to be a cover of: what the app worked out from the titles, until it is changed. */
+  cover: CoverMark;
   /**
    * The form came from what the app said last time, and the app has not said
    * yet whether this video is already waiting or in the library; the
@@ -130,17 +134,19 @@ export function videoOf(job: Job): TrackProbe {
   };
 }
 
-/** Downloading the same thing again. */
+/** Downloading the same thing again, with the cover it was marked as. */
 export function againOf(job: Job): EnqueueItem[] {
-  return [
-    {
-      url: job.url,
-      track: job.track,
-      title: job.title,
-      thumbnail: job.thumbnail,
-      durationSec: job.durationSec,
-    },
-  ];
+  const item: EnqueueItem = {
+    url: job.url,
+    track: job.track,
+    title: job.title,
+    thumbnail: job.thumbnail,
+    durationSec: job.durationSec,
+  };
+  if (job.cover) {
+    item.cover = { isCover: true, originalArtist: job.cover.originalArtist ?? '' };
+  }
+  return [item];
 }
 
 /** The form for a video that is in the library, starting from the tags it was saved with. */
@@ -150,6 +156,7 @@ export function editOf(job: Job): Form {
     probe: videoOf(job),
     track: job.track,
     single: false,
+    cover: coverFrom(job.cover),
     checking: false,
     back: { kind: 'saved', job },
   };
@@ -233,6 +240,7 @@ export function justVideo(review: Playlist): Form | null {
         probe: review.video,
         track: review.video.track,
         single: false,
+        cover: coverFrom(review.video.cover),
         checking: false,
         back: review,
       }
@@ -270,6 +278,7 @@ export function after(step: PageStep, current: PageState): PageState {
             probe,
             track: probe.track,
             single: false,
+            cover: coverFrom(probe.cover),
             checking: true,
             back: { kind: 'paste' },
           };
@@ -282,6 +291,7 @@ export function after(step: PageStep, current: PageState): PageState {
             probe: step.probe,
             track: step.probe.track,
             single: false,
+            cover: coverFrom(step.probe.cover),
             checking: false,
             back: { kind: 'paste' },
           };

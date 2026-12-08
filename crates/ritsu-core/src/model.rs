@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::tags::CoverMark;
 use crate::util::{collapse_ws, now_secs};
 
 const MAX_TEXT: usize = 500;
@@ -111,17 +112,40 @@ impl TrackMeta {
 // Jobs
 // ---------------------------------------------------------------------------
 
-/// What a title says about a track being a cover of someone else's song.
+/// What the titles say, or what someone confirmed, about a track being a
+/// cover of someone else's song.
 ///
 /// Carried beside the tags rather than in them: it is a hint for whoever is
-/// about to download, and the file is marked from the titles when it is
-/// written.
+/// about to download, and the file is marked from the same titles, or from
+/// what was confirmed, when it is written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoverHint {
-    /// Whom the song was originally by; `None` when the title does not say.
+    /// Whom the song was originally by; `None` when it is not known.
     #[serde(default)]
     pub original_artist: Option<String>,
+}
+
+impl CoverHint {
+    /// The hint a confirmed mark gives.
+    pub fn of(mark: &CoverMark) -> Option<Self> {
+        mark.is_cover.then(|| Self {
+            original_artist: Some(mark.original_artist.trim().to_string())
+                .filter(|artist| !artist.is_empty()),
+        })
+    }
+}
+
+/// A video of a song, as a candidate for whom it was originally by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginalArtistCandidate {
+    /// The artist, as the video's title or channel names them.
+    pub artist: String,
+    /// The video's title, to tell one candidate from another.
+    pub title: String,
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -208,11 +232,17 @@ pub struct Job {
     /// The video's own title, kept for display.
     pub title: String,
     pub track: TrackMeta,
-    /// What the titles say about the track being a cover. Worked out from
-    /// them, so it is left out when neither says so, and read as none from
-    /// a job stored before it was told.
+    /// What the titles say, or what someone confirmed, about the track
+    /// being a cover. Worked out afresh from them, so it is left out when
+    /// neither says so, and read as none from a job stored before it was
+    /// told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<CoverHint>,
+    /// What someone confirmed about the track being a cover, which wins
+    /// over what the titles say when the file is written. Kept apart from
+    /// `cover`, which is derived from it and the titles.
+    #[serde(skip)]
+    pub cover_mark: Option<CoverMark>,
     pub status: JobStatus,
     /// Fraction of the download finished, 0..1.
     pub progress: f64,
@@ -245,6 +275,7 @@ impl Job {
             title: String::new(),
             track: TrackMeta::pending(),
             cover: None,
+            cover_mark: None,
             status: JobStatus::Queued,
             progress: 0.0,
             speed_bps: None,
@@ -281,10 +312,14 @@ impl Job {
         }
     }
 
-    /// Brings the cover hint in line with the titles it is worked out from.
-    /// Call it whenever the video's title or the track's changes.
+    /// Brings the cover hint in line with what was confirmed about the
+    /// track, or with the titles it is worked out from when nothing was.
+    /// Call it whenever the mark, the video's title or the track's changes.
     pub fn refresh_cover(&mut self) {
-        self.cover = crate::metadata::cover_hint(&self.title, &self.track.title);
+        self.cover = match &self.cover_mark {
+            Some(mark) => CoverHint::of(mark),
+            None => crate::metadata::cover_hint(&self.title, &self.track.title),
+        };
     }
 }
 
@@ -378,6 +413,11 @@ pub struct EnqueueItem {
     pub url: String,
     /// `None` lets the app derive the tags from the video's metadata.
     pub track: Option<TrackMeta>,
+    /// What the caller says about the track being a cover, which wins over
+    /// what the titles say when the file is written; `None` leaves it to
+    /// them.
+    #[serde(default)]
+    pub cover: Option<CoverMark>,
     /// What the caller already knows about the video, for display.
     #[serde(default)]
     pub title: Option<String>,
@@ -420,6 +460,11 @@ pub enum NativeRequest {
         id: u64,
         job_id: i64,
     },
+    /// Videos of a song, for finding whom it was originally by.
+    FindOriginal {
+        id: u64,
+        title: String,
+    },
     Show {
         id: u64,
     },
@@ -434,6 +479,7 @@ impl NativeRequest {
             | Self::Jobs { id, .. }
             | Self::History { id, .. }
             | Self::Cancel { id, .. }
+            | Self::FindOriginal { id, .. }
             | Self::Show { id } => *id,
         }
     }
@@ -543,8 +589,24 @@ mod tests {
                     assert_eq!(items.len(), 2);
                     assert!(items[0].track.is_some());
                     assert!(items[1].track.is_none());
+                    // What the caller says about the track being a cover.
+                    assert_eq!(
+                        items[0].cover,
+                        Some(CoverMark {
+                            is_cover: false,
+                            original_artist: String::new()
+                        })
+                    );
+                    assert_eq!(
+                        items[1].cover,
+                        Some(CoverMark {
+                            is_cover: true,
+                            original_artist: "The Beatles".into()
+                        })
+                    );
                 }
                 NativeRequest::Cancel { job_id, .. } => assert_eq!(*job_id, 7),
+                NativeRequest::FindOriginal { title, .. } => assert_eq!(title, "Here We Go"),
                 NativeRequest::History { urls, .. } => {
                     assert_eq!(urls.len(), 2);
                     assert!(urls[0].starts_with("https://"));
@@ -687,6 +749,54 @@ mod tests {
                 original_artist: Some("The Beatles".into())
             })
         );
+    }
+
+    #[test]
+    fn a_confirmed_mark_says_what_the_hint_does_over_the_titles() {
+        let mut job = Job::new("https://youtu.be/abc", JobSource::Extension);
+        job.title = "Alohaii - Here We Go (The Beatles cover)".into();
+        job.track.title = "Here We Go".into();
+        job.refresh_cover();
+        assert_eq!(
+            job.cover,
+            Some(CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
+
+        // Said outright not to be a cover, whatever the title says.
+        job.cover_mark = Some(CoverMark::default());
+        job.refresh_cover();
+        assert_eq!(job.cover, None);
+        // Another artist than the one the title names.
+        job.cover_mark = Some(CoverMark {
+            is_cover: true,
+            original_artist: " The Rolling Stones ".into(),
+        });
+        job.refresh_cover();
+        assert_eq!(
+            job.cover,
+            Some(CoverHint {
+                original_artist: Some("The Rolling Stones".into())
+            })
+        );
+        // A cover with nobody named.
+        job.cover_mark = Some(CoverMark {
+            is_cover: true,
+            original_artist: String::new(),
+        });
+        job.refresh_cover();
+        assert_eq!(
+            job.cover,
+            Some(CoverHint {
+                original_artist: None
+            })
+        );
+        // The mark is no part of what a job says about itself on the wire.
+        assert!(serde_json::to_value(&job)
+            .unwrap()
+            .get("coverMark")
+            .is_none());
     }
 
     #[test]

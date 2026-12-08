@@ -28,6 +28,7 @@ import {
 import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
   countOf,
+  coverAsked,
   describeJob,
   entryTrack,
   trackLabel,
@@ -38,8 +39,10 @@ import {
   withBatch,
   type BatchTags,
   type CoverHint,
+  type CoverMark,
   type EnqueueItem,
   type Job,
+  type OriginalArtistCandidate,
   type PlaylistEntry,
   type PlaylistInfo,
   type TrackMeta,
@@ -48,6 +51,7 @@ import {
 import { extension } from '../shared/browser';
 import { RitsuConnection, RitsuError, toRitsuError } from '../shared/native';
 import { classifyLink, looksLikeLink, pageKey } from '../shared/youtube';
+import { CoverFields } from './CoverFields';
 import {
   after,
   againOf,
@@ -121,7 +125,6 @@ const useStyles = makeStyles({
   },
   // Where the word would crowd out what the chip sits beside: the icon alone.
   coverChipCompact: { width: '20px', ...shorthands.padding('0'), justifyContent: 'center' },
-  coverLabel: { display: 'inline-flex', alignItems: 'center', ...shorthands.gap('6px') },
   coverNote: { display: 'flex', alignItems: 'center', ...shorthands.gap('6px'), marginTop: '4px' },
   path: { display: 'block', marginTop: '12px', overflowWrap: 'anywhere' },
   fields: { display: 'grid', gridTemplateColumns: '1fr 1fr', ...shorthands.gap('8px', '10px'), marginTop: '12px' },
@@ -184,13 +187,18 @@ function TrackFields({
   cover,
   onChange,
   onSingleChange,
+  onCover,
+  onFind,
 }: {
   value: TrackMeta;
   single: boolean;
-  /** What the app said about the song being a cover, when it is one. */
-  cover?: CoverHint | null;
+  /** What the video is said to be a cover of. */
+  cover: CoverMark;
   onChange: (track: TrackMeta) => void;
   onSingleChange: (single: boolean) => void;
+  onCover: (cover: CoverMark) => void;
+  /** Asks the app whom the song was originally by. */
+  onFind: (title: string) => Promise<OriginalArtistCandidate[]>;
 }) {
   const styles = useStyles();
   const text = (field: 'title' | 'artist' | 'album') => (
@@ -227,28 +235,17 @@ function TrackFields({
           disabled={single}
         />
       </Field>
-      {cover && (
-        // Worked out by the app from the video's title, which marks the file
-        // from the same titles when it downloads: shown, not typed.
-        <Field
-          className={styles.wide}
-          size="small"
-          label={
-            <span className={styles.coverLabel}>
-              <CoverChip cover={cover} />
-              Original artist
-            </span>
-          }
-        >
-          <Input
-            size="small"
-            readOnly
-            value={cover.originalArtist ?? ''}
-            placeholder="Not named in the video’s title"
-            title="Ritsu marks the file as a cover when it downloads it"
-          />
-        </Field>
-      )}
+      {/* What the app worked out from the titles, to change: the file is
+          marked from what is said here when it is downloaded. */}
+      <div className={styles.wide}>
+        <CoverFields
+          title={value.title}
+          artist={value.artist}
+          cover={cover}
+          onChange={onCover}
+          find={onFind}
+        />
+      </div>
       <Field size="small" label="Track #">
         <Input
           size="small"
@@ -586,6 +583,8 @@ export function App() {
             state={state}
             onTrack={(track) => setState({ ...state, track })}
             onSingle={(single) => setState({ ...state, single })}
+            onCover={(cover) => setState({ ...state, cover })}
+            find={(title) => connection.current!.findOriginal(title)}
             onAgain={() => void open(state.probe.url, { again: true })}
             onBack={() => leave(state.back)}
             onDownload={(items) => void download(items)}
@@ -736,6 +735,8 @@ function FormView({
   state,
   onTrack,
   onSingle,
+  onCover,
+  find,
   onAgain,
   onBack,
   onDownload,
@@ -744,6 +745,9 @@ function FormView({
   state: Form;
   onTrack: (track: TrackMeta) => void;
   onSingle: (single: boolean) => void;
+  onCover: (cover: CoverMark) => void;
+  /** Asks the app whom a song was originally by. */
+  find: (title: string) => Promise<OriginalArtistCandidate[]>;
   onAgain: () => void;
   onBack: () => void;
   onDownload: (items: EnqueueItem[]) => void;
@@ -783,9 +787,11 @@ function FormView({
         <TrackFields
           value={state.track}
           single={state.single}
-          cover={state.probe.cover}
+          cover={state.cover}
           onChange={onTrack}
           onSingleChange={onSingle}
+          onCover={onCover}
+          onFind={find}
         />
       </div>
       <div className={styles.actions}>
@@ -805,17 +811,21 @@ function FormView({
           className={styles.grow}
           icon={state.checking ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
           disabled={state.checking || !state.track.title.trim() || !state.track.artist.trim()}
-          onClick={() =>
+          onClick={() => {
+            // What the controls say about the cover once the titles said
+            // anything; left to the titles when neither does.
+            const cover = coverAsked(state.cover, state.probe.cover);
             onDownload([
               {
                 url: state.probe.url,
                 track: tagsOf(state.track, state.single),
+                ...(cover ? { cover } : {}),
                 title: state.probe.title,
                 thumbnail: state.probe.thumbnail,
                 durationSec: state.probe.durationSec,
               },
-            ])
-          }
+            ]);
+          }}
         >
           {choice?.video ?? 'Download MP3'}
         </Button>

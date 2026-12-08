@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::error::Result;
 use crate::model::{Job, JobStatus, TrackMeta};
+use crate::tags::CoverMark;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS jobs (
@@ -36,7 +37,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL,
     finished_at   INTEGER,
-    probe_pending INTEGER NOT NULL DEFAULT 1
+    probe_pending INTEGER NOT NULL DEFAULT 1,
+    cover_mark    TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS jobs_batch ON jobs(batch_id);
@@ -45,7 +47,25 @@ CREATE INDEX IF NOT EXISTS jobs_batch ON jobs(batch_id);
 const COLUMNS: &str = "id, url, video_id, title, track_title, artist, album, album_artist, \
      track_number, year, genre, status, progress, speed_bps, eta_sec, error, file_path, \
      source, batch_id, batch_title, thumbnail, duration_sec, created_at, updated_at, \
-     finished_at, probe_pending";
+     finished_at, probe_pending, cover_mark";
+
+/// Columns a database from an earlier version lacks, with what they hold.
+/// A database made before a column existed keeps its table, as `CREATE TABLE
+/// IF NOT EXISTS` leaves it alone, so they are added to it.
+const ADDED_COLUMNS: &[(&str, &str)] = &[("cover_mark", "TEXT")];
+
+fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let present: Vec<String> = conn
+        .prepare("PRAGMA table_info(jobs)")?
+        .query_map([], |row| row.get(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (column, kind) in ADDED_COLUMNS {
+        if !present.iter().any(|name| name == column) {
+            conn.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {column} {kind};"))?;
+        }
+    }
+    Ok(())
+}
 
 /// Which jobs a listing wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +83,15 @@ fn to_i64(value: Option<u64>) -> Option<i64> {
 
 fn to_u64(value: Option<i64>) -> Option<u64> {
     value.map(|v| v.max(0) as u64)
+}
+
+/// A job's confirmed cover mark as it is stored; `None` when nothing was.
+fn cover_mark_json(job: &Job) -> Result<Option<String>> {
+    job.cover_mark
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(Into::into)
 }
 
 fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
@@ -98,7 +127,16 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
         updated_at: row.get("updated_at")?,
         finished_at: row.get("finished_at")?,
         probe_pending: row.get::<_, i64>("probe_pending")? != 0,
+        cover_mark: None,
     };
+    // What someone confirmed about the track being a cover is kept as it
+    // was written; a column that does not read back is nothing's word.
+    if let Some(json) = row.get::<_, Option<String>>("cover_mark")? {
+        match serde_json::from_str::<CoverMark>(&json) {
+            Ok(mark) => job.cover_mark = Some(mark),
+            Err(error) => log::warn!("job {}: unreadable cover mark: {error}", job.id),
+        }
+    }
     // Not a column: what the titles say is worked out on every read, so
     // that it cannot fall behind them.
     job.refresh_cover();
@@ -115,6 +153,7 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
+        add_missing_columns(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -127,9 +166,9 @@ impl Db {
             "INSERT INTO jobs (url, video_id, title, track_title, artist, album, album_artist, \
              track_number, year, genre, status, progress, speed_bps, eta_sec, error, file_path, \
              source, batch_id, batch_title, thumbnail, duration_sec, created_at, updated_at, \
-             finished_at, probe_pending) \
+             finished_at, probe_pending, cover_mark) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 job.url,
                 job.video_id,
@@ -156,6 +195,7 @@ impl Db {
                 job.updated_at,
                 job.finished_at,
                 job.probe_pending as i64,
+                cover_mark_json(job)?,
             ],
         )?;
         // As a read would give it back: the hint is worked out from the titles.
@@ -174,7 +214,7 @@ impl Db {
             "UPDATE jobs SET video_id = ?2, title = ?3, track_title = ?4, artist = ?5, album = ?6, \
              album_artist = ?7, track_number = ?8, year = ?9, genre = ?10, status = ?11, \
              progress = ?12, speed_bps = ?13, eta_sec = ?14, error = ?15, file_path = ?16, \
-             finished_at = ?17, updated_at = ?18, probe_pending = ?19 WHERE id = ?1",
+             finished_at = ?17, updated_at = ?18, probe_pending = ?19, cover_mark = ?20 WHERE id = ?1",
             params![
                 job.id,
                 job.video_id,
@@ -195,6 +235,7 @@ impl Db {
                 job.finished_at,
                 job.updated_at,
                 job.probe_pending as i64,
+                cover_mark_json(job)?,
             ],
         )?;
         Ok(())
@@ -501,6 +542,63 @@ mod tests {
             })
         );
         assert_eq!(db.insert(&job("https://youtu.be/def")).unwrap().cover, None);
+    }
+
+    #[test]
+    fn a_confirmed_cover_mark_is_kept_and_says_what_the_hint_does() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let mut draft = job("https://youtu.be/abc");
+        draft.title = "Alohaii - Here We Go [MV]".into();
+        draft.cover_mark = Some(CoverMark {
+            is_cover: true,
+            original_artist: "The Beatles".into(),
+        });
+        let stored = db.insert(&draft).unwrap();
+        assert_eq!(
+            db.get(stored.id).unwrap().unwrap().cover_mark,
+            draft.cover_mark
+        );
+        assert_eq!(
+            db.get(stored.id).unwrap().unwrap().cover,
+            Some(CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
+        // Kept through an update as well, and cleared when it is taken back.
+        let mut updated = db.get(stored.id).unwrap().unwrap();
+        updated.cover_mark = None;
+        db.update(&updated).unwrap();
+        let reloaded = db.get(stored.id).unwrap().unwrap();
+        assert_eq!(reloaded.cover_mark, None);
+        assert_eq!(reloaded.cover, None);
+    }
+
+    #[test]
+    fn a_database_from_before_the_cover_mark_gets_its_column() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("db.sqlite");
+        // What an earlier version left behind: the table without the column.
+        {
+            let db = Db::open(&path).unwrap();
+            db.insert(&job("https://youtu.be/abc")).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("ALTER TABLE jobs DROP COLUMN cover_mark;")
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let mut marked = job("https://youtu.be/def");
+        marked.cover_mark = Some(CoverMark {
+            is_cover: true,
+            original_artist: "The Beatles".into(),
+        });
+        let stored = db.insert(&marked).unwrap();
+        assert_eq!(
+            db.get(stored.id).unwrap().unwrap().cover_mark,
+            marked.cover_mark
+        );
+        // The row that was there before says nothing, rather than failing.
+        assert_eq!(db.list(JobFilter::Active, 10).unwrap().len(), 2);
     }
 
     #[test]

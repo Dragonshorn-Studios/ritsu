@@ -1,6 +1,6 @@
 /** Shapes the desktop app exchanges with its Rust half, beyond the shared protocol. */
 
-import type { TrackMeta } from '@ritsu/protocol';
+import type { CoverMark, TrackMeta } from '@ritsu/protocol';
 
 export type AudioQuality = 'vbr0' | 'k320' | 'k192' | 'k128';
 
@@ -193,13 +193,6 @@ export type CoverSource =
 export type CoverTarget =
   | { kind: 'album'; path: string }
   | { kind: 'track'; path: string };
-
-/** What a track says about being a cover of someone else's song. */
-export interface CoverMark {
-  isCover: boolean;
-  /** Whom the song was originally by; empty when it is not known. */
-  originalArtist: string;
-}
 
 /** Changes applied to every track of an album; a field left out is left alone. */
 export interface AlbumPatch {

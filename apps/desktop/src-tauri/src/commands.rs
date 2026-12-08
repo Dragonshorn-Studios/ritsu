@@ -10,7 +10,9 @@ use ritsu_core::db::JobFilter;
 use ritsu_core::engine::{EngineKind, EngineStatus};
 use ritsu_core::error::{Error, Result};
 use ritsu_core::library::{AlbumDetail, AlbumPatch, CoverSweep, LibraryTree, Rewritten};
-use ritsu_core::model::{EnqueueItem, Job, JobSource, PlaylistEntry, ProbeResult, TrackMeta};
+use ritsu_core::model::{
+    EnqueueItem, Job, JobSource, OriginalArtistCandidate, PlaylistEntry, ProbeResult, TrackMeta,
+};
 use ritsu_core::registration::RegistrationStatus;
 use ritsu_core::service::{AlbumEdit, Service, Snapshot};
 use ritsu_core::tags::CoverMark;
@@ -52,6 +54,18 @@ pub async fn get_snapshot(service: Core<'_>) -> Result<Snapshot> {
 #[tauri::command]
 pub async fn probe(url: String, service: Core<'_>) -> Result<ProbeResult> {
     blocking(service.inner(), move |service| service.probe(&url)).await
+}
+
+/// Videos of a song, for finding whom it was originally by.
+#[tauri::command]
+pub async fn find_original_artists(
+    title: String,
+    service: Core<'_>,
+) -> Result<Vec<OriginalArtistCandidate>> {
+    blocking(service.inner(), move |service| {
+        service.find_original_artists(&title)
+    })
+    .await
 }
 
 #[tauri::command]

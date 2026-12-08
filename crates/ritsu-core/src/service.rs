@@ -24,17 +24,21 @@ use crate::ids::{IDS, VERSION};
 use crate::library::{AlbumDetail, AlbumPatch, CoverSweep, Library, LibraryTree, Rewritten};
 use crate::metadata;
 use crate::model::{
-    EnqueueItem, Job, JobSource, JobStatus, NativeRequest, PlaylistEntry, ProbeResult, TrackMeta,
+    EnqueueItem, Job, JobSource, JobStatus, NativeRequest, OriginalArtistCandidate, PlaylistEntry,
+    ProbeResult, TrackMeta,
 };
 use crate::paths::{is_dev_build, AppPaths};
 use crate::queue::Queue;
 use crate::registration::{self, RegistrationStatus};
 use crate::shell;
 use crate::tags::CoverMark;
-use crate::util::{validate_http_url, youtube_video_id};
+use crate::util::{collapse_ws, validate_http_url, youtube_video_id};
 
 /// Cap on how many videos one playlist enqueue submits.
 pub const MAX_PLAYLIST_ENTRIES: usize = 500;
+
+/// How many candidates for the original artist of a song are offered.
+const ORIGINAL_ARTIST_CANDIDATES: usize = 6;
 
 /// YouTube's video id for a link, or empty when the link carries none.
 fn video_id_of(url: &str) -> String {
@@ -300,6 +304,20 @@ impl Service {
         self.engine.resolve()?.lookup(&url, MAX_PLAYLIST_ENTRIES)
     }
 
+    /// Videos of a song, for finding whom it was originally by: what YouTube
+    /// finds for the title, each with the artist its title or channel names.
+    pub fn find_original_artists(&self, title: &str) -> Result<Vec<OriginalArtistCandidate>> {
+        let title = collapse_ws(title);
+        if title.is_empty() {
+            return Err(Error::invalid_request(
+                "Name the song to look for its original artist.",
+            ));
+        }
+        self.engine
+            .resolve()?
+            .search(&title, ORIGINAL_ARTIST_CANDIDATES)
+    }
+
     fn library(&self) -> Result<Library> {
         let dir = self
             .settings
@@ -311,17 +329,26 @@ impl Service {
 
     /// Queues single videos. Tags the caller confirmed are used as they are;
     /// without tags, the worker works them out from the video's metadata.
+    /// What the caller says about a track being a cover wins over what the
+    /// titles say; without a word from it, they decide.
     pub fn enqueue(&self, items: &[EnqueueItem], source: JobSource) -> Result<Vec<Job>> {
         let drafts = items
             .iter()
             .take(MAX_PLAYLIST_ENTRIES)
             .map(|item| {
                 let mut job = self.draft(&item.url, item.track.as_ref(), source)?;
+                let cover = item.cover.as_ref().map(CoverMark::normalized);
+                if let Some(mark) = &cover {
+                    mark.validate()?;
+                }
+                job.cover_mark = cover;
                 // What the caller already knows about the video is kept for
                 // display, and spares the worker a lookup of its own.
                 job.title = item.title.clone().unwrap_or_default();
                 job.thumbnail = item.thumbnail.clone();
                 job.duration_sec = item.duration_sec;
+                // The hint follows from the mark and the titles, both now set.
+                job.refresh_cover();
                 Ok(job)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -742,6 +769,9 @@ impl Service {
             NativeRequest::Jobs { ids, .. } => Ok(serde_json::to_value(self.jobs_by_ids(&ids)?)?),
             NativeRequest::History { urls, .. } => Ok(serde_json::to_value(self.history(&urls)?)?),
             NativeRequest::Cancel { job_id, .. } => Ok(serde_json::to_value(self.cancel(job_id)?)?),
+            NativeRequest::FindOriginal { title, .. } => {
+                Ok(serde_json::to_value(self.find_original_artists(&title)?)?)
+            }
             NativeRequest::Show { .. } => {
                 self.request_show_window();
                 Ok(serde_json::Value::Null)
@@ -784,10 +814,113 @@ mod tests {
         EnqueueItem {
             url: url.into(),
             track: None,
+            cover: None,
             title: None,
             thumbnail: None,
             duration_sec: None,
         }
+    }
+
+    /// A service with a music folder and an engine the queue will accept.
+    fn ready() -> Arc<Service> {
+        let service = service();
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        // The queue checks its engine before it takes an entry; the test's
+        // stand-in files are never run, as nothing reaches downloading here.
+        let engine = service.paths().engine_dir();
+        fs::create_dir_all(engine.join("ffmpeg")).unwrap();
+        fs::write(engine.join("yt-dlp.exe"), b"").unwrap();
+        fs::write(engine.join("ffmpeg").join("ffmpeg.exe"), b"").unwrap();
+        service
+    }
+
+    #[test]
+    fn what_the_caller_says_about_a_cover_wins_over_the_titles() {
+        let service = ready();
+        let mark = CoverMark {
+            is_cover: true,
+            original_artist: " The Rolling Stones ".into(),
+        };
+        let jobs = service
+            .enqueue(
+                &[
+                    EnqueueItem {
+                        url: "https://youtu.be/abc".into(),
+                        track: None,
+                        cover: Some(mark.clone()),
+                        title: Some("Alohaii - Here We Go (The Beatles cover)".into()),
+                        thumbnail: None,
+                        duration_sec: None,
+                    },
+                    EnqueueItem {
+                        url: "https://youtu.be/def".into(),
+                        track: None,
+                        cover: Some(CoverMark::default()),
+                        title: Some("Alohaii - Here We Go (The Beatles cover)".into()),
+                        thumbnail: None,
+                        duration_sec: None,
+                    },
+                    EnqueueItem {
+                        url: "https://youtu.be/ghi".into(),
+                        track: None,
+                        cover: None,
+                        title: Some("Alohaii - Here We Go (The Beatles cover)".into()),
+                        thumbnail: None,
+                        duration_sec: None,
+                    },
+                ],
+                JobSource::Extension,
+            )
+            .unwrap();
+        // Confirmed, and kept tidy.
+        assert_eq!(jobs[0].cover_mark, Some(mark.normalized()));
+        assert_eq!(
+            jobs[0].cover,
+            Some(crate::model::CoverHint {
+                original_artist: Some("The Rolling Stones".into())
+            })
+        );
+        // Said outright not to be a cover, whatever the title says.
+        assert_eq!(jobs[1].cover_mark, Some(CoverMark::default()));
+        assert_eq!(jobs[1].cover, None);
+        // Nothing said: the titles decide, as before.
+        assert_eq!(jobs[2].cover_mark, None);
+        assert_eq!(
+            jobs[2].cover,
+            Some(crate::model::CoverHint {
+                original_artist: Some("The Beatles".into())
+            })
+        );
+        // And it survives a read from the database.
+        let again = service.jobs_by_ids(&[jobs[0].id]).unwrap();
+        assert_eq!(again[0].cover_mark, jobs[0].cover_mark);
+    }
+
+    #[test]
+    fn an_original_artist_too_long_to_write_is_refused() {
+        let service = ready();
+        let error = service
+            .enqueue(
+                &[EnqueueItem {
+                    url: "https://youtu.be/abc".into(),
+                    track: None,
+                    cover: Some(CoverMark {
+                        is_cover: true,
+                        original_artist: "x".repeat(501),
+                    }),
+                    title: None,
+                    thumbnail: None,
+                    duration_sec: None,
+                }],
+                JobSource::Extension,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidRequest);
     }
 
     #[test]

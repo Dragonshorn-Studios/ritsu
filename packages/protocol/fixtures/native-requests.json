@@ -20,13 +20,15 @@
           "year": 1987,
           "genre": "Pop"
         },
+        "cover": { "isCover": false, "originalArtist": "" },
         "title": "Rick Astley - Never Gonna Give You Up (Official Video)",
         "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
         "durationSec": 213
       },
       {
         "url": "https://www.youtube.com/watch?v=abc123DEF-_",
-        "track": null
+        "track": null,
+        "cover": { "isCover": true, "originalArtist": "The Beatles" }
       }
     ]
   },
@@ -40,5 +42,6 @@
       "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
       "https://www.youtube.com/watch?v=abc123DEF-_"
     ]
-  }
+  },
+  { "id": 8, "type": "findOriginal", "title": "Here We Go" }
 ]

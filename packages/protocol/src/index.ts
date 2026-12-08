@@ -42,17 +42,39 @@ export const trackMetaSchema = z.object({
 export type TrackMeta = z.infer<typeof trackMetaSchema>;
 
 /**
- * What a video's title says about the song being a cover of someone else's.
- *
- * The app works it out from the titles, and marks the file from the same
- * titles when it downloads: this is a hint for whoever is about to download,
- * not something to send back.
+ * What the titles say about the song being a cover of someone else's, or
+ * what someone confirmed about it: a hint for whoever is about to download.
+ * The app works it out from the titles, and keeps it in step with them;
+ * a mark sent back with the download ([`coverAsked`](./cover)) takes their place.
  */
 export const coverHintSchema = z.object({
-  /** Whom the song was originally by, when the title names one. */
+  /** Whom the song was originally by, when it is known. */
   originalArtist: z.string().trim().max(500).nullable(),
 });
 export type CoverHint = z.infer<typeof coverHintSchema>;
+
+/**
+ * What someone says about a track being a cover of someone else's song, as
+ * a download form or the tag editor lets them. It is written to the file as
+ * it stands: the `CR` genre keyword when it is a cover, and `TOPE`, the
+ * original artist, when one is named.
+ */
+export const coverMarkSchema = z.object({
+  isCover: z.boolean(),
+  /** Whom the song was originally by; empty when it is not known. */
+  originalArtist: z.string().trim().max(500),
+});
+export type CoverMark = z.infer<typeof coverMarkSchema>;
+
+/** A video of a song, as a candidate for whom it was originally by. */
+export const originalArtistCandidateSchema = z.object({
+  /** The artist, as the video's title or channel names them. */
+  artist: z.string().trim().min(1).max(500),
+  /** The video's title, to tell one candidate from another. */
+  title: z.string().max(1000),
+  channel: z.string().max(500).nullable(),
+});
+export type OriginalArtistCandidate = z.infer<typeof originalArtistCandidateSchema>;
 
 export const jobStatusSchema = z.enum([
   'queued',
@@ -75,8 +97,8 @@ export const jobSchema = z.object({
   title: z.string().max(1000),
   track: trackMetaSchema,
   /**
-   * What the titles say about the track being a cover. Absent when they do
-   * not say so, and from an app too old to say.
+   * What the titles say, or what someone confirmed, about the track being a
+   * cover. Absent when neither says so, and from an app too old to say.
    */
   cover: coverHintSchema.nullish(),
   status: jobStatusSchema,
@@ -162,6 +184,12 @@ export const enqueueItemSchema = z.object({
   url: z.string().min(1).max(4000),
   /** Pass `null` to let the app derive the tags from the video's metadata. */
   track: trackMetaSchema.nullable(),
+  /**
+   * What the caller says about the track being a cover, which wins over what
+   * the titles say when the file is written. Left out, the app works it out
+   * from them.
+   */
+  cover: coverMarkSchema.nullable().optional(),
   /** What the caller already knows about the video. Spares the app a lookup. */
   title: z.string().max(1000).optional(),
   thumbnail: z.string().max(2000).nullable().optional(),
@@ -208,6 +236,17 @@ export const nativeRequestSchema = z.discriminatedUnion('type', [
   }),
   z.object({ id: z.number().int().nonnegative(), type: z.literal('cancel'), jobId: z.number().int().positive() }),
   z.object({ id: z.number().int().nonnegative(), type: z.literal('show') }),
+  /**
+   * Videos of a song, for finding whom it was originally by. Answered with
+   * [`OriginalArtistCandidate`](originalArtistCandidateSchema)s: what YouTube
+   * finds for the title, each with the artist its title or channel names, the
+   * ones named most often first.
+   */
+  z.object({
+    id: z.number().int().nonnegative(),
+    type: z.literal('findOriginal'),
+    title: z.string().trim().min(1).max(500),
+  }),
 ]);
 export type NativeRequest = z.infer<typeof nativeRequestSchema>;
 
@@ -234,5 +273,6 @@ export const nativeEventSchema = z.object({
   data: z.array(jobSchema).max(500),
 });
 export type NativeEvent = z.infer<typeof nativeEventSchema>;
+export * from './cover';
 export * from './format';
 export * from './playlist';

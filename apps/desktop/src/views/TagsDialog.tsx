@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
-import type { TrackMeta } from '@ritsu/protocol';
+import type { CoverMark, TrackMeta } from '@ritsu/protocol';
 import {
   Button,
-  Checkbox,
   Dialog,
   DialogActions,
   DialogBody,
@@ -10,8 +9,6 @@ import {
   DialogSurface,
   DialogTitle,
   DialogTrigger,
-  Field,
-  Input,
   Spinner,
 } from '@fluentui/react-components';
 
@@ -19,8 +16,9 @@ import { api } from '../lib/api';
 import { renderLayout } from '../lib/layout';
 import { useRitsu } from '../lib/ritsu';
 import { useCommonStyles } from '../components/styles';
+import { CoverFields, NOT_A_COVER } from '../components/CoverFields';
 import { isTrackMetaValid, TrackForm } from '../components/TrackForm';
-import type { CoverMark, TrackView } from '../lib/types';
+import type { TrackView } from '../lib/types';
 
 const EMPTY: TrackMeta = {
   title: '',
@@ -31,8 +29,6 @@ const EMPTY: TrackMeta = {
   year: null,
   genre: '',
 };
-
-const NOT_A_COVER: CoverMark = { isCover: false, originalArtist: '' };
 
 interface TagsDialogProps {
   track: TrackView | null;
@@ -95,21 +91,13 @@ export function TagsDialog({ track, onClose, onSaved }: TagsDialogProps) {
           <DialogContent className={common.column}>
             <div className={`${common.muted} ${common.monospace}`}>{track?.fileName}</div>
             <TrackForm value={meta} onChange={setMeta} disabled={busy} />
-            <Checkbox
-              label="Cover"
-              checked={cover.isCover}
+            <CoverFields
+              title={meta.title}
+              artist={meta.artist}
+              cover={cover}
+              onChange={setCover}
               disabled={busy}
-              onChange={(_, data) => setCover({ ...cover, isCover: data.checked === true })}
             />
-            <Field label="Original artist" hint="Whose song it was originally, when it is known.">
-              <Input
-                value={cover.originalArtist}
-                disabled={busy || !cover.isCover}
-                maxLength={500}
-                placeholder="Not named"
-                onChange={(_, data) => setCover({ ...cover, originalArtist: data.value })}
-              />
-            </Field>
             <div className={common.muted}>
               Belongs at <span className={common.monospace}>{target || '(nothing yet)'}</span>
             </div>

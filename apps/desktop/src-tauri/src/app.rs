@@ -47,6 +47,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
             commands::probe,
+            commands::find_original_artists,
             commands::enqueue,
             commands::enqueue_playlist,
             commands::list_jobs,
