@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { TrackMeta } from '@ritsu/protocol';
 import {
   Button,
+  Checkbox,
   Dialog,
   DialogActions,
   DialogBody,
@@ -9,6 +10,8 @@ import {
   DialogSurface,
   DialogTitle,
   DialogTrigger,
+  Field,
+  Input,
   Spinner,
 } from '@fluentui/react-components';
 
@@ -17,7 +20,7 @@ import { renderLayout } from '../lib/layout';
 import { useRitsu } from '../lib/ritsu';
 import { useCommonStyles } from '../components/styles';
 import { isTrackMetaValid, TrackForm } from '../components/TrackForm';
-import type { TrackView } from '../lib/types';
+import type { CoverMark, TrackView } from '../lib/types';
 
 const EMPTY: TrackMeta = {
   title: '',
@@ -28,6 +31,8 @@ const EMPTY: TrackMeta = {
   year: null,
   genre: '',
 };
+
+const NOT_A_COVER: CoverMark = { isCover: false, originalArtist: '' };
 
 interface TagsDialogProps {
   track: TrackView | null;
@@ -41,11 +46,13 @@ export function TagsDialog({ track, onClose, onSaved }: TagsDialogProps) {
   const common = useCommonStyles();
   const { settings, notify, report } = useRitsu();
   const [meta, setMeta] = useState<TrackMeta>(EMPTY);
+  const [cover, setCover] = useState<CoverMark>(NOT_A_COVER);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (track) {
       setMeta(track.meta);
+      setCover({ isCover: track.isCover, originalArtist: track.originalArtist });
     }
   }, [track]);
 
@@ -57,7 +64,11 @@ export function TagsDialog({ track, onClose, onSaved }: TagsDialogProps) {
     }
     setBusy(true);
     try {
-      const result = await api.libraryWriteTags(track.path, meta);
+      // Unticked, there is no one for it to be originally by.
+      const mark = cover.isCover
+        ? { isCover: true, originalArtist: cover.originalArtist.trim() }
+        : NOT_A_COVER;
+      const result = await api.libraryWriteTags(track.path, meta, mark);
       const moved = result.newPath !== result.oldPath;
       notify(moved ? `Tags saved; the file moved to ${result.newPath}` : 'Tags saved', 'success');
       onClose();
@@ -84,6 +95,21 @@ export function TagsDialog({ track, onClose, onSaved }: TagsDialogProps) {
           <DialogContent className={common.column}>
             <div className={`${common.muted} ${common.monospace}`}>{track?.fileName}</div>
             <TrackForm value={meta} onChange={setMeta} disabled={busy} />
+            <Checkbox
+              label="Cover"
+              checked={cover.isCover}
+              disabled={busy}
+              onChange={(_, data) => setCover({ ...cover, isCover: data.checked === true })}
+            />
+            <Field label="Original artist" hint="Whose song it was originally, when it is known.">
+              <Input
+                value={cover.originalArtist}
+                disabled={busy || !cover.isCover}
+                maxLength={500}
+                placeholder="Not named"
+                onChange={(_, data) => setCover({ ...cover, originalArtist: data.value })}
+              />
+            </Field>
             <div className={common.muted}>
               Belongs at <span className={common.monospace}>{target || '(nothing yet)'}</span>
             </div>

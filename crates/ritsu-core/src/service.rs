@@ -30,6 +30,7 @@ use crate::paths::{is_dev_build, AppPaths};
 use crate::queue::Queue;
 use crate::registration::{self, RegistrationStatus};
 use crate::shell;
+use crate::tags::CoverMark;
 use crate::util::{validate_http_url, youtube_video_id};
 
 /// Cap on how many videos one playlist enqueue submits.
@@ -637,12 +638,19 @@ impl Service {
         Ok(outcome.rewritten)
     }
 
-    pub fn library_write_tags(&self, file: &str, meta: &TrackMeta) -> Result<Rewritten> {
+    /// Rewrites one file's tags. `mark` says whether the track is a cover;
+    /// left out, the file keeps what it says already.
+    pub fn library_write_tags(
+        &self,
+        file: &str,
+        meta: &TrackMeta,
+        mark: Option<&CoverMark>,
+    ) -> Result<Rewritten> {
         let _guard = self.library_write_lock.lock().expect("library write lock");
         let template = self.settings.get().layout_template;
         let rewritten = self
             .library()?
-            .write_tags(file, &meta.normalized(), &template)?;
+            .write_tags(file, &meta.normalized(), &template, mark)?;
         if rewritten.old_path != rewritten.new_path {
             self.db.retarget(&rewritten.old_path, &rewritten.new_path)?;
         }

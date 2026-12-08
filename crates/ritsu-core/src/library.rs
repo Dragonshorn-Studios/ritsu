@@ -48,6 +48,9 @@ pub struct AlbumPatch {
     pub album_artist: Option<String>,
     pub year: Option<u32>,
     pub genre: Option<String>,
+    /// What every track is to say about being a cover. `None` leaves each
+    /// track's mark alone; a mark that is not a cover takes it off them all.
+    pub cover: Option<CoverMark>,
 }
 
 impl AlbumPatch {
@@ -67,6 +70,9 @@ impl AlbumPatch {
         if self.year.is_some_and(|year| year > 9999) {
             return Err(Error::invalid_request("The year is too large."));
         }
+        if let Some(cover) = &self.cover {
+            cover.validate()?;
+        }
         Ok(())
     }
 
@@ -76,6 +82,7 @@ impl AlbumPatch {
             && self.album_artist.is_none()
             && self.year.is_none()
             && self.genre.is_none()
+            && self.cover.is_none()
     }
 
     /// The tags of one track with these changes applied.
@@ -993,8 +1000,9 @@ impl Library {
     }
 
     /// Changes what makes the tracks in a folder an album (its name, its
-    /// artist, year and genre) for every track, and re-files each one where
-    /// the folder layout puts it now. Returns where each file ended up.
+    /// artist, year and genre, and whether they are covers) for every
+    /// track, and re-files each one where the folder layout puts it now.
+    /// Returns where each file ended up.
     pub fn edit_album(
         &self,
         relative_dir: &str,
@@ -1019,7 +1027,7 @@ impl Library {
                 });
             let merged = patch.apply_to(current);
             let relative = self.relative_string(path)?;
-            match self.write_tags(&relative, &merged, template) {
+            match self.write_tags(&relative, &merged, template, patch.cover.as_ref()) {
                 Ok(entry) => rewritten.push(entry),
                 Err(error) => {
                     return Err(Error::internal(format!(
@@ -1044,11 +1052,17 @@ impl Library {
 
     /// Rewrites a file's tags and moves it to where the layout says it
     /// belongs now.
+    ///
+    /// `mark` says whether the track is a cover. Left out, the file keeps
+    /// what it says already, so that editing a track's tags never loses the
+    /// mark; given, it is what the file says afterwards, down to no mark at
+    /// all.
     pub fn write_tags(
         &self,
         relative_file: &str,
         meta: &TrackMeta,
         template: &str,
+        mark: Option<&CoverMark>,
     ) -> Result<Rewritten> {
         let path = self.resolve(relative_file)?;
         if !path.is_file() {
@@ -1056,9 +1070,12 @@ impl Library {
         }
         let meta = meta.for_disk();
         meta.validate()?;
+        if let Some(mark) = mark {
+            mark.validate()?;
+        }
         let old_path = self.relative_string(&path)?;
 
-        crate::tags::write(&path, &meta, None, None)?;
+        crate::tags::write(&path, &meta, None, mark)?;
 
         let extension = path
             .extension()
@@ -1950,7 +1967,12 @@ mod tests {
         m.title = "New Title".into();
         m.track_number = Some(4);
         let rewritten = library
-            .write_tags("Old Artist/Old Album/01 - Old.mp3", &m, DEFAULT_TEMPLATE)
+            .write_tags(
+                "Old Artist/Old Album/01 - Old.mp3",
+                &m,
+                DEFAULT_TEMPLATE,
+                None,
+            )
             .unwrap();
         assert_eq!(rewritten.old_path, "Old Artist/Old Album/01 - Old.mp3");
         assert_eq!(rewritten.new_path, "New Artist/Album/04 - New Title.mp3");
@@ -1961,9 +1983,95 @@ mod tests {
 
         // Writing the same tags again leaves the file where it is.
         let again = library
-            .write_tags(&rewritten.new_path, &m, DEFAULT_TEMPLATE)
+            .write_tags(&rewritten.new_path, &m, DEFAULT_TEMPLATE, None)
             .unwrap();
         assert_eq!(again.new_path, rewritten.new_path);
+    }
+
+    #[test]
+    fn editing_a_track_sets_or_clears_its_cover_mark() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        let file = root.join("Artist/Album/01 - Song.mp3");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, sample_mp3()).unwrap();
+        crate::tags::write(&file, &meta(), None, None).unwrap();
+        let cover_of = |path: &str| crate::tags::read(&root.join(path)).unwrap().cover;
+
+        // Editing the tags alone leaves the file unmarked.
+        library
+            .write_tags(
+                "Artist/Album/01 - Song.mp3",
+                &meta(),
+                DEFAULT_TEMPLATE,
+                None,
+            )
+            .unwrap();
+        assert_eq!(cover_of("Artist/Album/01 - Song.mp3"), CoverMark::default());
+
+        // Saying so marks it, with the original artist.
+        let named = CoverMark {
+            is_cover: true,
+            original_artist: "The Beatles".into(),
+        };
+        library
+            .write_tags(
+                "Artist/Album/01 - Song.mp3",
+                &meta(),
+                DEFAULT_TEMPLATE,
+                Some(&named),
+            )
+            .unwrap();
+        assert_eq!(cover_of("Artist/Album/01 - Song.mp3"), named);
+
+        // A mark without a name drops the one that was there.
+        let unnamed = CoverMark {
+            is_cover: true,
+            original_artist: String::new(),
+        };
+        library
+            .write_tags(
+                "Artist/Album/01 - Song.mp3",
+                &meta(),
+                DEFAULT_TEMPLATE,
+                Some(&unnamed),
+            )
+            .unwrap();
+        assert_eq!(cover_of("Artist/Album/01 - Song.mp3"), unnamed);
+
+        // And a mark that is not a cover takes the mark away.
+        library
+            .write_tags(
+                "Artist/Album/01 - Song.mp3",
+                &meta(),
+                DEFAULT_TEMPLATE,
+                Some(&CoverMark::default()),
+            )
+            .unwrap();
+        assert_eq!(cover_of("Artist/Album/01 - Song.mp3"), CoverMark::default());
+        // The rest of the tags are still what was asked for; an album without
+        // an album artist is filed under the track's artist.
+        let tags = crate::tags::read(&file).unwrap().meta;
+        assert_eq!(tags.title, meta().title);
+        assert_eq!(tags.artist, meta().artist);
+        assert_eq!(tags.album, meta().album);
+        assert_eq!(tags.album_artist, meta().artist);
+
+        // A name nobody could have typed is refused before the file is touched.
+        let too_long = CoverMark {
+            is_cover: true,
+            original_artist: "x".repeat(501),
+        };
+        assert!(library
+            .write_tags(
+                "Artist/Album/01 - Song.mp3",
+                &meta(),
+                DEFAULT_TEMPLATE,
+                Some(&too_long)
+            )
+            .is_err());
+        assert_eq!(cover_of("Artist/Album/01 - Song.mp3"), CoverMark::default());
     }
 
     #[test]
@@ -2088,6 +2196,7 @@ mod tests {
             album_artist: Some("Someone".into()),
             year: Some(1999),
             genre: Some("Jazz".into()),
+            cover: None,
         };
         let rewritten = library
             .edit_album("Old Artist/Old Album", &patch, DEFAULT_TEMPLATE)
@@ -2129,6 +2238,82 @@ mod tests {
         assert!(library
             .edit_album("Does Not Exist", &AlbumPatch::default(), DEFAULT_TEMPLATE)
             .is_err());
+    }
+
+    #[test]
+    fn an_album_edit_marks_or_clears_every_track() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let library = Library::new(root);
+        // Track numbers that match the file names, so that the album edit
+        // re-files nothing and the names below stay true.
+        for (name, number, title) in [("01 - One.mp3", 1, "One"), ("02 - Two.mp3", 2, "Two")] {
+            let path = root.join(format!("Artist/Album/{name}"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, sample_mp3()).unwrap();
+            let mut tags = meta();
+            tags.title = title.into();
+            tags.track_number = Some(number);
+            crate::tags::write(&path, &tags, None, None).unwrap();
+        }
+        let mark_of = |name: &str| {
+            crate::tags::read(&root.join(format!("Artist/Album/{name}")))
+                .unwrap()
+                .cover
+        };
+        let named = CoverMark {
+            is_cover: true,
+            original_artist: "The Beatles".into(),
+        };
+
+        // Saying nothing about covers leaves each track as it was.
+        library
+            .edit_album(
+                "Artist/Album",
+                &AlbumPatch {
+                    year: Some(1999),
+                    ..AlbumPatch::default()
+                },
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap();
+        assert_eq!(mark_of("01 - One.mp3"), CoverMark::default());
+
+        // Marking them all gives every one the same original artist.
+        library
+            .edit_album(
+                "Artist/Album",
+                &AlbumPatch {
+                    cover: Some(named.clone()),
+                    ..AlbumPatch::default()
+                },
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap();
+        assert_eq!(mark_of("01 - One.mp3"), named);
+        assert_eq!(mark_of("02 - Two.mp3"), named);
+
+        // And a mark that is not a cover takes the mark off them all.
+        library
+            .edit_album(
+                "Artist/Album",
+                &AlbumPatch {
+                    cover: Some(CoverMark::default()),
+                    ..AlbumPatch::default()
+                },
+                DEFAULT_TEMPLATE,
+            )
+            .unwrap();
+        assert_eq!(mark_of("01 - One.mp3"), CoverMark::default());
+        assert_eq!(mark_of("02 - Two.mp3"), CoverMark::default());
+        // The other tags are still there.
+        assert_eq!(
+            crate::tags::read(&root.join("Artist/Album/01 - One.mp3"))
+                .unwrap()
+                .meta
+                .year,
+            Some(1999)
+        );
     }
 
     #[test]

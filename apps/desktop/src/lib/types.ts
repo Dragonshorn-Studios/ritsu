@@ -194,6 +194,13 @@ export type CoverTarget =
   | { kind: 'album'; path: string }
   | { kind: 'track'; path: string };
 
+/** What a track says about being a cover of someone else's song. */
+export interface CoverMark {
+  isCover: boolean;
+  /** Whom the song was originally by; empty when it is not known. */
+  originalArtist: string;
+}
+
 /** Changes applied to every track of an album; a field left out is left alone. */
 export interface AlbumPatch {
   album?: string;
@@ -201,6 +208,8 @@ export interface AlbumPatch {
   /** `0` clears the year. */
   year?: number;
   genre?: string;
+  /** What every track is to say about being a cover; left out, each keeps what it says. */
+  cover?: CoverMark;
 }
 
 /** What came of editing an album. */

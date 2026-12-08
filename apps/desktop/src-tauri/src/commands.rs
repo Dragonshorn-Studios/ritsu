@@ -13,6 +13,7 @@ use ritsu_core::library::{AlbumDetail, AlbumPatch, CoverSweep, LibraryTree, Rewr
 use ritsu_core::model::{EnqueueItem, Job, JobSource, PlaylistEntry, ProbeResult, TrackMeta};
 use ritsu_core::registration::RegistrationStatus;
 use ritsu_core::service::{AlbumEdit, Service, Snapshot};
+use ritsu_core::tags::CoverMark;
 use tauri::{Theme, WebviewWindow};
 
 type Core<'a> = tauri::State<'a, Arc<Service>>;
@@ -185,14 +186,17 @@ pub async fn library_reorder(
     .await
 }
 
+/// Rewrites one file's tags. `cover` says whether the track is a cover;
+/// left out, the file keeps what it says already.
 #[tauri::command]
 pub async fn library_write_tags(
     path: String,
     meta: TrackMeta,
+    cover: Option<CoverMark>,
     service: Core<'_>,
 ) -> Result<Rewritten> {
     blocking(service.inner(), move |service| {
-        service.library_write_tags(&path, &meta)
+        service.library_write_tags(&path, &meta, cover.as_ref())
     })
     .await
 }

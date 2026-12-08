@@ -9,6 +9,7 @@ import type {
   AlbumPatch,
   CoverSource,
   CoverSweep,
+  CoverMark,
   CoverTarget,
   EngineStatus,
   LibraryTree,
@@ -64,8 +65,8 @@ export const api = {
   libraryAlbum: (path: string) => invoke<AlbumDetail>('library_album', { path }),
   /** The front cover of one file as a `data:` URL, or `null`. */
   libraryCover: (path: string) => invoke<string | null>('library_cover', { path }),
-  libraryWriteTags: (path: string, meta: TrackMeta) =>
-    invoke<Rewritten>('library_write_tags', { path, meta }),
+  libraryWriteTags: (path: string, meta: TrackMeta, cover: CoverMark) =>
+    invoke<Rewritten>('library_write_tags', { path, meta, cover }),
   /** Sets or removes a cover; returns how many files were changed. */
   librarySetCover: (target: CoverTarget, source: CoverSource) =>
     invoke<number>('library_set_cover', { target, source }),

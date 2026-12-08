@@ -11,6 +11,8 @@ import {
   DialogTrigger,
   Field,
   Input,
+  Radio,
+  RadioGroup,
   Spinner,
   makeStyles,
 } from '@fluentui/react-components';
@@ -23,6 +25,9 @@ const useStyles = makeStyles({
   form: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', width: '400px', maxWidth: '80vw' },
   wide: { gridColumn: '1 / -1' },
 });
+
+/** What an album edit says about its tracks being covers. */
+type CoverChoice = 'keep' | 'mark' | 'remove';
 
 function count(text: string): number {
   const value = Number.parseInt(text.trim(), 10);
@@ -40,8 +45,8 @@ interface EditAlbumDialogProps {
 
 /**
  * Changes the tags that all of an album's tracks share: its name, its
- * artist, the year and the genre. Only what was changed is written, and the
- * tracks are re-filed to match.
+ * artist, the year, the genre and whether they are covers. Only what was
+ * changed is written, and the tracks are re-filed to match.
  */
 export function EditAlbumDialog({ album, isPlaceholder, onClose, onSaved }: EditAlbumDialogProps) {
   const styles = useStyles();
@@ -52,6 +57,8 @@ export function EditAlbumDialog({ album, isPlaceholder, onClose, onSaved }: Edit
   const [artist, setArtist] = useState('');
   const [year, setYear] = useState('');
   const [genre, setGenre] = useState('');
+  const [coverChoice, setCoverChoice] = useState<CoverChoice>('keep');
+  const [originalArtist, setOriginalArtist] = useState('');
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -59,7 +66,25 @@ export function EditAlbumDialog({ album, isPlaceholder, onClose, onSaved }: Edit
     setArtist(first?.albumArtist ?? '');
     setYear(first?.year ? String(first.year) : '');
     setGenre(album?.genre ?? '');
+    // Nothing is said about covers until it is chosen, so that saving the
+    // rest of the album never changes them. The name to start from is the
+    // one the marked tracks share, when they share one.
+    const marked = album?.tracks.filter((track) => track.isCover) ?? [];
+    const names = new Set(marked.map((track) => track.originalArtist));
+    setCoverChoice('keep');
+    setOriginalArtist(names.size === 1 ? [...names][0]! : '');
   }, [album, isPlaceholder, first]);
+
+  const marked = album?.tracks.filter((track) => track.isCover).length ?? 0;
+  const total = album?.tracks.length ?? 0;
+  const coverState =
+    marked === 0
+      ? 'No track is marked as a cover.'
+      : marked === total
+        ? total === 1
+          ? 'The track is marked as a cover.'
+          : 'Every track is marked as a cover.'
+        : `${marked} of ${total} tracks are marked as covers.`;
 
   const save = async () => {
     if (!album) {
@@ -83,6 +108,13 @@ export function EditAlbumDialog({ album, isPlaceholder, onClose, onSaved }: Edit
     }
     if (genre.trim() !== original.genre) {
       patch.genre = genre.trim();
+    }
+    if (coverChoice !== 'keep') {
+      patch.cover = {
+        isCover: coverChoice === 'mark',
+        // Removed from every track, there is no one to be originally by.
+        originalArtist: coverChoice === 'mark' ? originalArtist.trim() : '',
+      };
     }
     if (Object.keys(patch).length === 0) {
       onClose();
@@ -139,6 +171,34 @@ export function EditAlbumDialog({ album, isPlaceholder, onClose, onSaved }: Edit
               </Field>
               <Field label="Genre">
                 <Input value={genre} disabled={busy} onChange={(_, data) => setGenre(data.value)} />
+              </Field>
+              <Field
+                className={styles.wide}
+                label="Cover"
+                hint={`${coverState} Leave it as it is unless they should all say the same.`}
+              >
+                <RadioGroup
+                  layout="horizontal"
+                  value={coverChoice}
+                  onChange={(_, data) => setCoverChoice(data.value as CoverChoice)}
+                >
+                  <Radio value="keep" label="Leave as is" disabled={busy} />
+                  <Radio value="mark" label="Mark all" disabled={busy} />
+                  <Radio value="remove" label="Clear all" disabled={busy} />
+                </RadioGroup>
+              </Field>
+              <Field
+                className={styles.wide}
+                label="Original artist"
+                hint="Whose songs they were originally, when it is known."
+              >
+                <Input
+                  value={originalArtist}
+                  disabled={busy || coverChoice !== 'mark'}
+                  maxLength={500}
+                  placeholder="Not named"
+                  onChange={(_, data) => setOriginalArtist(data.value)}
+                />
               </Field>
             </div>
             {album && (

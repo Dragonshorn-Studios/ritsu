@@ -12,6 +12,7 @@ use lofty::prelude::Accessor;
 use lofty::probe::Probe;
 use lofty::tag::items::Timestamp;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::model::TrackMeta;
@@ -20,12 +21,16 @@ use crate::model::TrackMeta;
 /// show as "Cover". `lofty` turns it into that word when it reads a tag.
 const COVER_GENRE: &str = "CR";
 
+/// The longest original artist a mark may name, as for a tag's text.
+const MAX_ORIGINAL_ARTIST: usize = 500;
+
 /// What says a track is a cover of someone else's song.
 ///
 /// ID3v2 has no frame for it, so it is said the way the specification
 /// offers: the `CR` genre keyword beside the track's own genre, and `TOPE`,
 /// the original artist, when it is known.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CoverMark {
     pub is_cover: bool,
     /// Whom the song was originally by, empty when it is not known.
@@ -44,6 +49,16 @@ impl CoverMark {
                 self.original_artist.trim().to_string()
             },
         }
+    }
+
+    /// Checks a mark someone typed, the way a track's tags are checked.
+    pub fn validate(&self) -> Result<()> {
+        if self.original_artist.chars().count() > MAX_ORIGINAL_ARTIST {
+            return Err(Error::invalid_request(format!(
+                "The original artist is too long ({MAX_ORIGINAL_ARTIST} characters at most)."
+            )));
+        }
+        Ok(())
     }
 }
 
