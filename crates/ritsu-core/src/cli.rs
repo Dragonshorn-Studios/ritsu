@@ -116,8 +116,13 @@ fn download(url: &str, rest: &[String]) -> Result<String> {
     let ytdlp = EngineManager::new(AppPaths::detect()?).resolve()?;
     let info = ytdlp.probe(&url)?;
     let probed = metadata::track_probe(&info, &url);
-    let (video_title, track) = match probed {
-        crate::model::ProbeResult::Track { title, track, .. } => (title, *track),
+    let (video_title, video_id, track) = match probed {
+        crate::model::ProbeResult::Track {
+            title,
+            video_id,
+            track,
+            ..
+        } => (title, video_id, *track),
         crate::model::ProbeResult::Playlist { .. } => {
             return Err(Error::invalid_request(
                 "That link is a playlist; pass a single video.",
@@ -150,6 +155,7 @@ fn download(url: &str, rest: &[String]) -> Result<String> {
         &track,
         crate::library::DEFAULT_TEMPLATE,
         &mark,
+        &crate::util::video_address(&video_id, &url),
     )?;
     Ok(serde_json::to_string_pretty(&json!({
         "filePath": file_path,

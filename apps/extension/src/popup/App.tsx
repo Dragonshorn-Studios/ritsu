@@ -36,6 +36,7 @@ import {
   isActive,
   playlistChoice,
   playlistSummary,
+  tailOf,
   withBatch,
   type BatchTags,
   type CoverHint,
@@ -331,7 +332,12 @@ function Working({ jobs, onCancel }: { jobs: Job[]; onCancel: (job: Job) => void
           </Button>
         )}
         {jobs.every((job) => job.status === 'done') && (
-          <Body1 className={mergeClasses(styles.grow, styles.ok)}>Saved to your music folder</Body1>
+          <Body1 className={mergeClasses(styles.grow, styles.ok)}>
+            {/* The player may have filed a file away before the popup saw it saved. */}
+            {jobs.some((job) => job.fileLocation === 'moved')
+              ? 'Saved, and already filed into your library'
+              : 'Saved to your music folder'}
+          </Body1>
         )}
       </div>
     </>
@@ -367,8 +373,15 @@ function SavedView({ job, onEdit, onDownloadAgain }: { job: Job; onEdit: () => v
             )}
           </div>
         </div>
-        {job.filePath && (
-          <Caption1 className={mergeClasses(styles.muted, styles.path)}>Saved to {job.filePath}</Caption1>
+        {job.fileLocation === 'moved' ? (
+          // Filed into the player's own library since: said by its end, which is what fits here.
+          <Caption1 className={mergeClasses(styles.muted, styles.path)} title={job.movedTo ?? undefined}>
+            In your library at {tailOf(job.movedTo)}
+          </Caption1>
+        ) : (
+          job.filePath && (
+            <Caption1 className={mergeClasses(styles.muted, styles.path)}>Saved to {job.filePath}</Caption1>
+          )
         )}
       </div>
       <div className={styles.actions}>

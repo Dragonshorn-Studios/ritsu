@@ -39,6 +39,7 @@ import type {
   ComponentInfo,
   EngineKind,
   EngineProgress,
+  PlayerStatus,
   Settings,
   ThemeMode,
 } from '../lib/types';
@@ -117,6 +118,51 @@ function Setting({ label, hint, children }: { label: string; hint?: string; chil
       </div>
       <div className={styles.control}>{children}</div>
     </div>
+  );
+}
+
+/** Whether the player's library is there to be asked where it moved files to. */
+function PlayerLine() {
+  const common = useCommonStyles();
+  // `failed`: the app could not say, which is not the same as the player being absent.
+  const [status, setStatus] = useState<PlayerStatus | 'failed' | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    api
+      .playerStatus()
+      .catch((): 'failed' => 'failed')
+      .then((found) => {
+        if (!disposed) {
+          setStatus(found);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  const text = (() => {
+    if (!status) {
+      return 'Looking…';
+    }
+    if (status === 'failed') {
+      return 'Could not look just now.';
+    }
+    if (!status.found) {
+      return 'Not found on this computer. A file moved out of the music folder by hand cannot be followed.';
+    }
+    if (status.tracks === null) {
+      return 'Found, but its library could not be read just now.';
+    }
+    return `Following the downloads it moves into its library (${status.tracks.toLocaleString()} tracks).`;
+  })();
+  return (
+    <Setting
+      label="MediaMonkey"
+      hint="When it moves a download out of the music folder, Ritsu asks its library where the file went, so the download stays in yours."
+    >
+      <Body1 className={common.muted}>{text}</Body1>
+    </Setting>
   );
 }
 
@@ -233,6 +279,7 @@ function LibrarySection() {
           onChange={(_, data) => void change({ saveAlbumArtFile: data.checked })}
         />
       </Setting>
+      <PlayerLine />
       <Setting
         label="Notifications"
         hint="A Windows notification when a download finishes or fails."

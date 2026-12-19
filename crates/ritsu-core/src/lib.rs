@@ -14,6 +14,7 @@ pub mod events;
 pub mod ids;
 pub mod ipc;
 pub mod library;
+pub mod mediamonkey;
 pub mod metadata;
 pub mod model;
 pub mod native_host;

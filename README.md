@@ -123,6 +123,12 @@ Downloads run one at a time, in order. Each shows its progress, speed and
 time left, and can be cancelled. What finished stays in the list, where it
 can be played, shown in its folder, or removed with or without its file.
 
+Finished downloads stay in the list wherever their files go. When MediaMonkey
+files them out of the music folder into its own library, Ritsu asks its
+library where each file went, so the download can still be played and shown
+in its folder, and the browser extension still knows the video is in your
+library. A file that was deleted says so instead.
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/queue-light.webp">
   <img alt="The Queue: one download in progress with a bar and a speed, three waiting behind it, and a list of finished downloads" src="docs/queue-dark.webp" width="1180">
@@ -151,6 +157,19 @@ cover. The tags are ID3v2.3, the version MediaMonkey writes itself, with the
 album artist filled in from the artist when an album has none of its own, so
 that the album shows as one album. MediaMonkey reads embedded covers on its
 own; it picks up changed files on its next library scan.
+
+Each file also records which video it was downloaded from, in a text frame of
+Ritsu's own (`RITSU_URL`). MediaMonkey keeps such frames in its library, and
+that is how Ritsu tells a download again after MediaMonkey has moved it and
+changed its tags. When a file leaves the music folder, Ritsu reads
+MediaMonkey's library (`%APPDATA%\MediaMonkey5\MM5.DB`, from a copy, without
+touching the original) to learn where it went. Downloads from before Ritsu
+recorded this are recognised by their title, with their artist or album, and
+their length. On its next start Ritsu records it in those still in the music
+folder, and MediaMonkey picks that up on its next scan, so that they are
+recognised exactly from then on. Settings → Music folder says whether
+MediaMonkey's library was found. Without it, nothing changes: a file that
+leaves the music folder is gone as far as Ritsu knows.
 
 Windows folder pictures and some players look for a file instead. Settings →
 Music folder → "Cover files" makes Ritsu also keep each album's cover as

@@ -575,8 +575,10 @@ impl Library {
         self.root.join(STAGING_DIR).join(job_id.to_string())
     }
 
-    /// Tags a finished download and moves it to its place in the layout.
-    /// Returns the file's path relative to the library folder.
+    /// Tags a finished download, records in it which video it came from, and
+    /// moves it to its place in the layout. Returns the file's path relative
+    /// to the library folder.
+    #[allow(clippy::too_many_arguments)]
     pub fn finalize(
         &self,
         job_id: i64,
@@ -585,10 +587,14 @@ impl Library {
         meta: &TrackMeta,
         template: &str,
         mark: &CoverMark,
+        source: &str,
     ) -> Result<String> {
         let meta = meta.for_disk();
         meta.validate()?;
         crate::tags::write(staged_file, &meta, cover, Some(mark))?;
+        // The file says which video it came from, so that Ritsu knows it
+        // again wherever a player takes it, whatever it does to its tags.
+        crate::tags::set_source(staged_file, source)?;
 
         let extension = staged_file
             .extension()
@@ -1641,6 +1647,8 @@ mod tests {
 
     #[test]
     fn finalize_tags_and_moves_into_place() {
+        const VIDEO: &str = "https://www.youtube.com/watch?v=abc";
+
         let dir = TempDir::new().unwrap();
         let library = Library::new(dir.path());
         let staging = library.staging_dir(7);
@@ -1655,10 +1663,36 @@ mod tests {
                 None,
                 &meta(),
                 DEFAULT_TEMPLATE,
-                &CoverMark::default()
+                &CoverMark::default(),
+                VIDEO
             )
             .is_err());
         assert!(staged.exists());
+
+        // A real one is tagged, filed where the layout says, and says which
+        // video it came from.
+        fs::write(&staged, sample_mp3()).unwrap();
+        let file = library
+            .finalize(
+                7,
+                &staged,
+                None,
+                &meta(),
+                DEFAULT_TEMPLATE,
+                &CoverMark::default(),
+                VIDEO,
+            )
+            .unwrap();
+        assert_eq!(file, "Artist/Album/01 - Song.mp3");
+        assert!(!staging.exists());
+        let filed = library.resolve(&file).unwrap();
+        assert_eq!(
+            crate::tags::read_source(&filed).unwrap().as_deref(),
+            Some(VIDEO)
+        );
+        let tags = crate::tags::read(&filed).unwrap();
+        assert_eq!(tags.meta.title, "Song");
+        assert_eq!(tags.meta.track_number, Some(1));
     }
 
     #[test]

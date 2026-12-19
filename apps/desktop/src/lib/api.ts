@@ -20,6 +20,7 @@ import type {
   CoverTarget,
   EngineStatus,
   LibraryTree,
+  PlayerStatus,
   RegistrationStatus,
   Rewritten,
   Settings,
@@ -63,6 +64,12 @@ export const api = {
   retryJob: (id: number) => invoke<Job>('retry_job', { id }),
   removeJob: (id: number, deleteFile: boolean) => invoke<void>('remove_job', { id, deleteFile }),
   clearHistory: () => invoke<number>('clear_history'),
+  /** Looks for the files of finished downloads where they are now; returns how many records changed. Each change arrives as a `jobs://updated` event. */
+  reconcileHistory: () => invoke<number>('reconcile_history'),
+  /** Plays the file of a finished download, wherever it is now: in the music folder, or where the player put it. */
+  openJobFile: (id: number) => invoke<void>('open_job_file', { id }),
+  /** Shows the file of a finished download in its folder, wherever it is now. */
+  showJobFile: (id: number) => invoke<void>('reveal_job_file', { id }),
 
   saveSettings: (settings: Settings) => invoke<Settings>('save_settings', { settings }),
   setThemeMode: (mode: ThemeMode) => invoke<void>('set_theme_mode', { mode }),
@@ -91,6 +98,8 @@ export const api = {
   openFile: (path: string) => invoke<void>('open_file', { path }),
   revealFile: (path: string) => invoke<void>('reveal_file', { path }),
   openLibraryFolder: () => invoke<void>('open_library_folder'),
+  /** Whether the player's library is there to be asked where files it moved went. */
+  playerStatus: () => invoke<PlayerStatus>('get_player_status'),
 
   registration: () => invoke<RegistrationStatus>('get_registration'),
   registerBrowser: () => invoke<RegistrationStatus>('register_browser'),

@@ -185,6 +185,23 @@ describe('fixtures decode on the TypeScript side', () => {
     const job = (fixture('native-responses.json') as Array<{ data?: unknown }>)[2]?.data;
     expect(nativeEventSchema.safeParse({ event: 'jobs', data: job }).success).toBe(true);
   });
+
+  it('a job says where its file is once it was looked for', () => {
+    const responses = fixture('native-responses.json') as Array<{ id: number; data?: unknown }>;
+    const jobs = (id: number) => (responses.find((response) => response.id === id)?.data as unknown[]).map((job) => jobSchema.parse(job));
+    const [followed, gone] = jobs(9);
+    expect(followed?.fileLocation).toBe('moved');
+    expect(followed?.movedTo).toBe(
+      'C:\\Users\\me\\Music\\Rick Astley\\Whenever You Need Somebody\\01 Rick Astley - Never Gonna Give You Up.mp3',
+    );
+    expect(gone?.fileLocation).toBe('missing');
+    expect(gone?.movedTo).toBeUndefined();
+    // A job that was not looked for says nothing about it, as from an app that does not look.
+    expect(jobs(3)[0]?.fileLocation).toBeUndefined();
+    expect(jobs(3)[0]?.movedTo).toBeUndefined();
+    // And there are only the three places there are.
+    expect(jobSchema.safeParse({ ...jobs(9)[0], fileLocation: 'elsewhere' }).success).toBe(false);
+  });
 });
 
 describe('track meta validation', () => {
