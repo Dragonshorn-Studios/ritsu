@@ -1,6 +1,7 @@
 //! Small helpers with no home of their own.
 
 use std::cmp::Ordering;
+use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use url::Url;
@@ -180,6 +181,31 @@ pub fn youtube_video_id(url: &Url) -> Option<String> {
     None
 }
 
+/// Whether `path` lies inside `folder`, allowing for Windows not caring
+/// whether letters are capitals.
+pub fn lies_inside(path: &Path, folder: &Path) -> bool {
+    fn text(part: Component<'_>) -> String {
+        part.as_os_str().to_string_lossy().into_owned()
+    }
+    let mut parts = path.components();
+    folder.components().next().is_some()
+        && folder.components().all(|part| {
+            parts
+                .next()
+                .is_some_and(|own| text(own).eq_ignore_ascii_case(&text(part)))
+        })
+}
+
+/// The one address of a video, whichever spelling of its link was pasted, so
+/// that the same video is known from each of them; the link itself when the
+/// video has no id.
+pub fn video_address(video_id: &str, url: &str) -> String {
+    if video_id.is_empty() {
+        return url.to_string();
+    }
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
 /// The playlist a link to a video names besides the video, at the address
 /// YouTube keeps for playlists. YouTube puts a `list` on most links to videos
 /// opened from a playlist, an album or an "up next" mix, so such a link is
@@ -302,6 +328,26 @@ mod tests {
         ] {
             assert_eq!(list(none), None, "{none}");
         }
+    }
+
+    #[test]
+    fn a_path_is_known_to_lie_in_a_folder_whatever_its_case() {
+        let home = Path::new("C:\\Users\\me\\Music\\Ritsu Downloads");
+        assert!(lies_inside(
+            Path::new("c:\\users\\me\\music\\ritsu downloads\\A\\01.mp3"),
+            home
+        ));
+        // A folder whose name merely starts the same, and another drive.
+        assert!(!lies_inside(
+            Path::new("C:\\Users\\me\\Music\\Ritsu Downloads Other\\A.mp3"),
+            home
+        ));
+        assert!(!lies_inside(
+            Path::new("D:\\Users\\me\\Music\\Ritsu Downloads\\A.mp3"),
+            home
+        ));
+        // Nothing can lie in no folder.
+        assert!(!lies_inside(home, Path::new("")));
     }
 
     #[test]

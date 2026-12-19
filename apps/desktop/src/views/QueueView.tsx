@@ -79,8 +79,11 @@ function JobRow({ job, onRemove }: { job: Job; onRemove: (job: Job) => void }) {
   const common = useCommonStyles();
   const { report } = useRitsu();
   const active = isActive(job.status);
-  const canOpen = job.status === 'done' && Boolean(job.filePath);
-  const filePath = job.filePath ?? '';
+  // A file that was looked for and not found cannot be played or shown; one
+  // that was not looked for is taken to be where it was filed.
+  const found = job.fileLocation !== 'missing';
+  const canOpen = job.status === 'done' && found && Boolean(job.filePath || job.movedTo);
+  const where = job.movedTo ?? job.filePath ?? '';
 
   const run = async (action: () => Promise<unknown>) => {
     try {
@@ -99,7 +102,9 @@ function JobRow({ job, onRemove }: { job: Job; onRemove: (job: Job) => void }) {
         <div className={styles.title} title={trackLabel(job.track.artist, job.track.title)}>
           {trackLabel(job.track.artist, job.track.title)}
         </div>
-        <div className={common.muted}>{describeJob(job)}</div>
+        <div className={common.muted} title={where}>
+          {describeJob(job)}
+        </div>
         {(job.status === 'downloading' || job.status === 'probing') && (
           <ProgressBar
             className={styles.progress}
@@ -117,7 +122,7 @@ function JobRow({ job, onRemove }: { job: Job; onRemove: (job: Job) => void }) {
                 size="small"
                 icon={<Play20Regular />}
                 aria-label="Play"
-                onClick={() => void run(() => api.openFile(filePath))}
+                onClick={() => void run(() => api.openJobFile(job.id))}
               />
             </Tooltip>
             <Tooltip content="Show in folder" relationship="label">
@@ -126,7 +131,7 @@ function JobRow({ job, onRemove }: { job: Job; onRemove: (job: Job) => void }) {
                 size="small"
                 icon={<FolderOpen20Regular />}
                 aria-label="Show in folder"
-                onClick={() => void run(() => api.revealFile(filePath))}
+                onClick={() => void run(() => api.showJobFile(job.id))}
               />
             </Tooltip>
           </>
@@ -170,13 +175,16 @@ function RemoveDialog({ job, onClose }: { job: Job | null; onClose: () => void }
   const common = useCommonStyles();
   const { report } = useRitsu();
   const [deleteFile, setDeleteFile] = useState(false);
+  // Only a file in the music folder is Ritsu's to delete: one a player has
+  // taken away is the player's now, and one that is gone needs no deleting.
+  const mayDelete = job?.status === 'done' && job.fileLocation !== 'moved' && job.fileLocation !== 'missing';
 
   const confirm = async () => {
     if (!job) {
       return;
     }
     try {
-      await api.removeJob(job.id, deleteFile && job.status === 'done');
+      await api.removeJob(job.id, deleteFile && mayDelete);
       setDeleteFile(false);
       onClose();
     } catch (error) {
@@ -198,7 +206,7 @@ function RemoveDialog({ job, onClose }: { job: Job | null; onClose: () => void }
           <DialogTitle>Remove this download from the list?</DialogTitle>
           <DialogContent className={common.column}>
             <Body1>{job ? trackLabel(job.track.artist, job.track.title) : ''}</Body1>
-            {job?.status === 'done' && (
+            {mayDelete && (
               <Checkbox
                 checked={deleteFile}
                 onChange={(_, data) => setDeleteFile(data.checked === true)}

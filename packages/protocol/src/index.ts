@@ -109,6 +109,22 @@ export const jobSchema = z.object({
   error: z.string().nullable(),
   /** Path of the finished file, relative to the library folder. */
   filePath: z.string().nullable(),
+  /**
+   * Where the file is now, when something other than Ritsu has moved it out
+   * of the music folder — a player filing it into its own library, as
+   * MediaMonkey does: an absolute path, as the player's library names it.
+   * `filePath` then says where it was filed at first. Left out while the file
+   * is in the music folder or nowhere to be found, and from an app that does
+   * not look for moved files.
+   */
+  movedTo: z.string().max(4000).optional(),
+  /**
+   * Which of the three places the finished file is in: the music folder,
+   * somewhere else (see `movedTo`), or nowhere Ritsu can find it. Set only on
+   * a job whose file was looked for; absent otherwise, and from an app that
+   * does not look.
+   */
+  fileLocation: z.enum(['folder', 'moved', 'missing']).optional(),
   source: jobSourceSchema,
   batchId: z.string().nullable(),
   batchTitle: z.string().nullable(),
@@ -227,7 +243,8 @@ export const nativeRequestSchema = z.discriminatedUnion('type', [
   /**
    * What became of each of these videos. Answered with jobs: for a video, the
    * one waiting or running for it, if any, and the newest download whose file
-   * is still in the music folder.
+   * is still to be found — in the music folder, or where a player has filed
+   * it since.
    */
   z.object({
     id: z.number().int().nonnegative(),

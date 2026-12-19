@@ -162,6 +162,7 @@ impl Worker {
             &track,
             &settings.layout_template,
             &mark,
+            &job.origin_url(),
         )?;
         job.file_path = Some(file_path);
         job.progress = 1.0;

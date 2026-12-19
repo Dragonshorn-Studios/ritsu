@@ -290,10 +290,12 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       setSystemDark(event.payload === 'dark');
     });
     // The accent color is re-read when the window comes back to the front,
-    // which is the earliest anyone could have changed it.
+    // which is the earliest anyone could have changed it; and so are the
+    // files of finished downloads, which a player may have moved meanwhile.
     const focusSubscription = appWindow.onFocusChanged((event) => {
       if (event.payload) {
         void refreshSnapshot();
+        void api.reconcileHistory().catch(report);
       }
     });
 

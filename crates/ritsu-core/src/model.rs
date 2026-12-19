@@ -223,6 +223,19 @@ impl JobSource {
     }
 }
 
+/// Where the file of a finished download is, as far as Ritsu could find out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileLocation {
+    /// In the music folder, where the job's `file_path` says.
+    Folder,
+    /// Somewhere else, where the job's `moved_to` says: a player has filed it
+    /// into its own library.
+    Moved,
+    /// Nowhere Ritsu can find it: deleted, or moved without leaving a word.
+    Missing,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
@@ -251,6 +264,17 @@ pub struct Job {
     pub error: Option<String>,
     /// Path of the finished file, relative to the library folder.
     pub file_path: Option<String>,
+    /// Where the file was last seen outside the music folder, as an absolute
+    /// path the player's library named. `None` while the file is in the music
+    /// folder, and once it is nowhere to be found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+    /// Which of the three places the file is in. Worked out by looking at the
+    /// disk and at the player's library, so it is set only on a job that was
+    /// looked for; left out of the others, and read as absent from an app
+    /// that does not look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_location: Option<FileLocation>,
     pub source: JobSource,
     pub batch_id: Option<String>,
     pub batch_title: Option<String>,
@@ -282,6 +306,8 @@ impl Job {
             eta_sec: None,
             error: None,
             file_path: None,
+            moved_to: None,
+            file_location: None,
             source,
             batch_id: None,
             batch_title: None,
@@ -310,6 +336,13 @@ impl Job {
         if status != JobStatus::Failed {
             self.error = None;
         }
+    }
+
+    /// The video a file downloaded for this job says it came from: the one
+    /// address YouTube keeps for its id, whatever spelling of the link was
+    /// pasted, so that the same video is recognised from any of them.
+    pub fn origin_url(&self) -> String {
+        crate::util::video_address(&self.video_id, &self.url)
     }
 
     /// Brings the cover hint in line with what was confirmed about the
@@ -797,6 +830,51 @@ mod tests {
             .unwrap()
             .get("coverMark")
             .is_none());
+    }
+
+    #[test]
+    fn a_job_names_one_address_for_the_video_its_file_came_from() {
+        let mut job = Job::new("https://youtu.be/abc?t=3", JobSource::Extension);
+        // No id to go by: the link as it was pasted.
+        assert_eq!(job.origin_url(), "https://youtu.be/abc?t=3");
+        job.video_id = "abc".into();
+        assert_eq!(job.origin_url(), "https://www.youtube.com/watch?v=abc");
+    }
+
+    #[test]
+    fn where_the_file_is_is_said_only_once_it_was_looked_for() {
+        let mut job = Job::new("https://youtu.be/abc", JobSource::Extension);
+        job.file_path = Some("A/01.mp3".into());
+        // Not looked for: nothing is said, as from an app that never looked.
+        let json = serde_json::to_value(&job).unwrap();
+        assert!(json.get("fileLocation").is_none());
+        assert!(json.get("movedTo").is_none());
+
+        job.moved_to = Some("C:\\Music\\A\\01.mp3".into());
+        job.file_location = Some(FileLocation::Moved);
+        let json = serde_json::to_value(&job).unwrap();
+        assert_eq!(json["fileLocation"], "moved");
+        assert_eq!(json["movedTo"], "C:\\Music\\A\\01.mp3");
+        // And read back, it says the same.
+        let back = serde_json::from_value::<Job>(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(back).unwrap(), json);
+    }
+
+    #[test]
+    fn a_job_says_where_its_file_was_found() {
+        let raw = fixture("native-responses.json");
+        let followed: Job = serde_json::from_value(raw[8]["data"][0].clone()).unwrap();
+        assert_eq!(followed.file_location, Some(FileLocation::Moved));
+        assert_eq!(
+            followed.moved_to.as_deref(),
+            Some("C:\\Users\\me\\Music\\Rick Astley\\Whenever You Need Somebody\\01 Rick Astley - Never Gonna Give You Up.mp3")
+        );
+        assert_eq!(serde_json::to_value(&followed).unwrap(), raw[8]["data"][0]);
+
+        let gone: Job = serde_json::from_value(raw[8]["data"][1].clone()).unwrap();
+        assert_eq!(gone.file_location, Some(FileLocation::Missing));
+        assert!(gone.moved_to.is_none());
+        assert_eq!(serde_json::to_value(&gone).unwrap(), raw[8]["data"][1]);
     }
 
     #[test]

@@ -128,7 +128,14 @@ export function describeJob(job: Job): string {
     case 'tagging':
       return 'Adding tags and cover art';
     case 'done':
-      return job.filePath ?? 'Finished';
+      // A file that was looked for and found elsewhere, or not at all, says
+      // so; any other still names where it was filed.
+      if (job.fileLocation === 'missing') {
+        return 'The file is not in the music folder any more';
+      }
+      return job.fileLocation === 'moved'
+        ? `In your library at ${tailOf(job.movedTo)}`
+        : (job.filePath ?? 'Finished');
     case 'failed':
       return job.error ?? 'Failed';
     case 'cancelled':
@@ -136,6 +143,23 @@ export function describeJob(job: Job): string {
     default:
       return '';
   }
+}
+
+/**
+ * The end of a path a player named — its file, and the folder it is in —
+ * which is what tells one moved file from another where a whole path would
+ * not fit. The path itself when it has no folders.
+ */
+export function tailOf(path: string | null | undefined): string {
+  if (!path) {
+    return '';
+  }
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  if (parts.length < 2) {
+    return path;
+  }
+  const separator = path.includes('\\') ? '\\' : '/';
+  return parts.slice(-2).join(separator);
 }
 
 /** "Artist – Title", the way the interface names a track. */

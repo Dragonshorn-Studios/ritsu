@@ -110,6 +110,14 @@ export interface Snapshot {
   activeJobs: number;
 }
 
+/** Whether a player's library is there to be asked where files it moved went. */
+export interface PlayerStatus {
+  /** Whether the player is on this machine, its library where it is kept. */
+  found: boolean;
+  /** How many tracks the library holds, when it could be read. */
+  tracks: number | null;
+}
+
 // -- Library -----------------------------------------------------------------
 
 export interface TrackRef {

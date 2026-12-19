@@ -14,7 +14,7 @@ use ritsu_core::model::{
     EnqueueItem, Job, JobSource, OriginalArtistCandidate, PlaylistEntry, ProbeResult, TrackMeta,
 };
 use ritsu_core::registration::RegistrationStatus;
-use ritsu_core::service::{AlbumEdit, Service, Snapshot};
+use ritsu_core::service::{AlbumEdit, PlayerStatus, Service, Snapshot};
 use ritsu_core::tags::CoverMark;
 use tauri::{Theme, WebviewWindow};
 
@@ -116,6 +116,32 @@ pub async fn remove_job(id: i64, delete_file: bool, service: Core<'_>) -> Result
 #[tauri::command]
 pub async fn clear_history(service: Core<'_>) -> Result<usize> {
     blocking(service.inner(), |service| service.clear_history()).await
+}
+
+/// Looks for the files of finished downloads where they are now, the way a
+/// player that files them into its library leaves them. Each record that
+/// changed, and each file that is gone, arrives as a `jobs://updated` event.
+#[tauri::command]
+pub async fn reconcile_history(service: Core<'_>) -> Result<usize> {
+    blocking(service.inner(), |service| service.reconcile_history()).await
+}
+
+/// Plays the file of a finished download, wherever it is now: in the music
+/// folder, or where the player put it.
+#[tauri::command]
+pub async fn open_job_file(id: i64, service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), move |service| service.open_job_file(id)).await
+}
+
+#[tauri::command]
+pub async fn reveal_job_file(id: i64, service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), move |service| service.reveal_job_file(id)).await
+}
+
+/// Whether the player's library is there to be asked where files went.
+#[tauri::command]
+pub async fn get_player_status(service: Core<'_>) -> Result<PlayerStatus> {
+    blocking(service.inner(), |service| Ok(service.player_status())).await
 }
 
 #[tauri::command]

@@ -1,17 +1,23 @@
 //! Reading and writing tags and cover art, through `lofty`.
 //!
 //! Ritsu is the only thing that writes tags into the library, so a file's
-//! tags and its place in the folder layout never disagree.
+//! tags and its place in the folder layout never disagree. A player may move
+//! the file all the same, which is why each says which video it came from
+//! ([`SOURCE_FRAME`]).
 
-use std::path::Path;
+use std::fs;
+use std::io::{Cursor, ErrorKind, Read};
+use std::path::{Path, PathBuf};
 
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::id3::v2::{ExtendedTextFrame, Frame, Id3v2Tag};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::Accessor;
 use lofty::probe::Probe;
 use lofty::tag::items::Timestamp;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
+use lofty::TextEncoding;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -21,6 +27,13 @@ use crate::util::collapse_ws;
 /// ID3v2's predefined genre for a cover, which players that know the keyword
 /// show as "Cover". `lofty` turns it into that word when it reads a tag.
 const COVER_GENRE: &str = "CR";
+
+/// The name of the frame in which a file says which video it was downloaded
+/// from: a text frame of Ritsu's own (`TXXX`). MediaMonkey keeps such frames
+/// in its library, so a file stays known once the player has moved it and
+/// changed its tags. The frame ID3v2 names for a track's webpage, `WOAS`, is
+/// left out of the library.
+pub(crate) const SOURCE_FRAME: &str = "RITSU_URL";
 
 /// The longest original artist a mark may name, as for a tag's text.
 const MAX_ORIGINAL_ARTIST: usize = 500;
@@ -86,15 +99,37 @@ pub struct TrackTags {
 
 fn open(path: &Path, with_properties: bool) -> Result<lofty::file::TaggedFile> {
     Probe::open(path)
-        .map_err(|error| Error::internal(format!("Could not open {}: {error}", path.display())))?
+        .map_err(|error| could_not("open", path, &error))?
         .options(ParseOptions::new().read_properties(with_properties))
         .read()
-        .map_err(|error| {
-            Error::internal(format!(
-                "Could not read tags from {}: {error}",
-                path.display()
-            ))
-        })
+        .map_err(|error| could_not("read tags from", path, &error))
+}
+
+/// Why a file's tags could not be reached, in words. A file another program
+/// is holding, as a player holds one that is playing, is "unavailable" rather
+/// than broken: it lets go in time.
+fn could_not(what: &str, path: &Path, error: &(impl std::error::Error + 'static)) -> Error {
+    if held_elsewhere(error) {
+        return in_use(path);
+    }
+    Error::internal(format!("Could not {what} {}: {error}", path.display()))
+}
+
+fn in_use(path: &Path) -> Error {
+    Error::unavailable(format!("{} is in use by another program.", path.display()))
+}
+
+/// Whether an error comes from another program holding the file without
+/// leaving room to write to it.
+fn held_elsewhere(error: &(impl std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error as &dyn std::error::Error);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return matches!(io.raw_os_error(), Some(32) | Some(33));
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// The ID3v2 tag when there is one, otherwise whatever the file has.
@@ -106,6 +141,56 @@ fn pick_tag(file: &lofty::file::TaggedFile) -> Option<&Tag> {
 
 fn text_of(value: Option<std::borrow::Cow<'_, str>>) -> String {
     value.map(|v| v.trim().to_string()).unwrap_or_default()
+}
+
+/// The ID3v2 tag of a file with every frame it has; `None` when it has none.
+///
+/// The tag library's common tag holds only what it has a name for and keeps
+/// the rest aside, frame by frame. A frame of Ritsu's own is among those, so
+/// it is only to be found by going back to the frames.
+fn frames_of(file: &lofty::file::TaggedFile) -> Option<Id3v2Tag> {
+    file.tag(TagType::Id3v2).cloned().map(Id3v2Tag::from)
+}
+
+/// Which video the file says it was downloaded from.
+fn source_in(file: &lofty::file::TaggedFile) -> Option<String> {
+    let frames = frames_of(file)?;
+    let source = frames.get_user_text(SOURCE_FRAME)?.trim();
+    (!source.is_empty()).then(|| source.to_string())
+}
+
+/// The tag with the video the file came from said in it. Only ID3v2 has the
+/// frame, so in any other format it goes unsaid.
+fn saying_source(tag: Tag, source: &str) -> Tag {
+    if tag.tag_type() != TagType::Id3v2 {
+        return tag;
+    }
+    let mut frames = Id3v2Tag::from(tag);
+    frames.insert(source_frame(source));
+    frames.into()
+}
+
+/// The ID3v2 frames with the video the file came from said in them.
+fn saying_source_in(frames: Id3v2Tag, source: &str) -> Id3v2Tag {
+    let mut frames = frames;
+    frames.insert(source_frame(source));
+    frames
+}
+
+/// The frame that says which video a file came from. A video's address is
+/// plain ASCII, for which Latin-1 is the encoding every reader of ID3v2
+/// takes, MediaMonkey among them; anything wider needs UTF-16.
+fn source_frame(url: &str) -> Frame<'static> {
+    let encoding = if url.is_ascii() {
+        TextEncoding::Latin1
+    } else {
+        TextEncoding::UTF16
+    };
+    Frame::UserText(ExtendedTextFrame::new(
+        encoding,
+        SOURCE_FRAME,
+        url.to_string(),
+    ))
 }
 
 /// Whether a genre value is the cover keyword. `lofty` reads ID3's `CR` back
@@ -265,11 +350,13 @@ pub fn write(
     })?;
     let mut file = open(path, false)?;
     // A fresh tag is written, which drops whatever Ritsu does not map (other
-    // taggers' frames), so the mark has to be carried over by hand.
+    // taggers' frames), so the mark and the video the file came from have to
+    // be carried over by hand.
     let kept_mark = match mark {
         Some(mark) => mark.clone(),
         None => pick_tag(&file).map(cover_mark_of).unwrap_or_default(),
     };
+    let kept_source = source_in(&file);
 
     let mut tag = Tag::new(tag_type);
     tag.set_title(meta.title.clone());
@@ -301,6 +388,10 @@ pub fn write(
         });
     }
     apply_mark(&mut tag, &kept_mark);
+    let mut tag = match &kept_source {
+        Some(source) => saying_source(tag, source),
+        None => tag,
+    };
 
     let picture = match cover {
         Some(bytes) if !bytes.is_empty() => Some(
@@ -318,6 +409,154 @@ pub fn write(
     file.insert_tag(tag);
     file.save_to_path(path, write_options())
         .map_err(|e| Error::internal(format!("Could not write tags to {}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// The video a file says it was downloaded from, when it says.
+///
+/// It is said in a text frame of Ritsu's own ([`SOURCE_FRAME`]), which
+/// MediaMonkey keeps in its library. That frame is what a file Ritsu
+/// downloaded has left to be known by once a player has moved it and changed
+/// its tags.
+pub fn read_source(path: &Path) -> Result<Option<String>> {
+    Ok(source_in(&open(path, false)?))
+}
+
+/// Records in a file which video it was downloaded from, leaving every other
+/// tag as it is, and the file never half changed.
+///
+/// The frame goes into the room the tag keeps, so that the tag stays as long
+/// as it was: the tag library then writes it in one piece where the old one
+/// was. Left to itself it would make the file longer and move everything
+/// after the tag, a piece at a time, which a start cut short would leave
+/// between two pieces. A tag with no such room is changed in a copy of the
+/// file, which then takes the file's place.
+pub fn set_source(path: &Path, url: &str) -> Result<()> {
+    // The frame belongs to ID3v2, which only an MP3 of the files Ritsu tags
+    // has; and every download is an MP3.
+    if tag_type_for(path) != Some(TagType::Id3v2) {
+        return Err(Error::invalid_request(format!(
+            "{} is not an MP3, the only kind of file that can say where it came from.",
+            path.display()
+        )));
+    }
+    let mut file = open(path, false)?;
+    // It goes with the file's other frames; a file without any gets some.
+    let tag = saying_source_in(frames_of(&file).unwrap_or_default(), url).into();
+    file.insert_tag(tag);
+    // With no tag yet there is nothing in the file that was put there to be kept.
+    let options = match tag_room(path)? {
+        Some(room) => options_kept(&file, path, room)?,
+        None => Some(write_options()),
+    };
+    let Some(options) = options else {
+        // Too much to say for the room the tag had.
+        return replaced(&file, path);
+    };
+    file.save_to_path(path, options).map_err(|error| {
+        if held_elsewhere(&error) {
+            return in_use(path);
+        }
+        Error::internal(format!(
+            "Could not record where {} was downloaded from: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// How much of what follows the tag goes into measuring it: enough for the
+/// tag library to tell what kind of file it has.
+const SCRATCH_AUDIO: usize = 64 * 1024;
+
+/// How many bytes the ID3v2 tag at the start of the file takes, with its
+/// header and its footer if it has one; `None` when there is no such tag.
+fn tag_room(path: &Path) -> Result<Option<usize>> {
+    let mut header = [0u8; 10];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+    match read {
+        Ok(()) if header.starts_with(b"ID3") => Ok(Some(
+            10 + synchsafe(&header[6..10]) + if header[5] & 0x10 != 0 { 10 } else { 0 },
+        )),
+        Ok(()) => Ok(None),
+        // Shorter than a tag's header: there is no tag.
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(could_not("read the start of", path, &error)),
+    }
+}
+
+/// Write options under which the tag as it stands in `file` is exactly as
+/// long as the ID3v2 tag that was in the file at `path` was, `room` bytes;
+/// `None` when it would not fit.
+///
+/// How long the tag library makes a tag can only be seen by having it write
+/// one, so it writes this one to the start of the file as it lies in memory.
+fn options_kept(
+    file: &lofty::file::TaggedFile,
+    path: &Path,
+    room: usize,
+) -> Result<Option<WriteOptions>> {
+    let mut scratch = Vec::new();
+    fs::File::open(path)
+        .and_then(|mut file| {
+            (&mut file)
+                .take((room + SCRATCH_AUDIO) as u64)
+                .read_to_end(&mut scratch)
+        })
+        .map_err(|error| could_not("read", path, &error))?;
+    let mut scratch = Cursor::new(scratch);
+    file.save_to(&mut scratch, write_options())
+        .map_err(|error| could_not("write the tags of", path, &error))?;
+    Ok(kept_options(&scratch.into_inner(), room))
+}
+
+fn kept_options(written: &[u8], room: usize) -> Option<WriteOptions> {
+    let header = written.get(..10)?;
+    if !header.starts_with(b"ID3") {
+        return None;
+    }
+    let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+    // What the tag says, without the padding written beside it by default.
+    let said = (10 + synchsafe(&header[6..10]) + footer)
+        .checked_sub(WriteOptions::DEFAULT_PREFERRED_PADDING as usize)?;
+    let padding = u32::try_from(room.checked_sub(said)?).ok()?;
+    (padding > 0).then(|| write_options().preferred_padding(padding))
+}
+
+fn synchsafe(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .fold(0, |size, byte| (size << 7) | usize::from(byte & 0x7F))
+}
+
+/// Writes the tags as they stand in `file` into the file at `path` by way of
+/// a copy, which then takes its place all at once: written in place, the tag
+/// library would move what follows the tag a piece at a time, and a start
+/// cut short would leave the file between two pieces.
+fn replaced(file: &lofty::file::TaggedFile, path: &Path) -> Result<()> {
+    let mut whole = Cursor::new(fs::read(path).map_err(|error| could_not("read", path, &error))?);
+    file.save_to(&mut whole, write_options())
+        .map_err(|error| could_not("write the tags of", path, &error))?;
+    let mut copy = path.as_os_str().to_owned();
+    copy.push(".ritsu-tmp");
+    let copy = PathBuf::from(copy);
+    // What a start that did not get to the end left behind.
+    let _ = fs::remove_file(&copy);
+    let put = fs::write(&copy, whole.into_inner()).and_then(|()| fs::rename(&copy, path));
+    if let Err(error) = put {
+        let _ = fs::remove_file(&copy);
+        return Err(
+            // A file another program has open cannot be replaced: Windows says "denied" rather than "shared".
+            if held_elsewhere(&error) || error.raw_os_error() == Some(5) {
+                in_use(path)
+            } else {
+                Error::internal(format!(
+                    "Could not put the changed copy of {} in its place: {error}",
+                    path.display()
+                ))
+            },
+        );
+    }
     Ok(())
 }
 
@@ -556,6 +795,201 @@ mod tests {
         assert_eq!(tag_type_for(Path::new("a.m4a")), Some(TagType::Mp4Ilst));
         assert_eq!(tag_type_for(Path::new("a.wav")), None);
         assert!(write(Path::new("a.wav"), &meta(), None, None).is_err());
+    }
+
+    const VIDEO: &str = "https://www.youtube.com/watch?v=abc";
+
+    #[test]
+    fn a_file_says_which_video_it_came_from() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), Some(&[0xFF, 0xD8, 6]), None).unwrap();
+        assert_eq!(read_source(&path).unwrap(), None);
+
+        // Recording it leaves the rest of the tags alone.
+        set_source(&path, VIDEO).unwrap();
+        assert_eq!(read_source(&path).unwrap().as_deref(), Some(VIDEO));
+        assert_eq!(read(&path).unwrap().meta, meta());
+        assert_eq!(read_cover(&path).unwrap().unwrap().1, vec![0xFF, 0xD8, 6]);
+        assert_eq!(id3_version(&path), 3);
+        // Said in a text frame of Ritsu's own, which MediaMonkey keeps, with
+        // its name in Latin-1: the encoding the player reads such frames in.
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.windows(4).any(|window| window == b"TXXX"));
+        assert!(
+            bytes
+                .windows(SOURCE_FRAME.len())
+                .any(|window| window == SOURCE_FRAME.as_bytes()),
+            "the frame should be named as Ritsu names it"
+        );
+
+        // An address with more than ASCII in it is said too, in UTF-16.
+        let wide = "https://例え.jp/watch?v=abc";
+        set_source(&path, wide).unwrap();
+        assert_eq!(read_source(&path).unwrap().as_deref(), Some(wide));
+
+        // A file without any tags gets some to say it in.
+        let bare = dir.path().join("bare.mp3");
+        sample(&bare);
+        set_source(&bare, VIDEO).unwrap();
+        assert_eq!(read_source(&bare).unwrap().as_deref(), Some(VIDEO));
+        assert_eq!(read(&bare).unwrap().meta.title, "");
+    }
+
+    #[test]
+    fn saying_it_again_replaces_what_was_said() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        set_source(&path, VIDEO).unwrap();
+
+        set_source(&path, "https://www.youtube.com/watch?v=next").unwrap();
+        assert_eq!(
+            read_source(&path).unwrap().as_deref(),
+            Some("https://www.youtube.com/watch?v=next")
+        );
+    }
+
+    #[test]
+    fn saying_it_keeps_the_frames_of_other_taggers() {
+        use lofty::id3::v2::Id3v2Tag;
+        use lofty::prelude::TagExt;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        let mut other = Id3v2Tag::new();
+        other.insert_user_text("SOME_TAGGER".to_string(), "keep me".to_string());
+        other.save_to_path(&path, write_options()).unwrap();
+
+        set_source(&path, VIDEO).unwrap();
+        let frames = open(&path, false).unwrap();
+        let kept = frames_of(&frames).unwrap();
+        assert_eq!(kept.get_user_text("SOME_TAGGER"), Some("keep me"));
+        assert_eq!(kept.get_user_text(SOURCE_FRAME), Some(VIDEO));
+    }
+
+    /// Where the file's ID3v2 tag ends, and how long the file is.
+    fn tag_end_and_length(path: &Path) -> (usize, usize) {
+        let bytes = std::fs::read(path).unwrap();
+        let size = synchsafe(&bytes[6..10]);
+        (10 + size, bytes.len())
+    }
+
+    #[test]
+    fn saying_it_takes_the_room_the_tag_kept_and_moves_nothing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), Some(&[0xFF, 0xD8, 6]), None).unwrap();
+        let (end, length) = tag_end_and_length(&path);
+        let before = std::fs::read(&path).unwrap();
+
+        set_source(&path, VIDEO).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(tag_end_and_length(&path), (end, length));
+        assert_eq!(
+            after[end..],
+            before[end..],
+            "nothing after the tag should have moved"
+        );
+        assert_eq!(read_source(&path).unwrap().as_deref(), Some(VIDEO));
+        assert_eq!(read(&path).unwrap().meta, meta());
+        assert_eq!(read_cover(&path).unwrap().unwrap().1, vec![0xFF, 0xD8, 6]);
+    }
+
+    /// Rewrites the file's tag with one byte of room to spare, as another
+    /// tagger might leave it.
+    fn cramped(path: &Path) {
+        let mut options = WriteOptions::new();
+        options.use_id3v23(true);
+        let options = options.preferred_padding(1);
+        open(path, false)
+            .unwrap()
+            .save_to_path(path, options)
+            .unwrap();
+    }
+
+    #[test]
+    fn saying_it_in_a_tag_with_no_room_changes_a_copy_and_puts_it_in_place() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), None, None).unwrap();
+        cramped(&path);
+
+        set_source(&path, VIDEO).unwrap();
+        assert_eq!(read_source(&path).unwrap().as_deref(), Some(VIDEO));
+        assert_eq!(read(&path).unwrap().meta, meta());
+        // Nothing is left beside it.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_use_says_so() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), None, None).unwrap();
+
+        // Playing in a player, which leaves no way even to read it.
+        let playing = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let error = set_source(&path, VIDEO).unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::Unavailable);
+        drop(playing);
+        set_source(&path, VIDEO).unwrap();
+
+        // A tag with no room, in a file another program is reading: its
+        // changed copy cannot take its place, and is not left beside it.
+        let other = dir.path().join("other.mp3");
+        sample(&other);
+        write(&other, &meta(), None, None).unwrap();
+        cramped(&other);
+        let reading = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&other)
+            .unwrap();
+        let error = set_source(&other, VIDEO).unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::Unavailable);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        drop(reading);
+        set_source(&other, VIDEO).unwrap();
+        assert_eq!(read_source(&other).unwrap().as_deref(), Some(VIDEO));
+    }
+
+    #[test]
+    fn retagging_keeps_the_video_a_file_came_from() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), None, None).unwrap();
+        set_source(&path, VIDEO).unwrap();
+
+        // Editing the tags, marking a cover and changing the cover all leave it said.
+        let renamed = TrackMeta {
+            title: "New Title".into(),
+            ..meta()
+        };
+        write(&path, &renamed, Some(&[0xFF, 0xD8, 2]), None).unwrap();
+        assert_eq!(read_source(&path).unwrap().as_deref(), Some(VIDEO));
+        mark_cover(&path, &mark("The Beatles")).unwrap();
+        set_cover(&path, None).unwrap();
+        assert_eq!(read_source(&path).unwrap().as_deref(), Some(VIDEO));
+
+        // A file that never said it still does not.
+        let other = dir.path().join("other.mp3");
+        sample(&other);
+        write(&other, &meta(), None, None).unwrap();
+        assert_eq!(read_source(&other).unwrap(), None);
     }
 
     fn mark(original_artist: &str) -> CoverMark {
