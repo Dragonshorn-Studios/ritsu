@@ -14,7 +14,7 @@ import {
 import {
   coverCredited,
   coverTicked,
-  sameArtist,
+  isAmongArtists,
   type CoverMark,
   type OriginalArtistCandidate,
 } from '@ritsu/protocol';
@@ -80,9 +80,9 @@ export function CoverFields({ title, artist, cover, onChange, disabled = false }
     setFinding(true);
     setFailure(null);
     try {
-      // Whoever made this recording is not the original artist.
+      // Whoever made this recording is not the original artist, whoever of several it is.
       const found = (await api.findOriginalArtists(title)).filter(
-        (candidate) => !sameArtist(candidate.artist, artist),
+        (candidate) => !isAmongArtists(candidate.artist, artist),
       );
       setCandidates(found);
       if (found.length === 0) {

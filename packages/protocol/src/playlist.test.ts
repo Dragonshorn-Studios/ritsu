@@ -105,6 +105,13 @@ describe('incompleteTrack', () => {
     expect(incompleteTrack([fine, nameless])).toBe(nameless);
     expect(incompleteTrack([fine])).toBeNull();
   });
+
+  it('takes several artists for an artist, and separators alone for none', () => {
+    const both = entry('First', 'A', 'A; B');
+    expect(incompleteTrack([both])).toBeNull();
+    const separators = entry('Third', 'C', ' ; ');
+    expect(incompleteTrack([both, separators])).toBe(separators);
+  });
 });
 
 describe('countOf', () => {

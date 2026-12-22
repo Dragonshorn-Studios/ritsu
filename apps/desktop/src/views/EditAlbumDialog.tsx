@@ -155,7 +155,7 @@ export function EditAlbumDialog({ album, isPlaceholder, onClose, onSaved }: Edit
               <Field
                 className={styles.wide}
                 label="Album artist"
-                hint="Players group an album by this. Leave it empty to use each track's artist."
+                hint="Players group an album by this. Leave it empty to use each track's artist. Several artists: separate them with ;."
               >
                 <Input value={artist} disabled={busy} onChange={(_, data) => setArtist(data.value)} />
               </Field>

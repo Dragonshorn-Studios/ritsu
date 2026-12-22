@@ -5,6 +5,7 @@
  * name makes.
  */
 import { sanitizeComponent } from './layout';
+import { splitArtists } from '@ritsu/protocol';
 import type { LibraryTree, TrackRef } from './types';
 
 /** How much two names have in common: the same, or merely alike. */
@@ -109,7 +110,19 @@ export function findInLibrary(
     const there = new Set(tracks.map((track) => foldName(track.title)));
     return new Set(wanted.filter(([, key]) => there.has(key)).map(([title]) => title));
   };
-  const artistKey = keyOf(albumArtist);
+  // A download with several album artists, "A; B", is like a library artist
+  // that is like any of them.
+  const artistKeys = splitArtists(albumArtist).map(keyOf);
+  const artistLikeOf = (name: string): Likeness | null => {
+    let best: Likeness | null = null;
+    for (const key of artistKeys) {
+      const like = key ? likeness(key, name) : null;
+      if (like && (best === null || LEVEL[like] < LEVEL[best])) {
+        best = like;
+      }
+    }
+    return best;
+  };
   const albumKey = keyOf(album);
 
   const found: LibraryFound = { album: null, artist: null, held: new Set() };
@@ -119,7 +132,7 @@ export function findInLibrary(
   let artistRank = Infinity;
   let artistHeld = new Set<string>();
   for (const artist of library?.artists ?? []) {
-    const artistLike = artistKey ? likeness(artistKey, artist.name) : null;
+    const artistLike = artistLikeOf(artist.name);
     for (const node of artist.albums) {
       const like = albumKey ? likeness(albumKey, node.name) : null;
       if (!like) {

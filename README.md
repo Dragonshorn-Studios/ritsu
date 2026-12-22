@@ -43,6 +43,8 @@ artist, album and title, writes the tags with the cover, and files it as
 
 - **Tags are checked before anything is downloaded**, and can be changed
   afterwards for a track or for a whole album.
+- **Several artists**, as the song was made: `;` between them in any artist
+  field, and each is written to the file as an artist of its own.
 - **A library that browses by artist and album**, with covers, ready for
   Windows Explorer and players such as MediaMonkey.
 - **Playlists.** Queue a whole playlist; each video is tagged from its own
@@ -113,9 +115,15 @@ Titles lose their decorations, such as "(Official Video)", "[Cover]",
 "「Cover」" or "[4K Remaster]". A version that names a different recording
 stays: "(Live at Wembley)", "(Acoustic)", "(Karaoke)".
 
+Whoever a title features joins the artists: "Alohaii - Here We Go (feat.
+kyOresu)" is tagged with the artists `Alohaii; kyOresu` and the title `Here
+We Go`. In the same way, several artists go into one field separated by `;`,
+as MediaMonkey has them: type `Linkin Park; Jay-Z`, and the file says both.
+
 Finished files land in the music folder according to the layout in Settings,
 by default `{album_artist}/{album}/{track} - {title}`. Tracks without an
-album go straight under the artist.
+album go straight under the artist, and a field with several artists files
+under the first of them.
 
 ### The queue
 
@@ -153,10 +161,15 @@ In the Library, opening an album shows its cover with buttons under it:
   all of its tracks, and moves them to where the folder layout puts them now.
 
 Whatever the image comes in as, it is embedded in each file as a JPEG front
-cover. The tags are ID3v2.3, the version MediaMonkey writes itself, with the
-album artist filled in from the artist when an album has none of its own, so
-that the album shows as one album. MediaMonkey reads embedded covers on its
-own; it picks up changed files on its next library scan.
+cover. The tags are ID3v2.3, which media players read most reliably and so
+does Windows itself, with the album artist filled in from the artists when an
+album has none of its own, so that the album shows as one album. One file is
+the exception: one that names several artists gets an ID3v2.4 tag, because
+ID3v2.3 has no way to say that a field holds several values and ID3v2.4 has,
+the names in one frame. MediaMonkey reads that as the track's artists, lists
+the track under each of them and shows them as `Linkin Park; Jay-Z`.
+MediaMonkey reads embedded covers on its own; it picks up changed files on
+its next library scan.
 
 Each file also records which video it was downloaded from, in a text frame of
 Ritsu's own (`RITSU_URL`). MediaMonkey keeps such frames in its library, and

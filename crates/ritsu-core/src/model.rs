@@ -12,6 +12,38 @@ use crate::util::{collapse_ws, now_secs};
 
 const MAX_TEXT: usize = 500;
 
+/// What separates several artists in the text of a field, as it does in
+/// MediaMonkey: "Linkin Park; Jay-Z" names two artists. Nothing else separates
+/// them, so "Earth, Wind & Fire" and "AC/DC" are one name each.
+const LIST_SEPARATOR: char = ';';
+const LIST_JOINED: &str = "; ";
+
+/// The names a field lists: trimmed, and without the empty ones.
+pub fn split_values(text: &str) -> Vec<String> {
+    text.split(LIST_SEPARATOR)
+        .map(collapse_ws)
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+/// Several names as the text of a field, in order and without the empty ones.
+pub fn join_values<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> String {
+    values
+        .into_iter()
+        .map(|value| collapse_ws(value.as_ref()))
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(LIST_JOINED)
+}
+
+/// The first of the names a field lists, which is the one that names a folder.
+pub fn first_value(text: &str) -> &str {
+    text.split(LIST_SEPARATOR)
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or("")
+}
+
 // ---------------------------------------------------------------------------
 // Tracks
 // ---------------------------------------------------------------------------
@@ -50,13 +82,14 @@ impl TrackMeta {
     }
 
     /// Trims and tidies every field. Empty optional fields become empty
-    /// strings rather than stray whitespace.
+    /// strings rather than stray whitespace, and the artists of a field that
+    /// lists several come out as "one; two", however they were spaced.
     pub fn normalized(&self) -> Self {
         Self {
             title: collapse_ws(&self.title),
-            artist: collapse_ws(&self.artist),
+            artist: join_values(split_values(&self.artist)),
             album: collapse_ws(&self.album),
-            album_artist: collapse_ws(&self.album_artist),
+            album_artist: join_values(split_values(&self.album_artist)),
             track_number: self.track_number,
             year: self.year,
             genre: collapse_ws(&self.genre),
@@ -80,7 +113,7 @@ impl TrackMeta {
         if self.title.trim().is_empty() {
             return Err(Error::invalid_request("The track needs a title."));
         }
-        if self.artist.trim().is_empty() {
+        if split_values(&self.artist).is_empty() {
             return Err(Error::invalid_request("The track needs an artist."));
         }
         for (name, value) in [
@@ -901,5 +934,44 @@ mod tests {
         assert!(meta.validate().is_err());
         meta.title = "Song".into();
         assert!(meta.validate().is_ok());
+    }
+
+    #[test]
+    fn a_field_lists_its_names_between_semicolons() {
+        assert_eq!(split_values("Linkin Park; Jay-Z"), ["Linkin Park", "Jay-Z"]);
+        // Anything else is part of a name.
+        assert_eq!(split_values("Earth, Wind & Fire"), ["Earth, Wind & Fire"]);
+        assert_eq!(split_values("AC/DC"), ["AC/DC"]);
+        assert_eq!(split_values(" Simon   & Garfunkel "), ["Simon & Garfunkel"]);
+        // Separators that name nothing are dropped.
+        assert_eq!(split_values(" ;A;; B; "), ["A", "B"]);
+        assert!(split_values(";").is_empty());
+
+        assert_eq!(join_values(["A", " B ", "", "C"]), "A; B; C");
+        assert_eq!(join_values(split_values("A;B")), "A; B");
+
+        assert_eq!(first_value("A; B"), "A");
+        assert_eq!(first_value(" ; A ; B"), "A");
+        assert_eq!(first_value("Earth, Wind & Fire"), "Earth, Wind & Fire");
+        assert_eq!(first_value(""), "");
+    }
+
+    #[test]
+    fn a_track_needs_one_artist_however_many_there_are() {
+        let mut meta = TrackMeta::pending();
+        meta.artist = " ; ".into();
+        assert!(meta.validate().is_err());
+        meta.artist = "A; B".into();
+        assert!(meta.validate().is_ok());
+
+        // Several artists come out as "one; two", however they were spaced.
+        meta.album_artist = "X;Y".into();
+        let even = TrackMeta {
+            artist: "A ;  B".into(),
+            ..meta.clone()
+        }
+        .normalized();
+        assert_eq!(even.artist, "A; B");
+        assert_eq!(even.album_artist, "X; Y");
     }
 }

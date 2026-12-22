@@ -1,13 +1,13 @@
 import type { ChangeEvent } from 'react';
 import { Field, Input, makeStyles } from '@fluentui/react-components';
-import type { TrackMeta } from '@ritsu/protocol';
+import { ARTISTS_HINT, hasArtists, type TrackMeta } from '@ritsu/protocol';
 
 /** The tags of a track that are plain text. */
 type TextField = 'title' | 'artist' | 'album' | 'albumArtist' | 'genre';
 
-/** A track can only be saved once it has something to be called and someone to call it by. */
+/** A track can only be saved once it has something to be called and someone to call it by, whoever of several that is. */
 export function isTrackMetaValid(meta: TrackMeta): boolean {
-  return meta.title.trim().length > 0 && meta.artist.trim().length > 0;
+  return meta.title.trim().length > 0 && hasArtists(meta.artist);
 }
 
 const useStyles = makeStyles({
@@ -52,15 +52,16 @@ export function TrackForm({ value, onChange, disabled = false }: TrackFormProps)
         className={styles.wide}
         label="Artist"
         required
-        validationState={value.artist.trim() ? 'none' : 'error'}
-        validationMessage={value.artist.trim() ? undefined : 'The track needs an artist.'}
+        hint={ARTISTS_HINT}
+        validationState={hasArtists(value.artist) ? 'none' : 'error'}
+        validationMessage={hasArtists(value.artist) ? undefined : 'The track needs an artist.'}
       >
         <Input value={value.artist} disabled={disabled} onChange={text('artist')} />
       </Field>
       <Field className={styles.wide} label="Album">
         <Input value={value.album} disabled={disabled} onChange={text('album')} />
       </Field>
-      <Field label="Album artist">
+      <Field label="Album artist" hint={ARTISTS_HINT}>
         <Input value={value.albumArtist} disabled={disabled} onChange={text('albumArtist')} />
       </Field>
       <Field label="Genre">

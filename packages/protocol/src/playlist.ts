@@ -3,6 +3,7 @@
  * shares, where the suggestions come from, and the tags each track ends up
  * with. Shared by the app's dialog and the extension's popup.
  */
+import { hasArtists } from './artists';
 import { isAlbumPlaylist } from './format';
 import type { PlaylistEntry, PlaylistInfo, TrackMeta } from './index';
 
@@ -107,7 +108,7 @@ export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): 
 
 /** The first track whose title or artist is missing, if any: a track needs both. */
 export function incompleteTrack(entries: readonly PlaylistEntry[]): PlaylistEntry | null {
-  return entries.find((entry) => !entryTrack(entry).title.trim() || !entryTrack(entry).artist.trim()) ?? null;
+  return entries.find((entry) => !entryTrack(entry).title.trim() || !hasArtists(entryTrack(entry).artist)) ?? null;
 }
 
 /** A track number or a year from what was typed, or `null` for nothing or nonsense. No more than four digits. */

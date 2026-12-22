@@ -4,7 +4,7 @@
  * version is the one that decides; `crates/ritsu-core/src/library.rs` has the
  * matching tests.
  */
-import type { TrackMeta } from '@ritsu/protocol';
+import { firstArtist, type TrackMeta } from '@ritsu/protocol';
 
 export const DEFAULT_TEMPLATE = '{album_artist}/{album}/{track} - {title}';
 
@@ -99,14 +99,16 @@ export function validateLayout(template: string): string | null {
 
 function tokenValue(token: LayoutToken, meta: TrackMeta): string {
   switch (token) {
+    // A field that lists several artists names a folder by the first of them,
+    // as a player files an album under its album artist.
     case 'artist':
-      return meta.artist;
+      return firstArtist(meta.artist);
     case 'album':
       return meta.album;
     // The album's artist, and the track's own when the album has none: a
     // track without an album artist must not fall out of the layout.
     case 'album_artist':
-      return meta.albumArtist.trim() || meta.artist;
+      return firstArtist(meta.albumArtist) || firstArtist(meta.artist);
     case 'title':
       return meta.title;
     case 'track':

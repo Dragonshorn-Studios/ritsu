@@ -101,4 +101,10 @@ describe('the add dialog', () => {
     // while closed, whatever the stand-in would render.
     expect(openedWith(null)).not.toContain('role="dialog"');
   });
+
+  it('says how to name several artists, in the video form and in the review', () => {
+    // Once under the artist and once under the album artist.
+    expect(openedWith(video).match(/Several artists: separate them with ;/g)).toHaveLength(2);
+    expect(openedWith(playlist)).toContain('Several artists: separate them with ;');
+  });
 });

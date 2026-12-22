@@ -290,6 +290,7 @@ export const nativeEventSchema = z.object({
   data: z.array(jobSchema).max(500),
 });
 export type NativeEvent = z.infer<typeof nativeEventSchema>;
+export * from './artists';
 export * from './cover';
 export * from './format';
 export * from './playlist';

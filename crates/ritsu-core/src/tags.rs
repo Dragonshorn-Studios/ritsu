@@ -21,7 +21,7 @@ use lofty::TextEncoding;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::model::TrackMeta;
+use crate::model::{join_values, split_values, TrackMeta};
 use crate::util::collapse_ws;
 
 /// ID3v2's predefined genre for a cover, which players that know the keyword
@@ -246,14 +246,74 @@ fn apply_mark(tag: &mut Tag, mark: &CoverMark) {
     }
 }
 
+/// Whether a format keeps several values of one field apart from each other
+/// when it stores them.
+fn keeps_values_apart(tag_type: TagType) -> bool {
+    matches!(tag_type, TagType::Id3v2 | TagType::VorbisComments)
+}
+
+/// Writes the names a field lists, as the format can hold them.
+///
+/// ID3v2 and FLAC keep the names apart, so a player that knows several
+/// artists (MediaMonkey among them) shows the track under each of them.
+/// ID3v2 does it with the names in one frame, separated by the null
+/// character, which is how the specification defines a list and how other
+/// taggers write it. A format that holds one value (an M4A's atoms do) gets
+/// the names as they were typed.
+fn set_values(tag: &mut Tag, key: ItemKey, text: &str) {
+    let names: Vec<String> = if keeps_values_apart(tag.tag_type()) {
+        split_values(text)
+    } else {
+        vec![collapse_ws(text)]
+    };
+    let Some(first) = names.first().filter(|name| !name.is_empty()) else {
+        return;
+    };
+    // `insert` removes what the field held; the names that follow are added.
+    tag.insert(TagItem::new(key, ItemValue::Text(first.clone())));
+    for name in &names[1..] {
+        tag.push(TagItem::new(key, ItemValue::Text(name.clone())));
+    }
+}
+
+/// The names a field lists, as the text of a field.
+fn listed(tag: &Tag, key: ItemKey) -> String {
+    join_values(tag.get_strings(key))
+}
+
 /// How tags are written.
 ///
 /// ID3v2.3 rather than v2.4: it is what media players read most reliably
-/// (MediaMonkey writes it too), and so does Windows itself.
-fn write_options() -> WriteOptions {
+/// (MediaMonkey writes it too), and so does Windows itself. One kind of file
+/// is the exception, written as ID3v2.4: ID3v2.3 has no way to say that a
+/// field holds several values, and ID3v2.4 has, the names separated by the
+/// null character, which MediaMonkey reads as the names of several artists.
+/// So a file that names several artists gets `use_id3v23` false; see
+/// [`lists_artists`].
+fn write_options(use_id3v23: bool) -> WriteOptions {
     let mut options = WriteOptions::new();
-    options.use_id3v23(true);
+    options.use_id3v23(use_id3v23);
     options
+}
+
+/// Whether a track names several artists or several album artists, which
+/// only an ID3v2.4 tag can say.
+fn lists_artists(meta: &TrackMeta) -> bool {
+    split_values(&meta.artist).len() > 1 || split_values(&meta.album_artist).len() > 1
+}
+
+/// How to write a change that touches part of a file's tag: with the ID3v2
+/// version the file has. A file written as ID3v2.4 for its several artists
+/// must not come back as ID3v2.3, which cannot say them.
+fn options_as_written(path: &Path) -> WriteOptions {
+    write_options(id3_version_of(path) != Some(4))
+}
+
+/// The major version of the ID3v2 tag a file starts with; `None` without one.
+fn id3_version_of(path: &Path) -> Option<u8> {
+    let mut header = [0u8; 4];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+    (read.is_ok() && header.starts_with(b"ID3")).then_some(header[3])
 }
 
 /// The tag type to write for a file, chosen by extension.
@@ -278,13 +338,9 @@ pub fn read(path: &Path) -> Result<TrackTags> {
     let meta = match tag {
         Some(tag) => TrackMeta {
             title: text_of(tag.title()),
-            artist: text_of(tag.artist()),
+            artist: listed(tag, ItemKey::TrackArtist),
             album: text_of(tag.album()),
-            album_artist: tag
-                .get_string(ItemKey::AlbumArtist)
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
+            album_artist: listed(tag, ItemKey::AlbumArtist),
             track_number: tag.track(),
             year: tag.date().map(|date| date.year as u32),
             genre: genre_of(tag),
@@ -360,21 +416,20 @@ pub fn write(
 
     let mut tag = Tag::new(tag_type);
     tag.set_title(meta.title.clone());
-    tag.set_artist(meta.artist.clone());
+    set_values(&mut tag, ItemKey::TrackArtist, &meta.artist);
     if !meta.album.is_empty() {
         tag.set_album(meta.album.clone());
     }
     // Players group an album by its album artist, and without one a player
-    // may scatter a single-artist album over its tracks' artists. So when an
-    // album is named but its artist is not, the track's artist stands in.
+    // may scatter a single-artist album over its tracks' artists. So when
+    // an album is named but its artist is not, the track's artists stand in,
+    // all of them.
     let album_artist = if !meta.album.is_empty() && meta.album_artist.is_empty() {
         meta.artist.as_str()
     } else {
         meta.album_artist.as_str()
     };
-    if !album_artist.is_empty() {
-        tag.insert_text(ItemKey::AlbumArtist, album_artist.to_string());
-    }
+    set_values(&mut tag, ItemKey::AlbumArtist, album_artist);
     if !meta.genre.is_empty() {
         tag.set_genre(meta.genre.clone());
     }
@@ -407,7 +462,7 @@ pub fn write(
     }
 
     file.insert_tag(tag);
-    file.save_to_path(path, write_options())
+    file.save_to_path(path, write_options(!lists_artists(meta)))
         .map_err(|e| Error::internal(format!("Could not write tags to {}: {e}", path.display())))?;
     Ok(())
 }
@@ -444,14 +499,15 @@ pub fn set_source(path: &Path, url: &str) -> Result<()> {
     // It goes with the file's other frames; a file without any gets some.
     let tag = saying_source_in(frames_of(&file).unwrap_or_default(), url).into();
     file.insert_tag(tag);
+    let use_id3v23 = id3_version_of(path) != Some(4);
     // With no tag yet there is nothing in the file that was put there to be kept.
     let options = match tag_room(path)? {
-        Some(room) => options_kept(&file, path, room)?,
-        None => Some(write_options()),
+        Some(room) => options_kept(&file, path, room, use_id3v23)?,
+        None => Some(write_options(use_id3v23)),
     };
     let Some(options) = options else {
         // Too much to say for the room the tag had.
-        return replaced(&file, path);
+        return replaced(&file, path, use_id3v23);
     };
     file.save_to_path(path, options).map_err(|error| {
         if held_elsewhere(&error) {
@@ -495,6 +551,7 @@ fn options_kept(
     file: &lofty::file::TaggedFile,
     path: &Path,
     room: usize,
+    use_id3v23: bool,
 ) -> Result<Option<WriteOptions>> {
     let mut scratch = Vec::new();
     fs::File::open(path)
@@ -505,12 +562,12 @@ fn options_kept(
         })
         .map_err(|error| could_not("read", path, &error))?;
     let mut scratch = Cursor::new(scratch);
-    file.save_to(&mut scratch, write_options())
+    file.save_to(&mut scratch, write_options(use_id3v23))
         .map_err(|error| could_not("write the tags of", path, &error))?;
-    Ok(kept_options(&scratch.into_inner(), room))
+    Ok(kept_options(&scratch.into_inner(), room, use_id3v23))
 }
 
-fn kept_options(written: &[u8], room: usize) -> Option<WriteOptions> {
+fn kept_options(written: &[u8], room: usize, use_id3v23: bool) -> Option<WriteOptions> {
     let header = written.get(..10)?;
     if !header.starts_with(b"ID3") {
         return None;
@@ -520,7 +577,7 @@ fn kept_options(written: &[u8], room: usize) -> Option<WriteOptions> {
     let said = (10 + synchsafe(&header[6..10]) + footer)
         .checked_sub(WriteOptions::DEFAULT_PREFERRED_PADDING as usize)?;
     let padding = u32::try_from(room.checked_sub(said)?).ok()?;
-    (padding > 0).then(|| write_options().preferred_padding(padding))
+    (padding > 0).then(|| write_options(use_id3v23).preferred_padding(padding))
 }
 
 fn synchsafe(bytes: &[u8]) -> usize {
@@ -533,9 +590,9 @@ fn synchsafe(bytes: &[u8]) -> usize {
 /// a copy, which then takes its place all at once: written in place, the tag
 /// library would move what follows the tag a piece at a time, and a start
 /// cut short would leave the file between two pieces.
-fn replaced(file: &lofty::file::TaggedFile, path: &Path) -> Result<()> {
+fn replaced(file: &lofty::file::TaggedFile, path: &Path, use_id3v23: bool) -> Result<()> {
     let mut whole = Cursor::new(fs::read(path).map_err(|error| could_not("read", path, &error))?);
-    file.save_to(&mut whole, write_options())
+    file.save_to(&mut whole, write_options(use_id3v23))
         .map_err(|error| could_not("write the tags of", path, &error))?;
     let mut copy = path.as_os_str().to_owned();
     copy.push(".ritsu-tmp");
@@ -581,12 +638,13 @@ pub fn mark_cover(path: &Path, mark: &CoverMark) -> Result<()> {
         .tag_mut(tag_type)
         .ok_or_else(|| Error::internal("The file's tag vanished while it was being changed."))?;
     apply_mark(tag, mark);
-    file.save_to_path(path, write_options()).map_err(|e| {
-        Error::internal(format!(
-            "Could not write the cover mark to {}: {e}",
-            path.display()
-        ))
-    })?;
+    file.save_to_path(path, options_as_written(path))
+        .map_err(|e| {
+            Error::internal(format!(
+                "Could not write the cover mark to {}: {e}",
+                path.display()
+            ))
+        })?;
     Ok(())
 }
 
@@ -617,12 +675,13 @@ pub fn set_cover(path: &Path, cover: Option<&[u8]>) -> Result<()> {
                 .build(),
         );
     }
-    file.save_to_path(path, write_options()).map_err(|e| {
-        Error::internal(format!(
-            "Could not write the cover to {}: {e}",
-            path.display()
-        ))
-    })?;
+    file.save_to_path(path, options_as_written(path))
+        .map_err(|e| {
+            Error::internal(format!(
+                "Could not write the cover to {}: {e}",
+                path.display()
+            ))
+        })?;
     Ok(())
 }
 
@@ -756,6 +815,209 @@ mod tests {
         assert_eq!(read(&path).unwrap().meta.album_artist, "Someone Else");
     }
 
+    /// The frames of the file's ID3v2 tag, with their contents.
+    fn frames(path: &Path) -> Vec<(String, Vec<u8>)> {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(
+            &bytes[..3],
+            b"ID3",
+            "the file should start with an ID3v2 tag"
+        );
+        let major = bytes[3];
+        let mut frames = Vec::new();
+        let mut at = 10;
+        while at + 10 <= bytes.len() && bytes[at..at + 4] != [0; 4] {
+            // ID3v2.4 keeps its sizes free of the tag's sync pattern; ID3v2.3 does not.
+            let size = if major == 4 {
+                synchsafe(&bytes[at + 4..at + 8])
+            } else {
+                u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize
+            };
+            frames.push((
+                String::from_utf8(bytes[at..at + 4].to_vec()).unwrap(),
+                bytes[at + 10..at + 10 + size].to_vec(),
+            ));
+            at += 10 + size;
+        }
+        frames
+    }
+
+    fn content<'a>(frames: &'a [(String, Vec<u8>)], id: &str) -> &'a [u8] {
+        &frames
+            .iter()
+            .find(|(name, _)| name == id)
+            .expect("the frame is there")
+            .1
+    }
+
+    fn count(frames: &[(String, Vec<u8>)], id: &str) -> usize {
+        frames.iter().filter(|(name, _)| name == id).count()
+    }
+
+    /// A text as ID3v2.3 writes it in UTF-16: the encoding byte, the
+    /// byte-order mark, then its characters, least significant byte first.
+    fn utf16(text: &str) -> Vec<u8> {
+        let mut out = vec![0x01, 0xFF, 0xFE];
+        out.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        out
+    }
+
+    /// Names as ID3v2.4 writes a list of them in UTF-8: the encoding byte,
+    /// then the names separated by the null character.
+    fn utf8_list(names: &[&str]) -> Vec<u8> {
+        let mut out = vec![0x03];
+        for (at, name) in names.iter().enumerate() {
+            if at > 0 {
+                out.push(0);
+            }
+            out.extend(name.bytes());
+        }
+        out
+    }
+
+    fn several() -> TrackMeta {
+        TrackMeta {
+            artist: "Linkin Park; Jay-Z".into(),
+            album_artist: "Linkin Park; Jay-Z".into(),
+            ..meta()
+        }
+    }
+
+    #[test]
+    fn one_artist_is_written_as_it_was() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &meta(), None, None).unwrap();
+
+        assert_eq!(id3_version(&path), 3);
+        let written = frames(&path);
+        assert_eq!(content(&written, "TPE1"), utf16("Artist"));
+        assert_eq!(content(&written, "TPE2"), utf16("Album Artist"));
+    }
+
+    #[test]
+    fn several_artists_go_into_one_frame_apart_from_each_other() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        let tags = several();
+        write(&path, &tags, None, None).unwrap();
+
+        // Only ID3v2.4 can say that a field holds several values.
+        assert_eq!(id3_version(&path), 4);
+        let written = frames(&path);
+        // One frame for the lot, its names separated by the null character.
+        assert_eq!(count(&written, "TPE1"), 1);
+        assert_eq!(count(&written, "TPE2"), 1);
+        assert_eq!(
+            content(&written, "TPE1"),
+            utf8_list(&["Linkin Park", "Jay-Z"])
+        );
+        assert_eq!(
+            content(&written, "TPE2"),
+            utf8_list(&["Linkin Park", "Jay-Z"])
+        );
+        assert_eq!(read(&path).unwrap().meta, tags);
+    }
+
+    #[test]
+    fn several_album_artists_alone_are_written_as_id3v2_4() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        let tags = TrackMeta {
+            album_artist: "A; B".into(),
+            ..meta()
+        };
+        write(&path, &tags, None, None).unwrap();
+
+        assert_eq!(id3_version(&path), 4);
+        let written = frames(&path);
+        assert_eq!(content(&written, "TPE1"), utf8_list(&["Artist"]));
+        assert_eq!(content(&written, "TPE2"), utf8_list(&["A", "B"]));
+        assert_eq!(read(&path).unwrap().meta, tags);
+    }
+
+    #[test]
+    fn a_name_with_other_punctuation_is_one_artist() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        let mut tags = meta();
+        tags.artist = "Earth, Wind & Fire".into();
+        write(&path, &tags, None, None).unwrap();
+
+        assert_eq!(id3_version(&path), 3);
+        let written = frames(&path);
+        assert_eq!(content(&written, "TPE1"), utf16("Earth, Wind & Fire"));
+        assert_eq!(read(&path).unwrap().meta.artist, "Earth, Wind & Fire");
+    }
+
+    #[test]
+    fn an_album_without_an_album_artist_gets_all_the_artists() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        let tags = TrackMeta {
+            artist: "A; B".into(),
+            album_artist: String::new(),
+            ..meta()
+        };
+        write(&path, &tags, None, None).unwrap();
+
+        assert_eq!(read(&path).unwrap().meta.album_artist, "A; B");
+        let written = frames(&path);
+        assert_eq!(content(&written, "TPE2"), utf8_list(&["A", "B"]));
+        assert_eq!(content(&written, "TPE2"), content(&written, "TPE1"));
+    }
+
+    #[test]
+    fn a_change_to_part_of_a_tag_keeps_the_version_it_was_written_with() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        let tags = several();
+        write(&path, &tags, None, None).unwrap();
+        let list = utf8_list(&["Linkin Park", "Jay-Z"]);
+
+        // Each of these writes the file's tag again; an ID3v2.3 one could not
+        // say the artists.
+        set_source(&path, VIDEO).unwrap();
+        assert_eq!(id3_version(&path), 4);
+        set_cover(&path, Some(&[0xFF, 0xD8, 7, 7])).unwrap();
+        assert_eq!(id3_version(&path), 4);
+        assert_eq!(
+            read_cover(&path).unwrap().unwrap().1,
+            vec![0xFF, 0xD8, 7, 7]
+        );
+        mark_cover(
+            &path,
+            &CoverMark {
+                is_cover: true,
+                original_artist: "Someone".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(id3_version(&path), 4);
+        let written = frames(&path);
+        assert_eq!(content(&written, "TPE1"), list);
+        assert_eq!(content(&written, "TPE2"), list);
+        assert_eq!(read_source(&path).unwrap().as_deref(), Some(VIDEO));
+        assert!(read(&path).unwrap().cover.is_cover);
+        assert_eq!(read(&path).unwrap().meta, tags);
+
+        // An ID3v2.3 tag stays one through the same changes.
+        let one = dir.path().join("one.mp3");
+        sample(&one);
+        write(&one, &meta(), None, None).unwrap();
+        set_source(&one, VIDEO).unwrap();
+        set_cover(&one, Some(&[0xFF, 0xD8, 7, 7])).unwrap();
+        mark_cover(&one, &CoverMark::default()).unwrap();
+        assert_eq!(id3_version(&one), 3);
+        assert_eq!(read(&one).unwrap().meta, meta());
+    }
+
     #[test]
     fn setting_a_cover_leaves_the_other_tags_alone() {
         let dir = TempDir::new().unwrap();
@@ -861,7 +1123,7 @@ mod tests {
         sample(&path);
         let mut other = Id3v2Tag::new();
         other.insert_user_text("SOME_TAGGER".to_string(), "keep me".to_string());
-        other.save_to_path(&path, write_options()).unwrap();
+        other.save_to_path(&path, write_options(true)).unwrap();
 
         set_source(&path, VIDEO).unwrap();
         let frames = open(&path, false).unwrap();
@@ -1141,7 +1403,7 @@ mod tests {
             TextEncoding::UTF8,
             "a frame lofty does not know".to_string(),
         )));
-        tag.save_to_path(&path, write_options()).unwrap();
+        tag.save_to_path(&path, write_options(true)).unwrap();
 
         mark_cover(&path, &mark("The Beatles")).unwrap();
         let bytes = std::fs::read(&path).unwrap();

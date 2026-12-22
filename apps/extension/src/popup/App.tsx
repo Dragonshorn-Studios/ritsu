@@ -27,11 +27,13 @@ import {
 } from '@fluentui/react-components';
 import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
+  ARTISTS_HINT,
   countOf,
   coverAsked,
   describeJob,
   entryTrack,
   trackLabel,
+  hasArtists,
   incompleteTrack,
   isActive,
   playlistChoice,
@@ -223,7 +225,8 @@ function TrackFields({
         size="small"
         label="Artist"
         required
-        validationState={value.artist.trim() ? 'none' : 'error'}
+        hint={ARTISTS_HINT}
+        validationState={hasArtists(value.artist) ? 'none' : 'error'}
       >
         <Input size="small" value={value.artist} onChange={text('artist')} />
       </Field>
@@ -823,7 +826,7 @@ function FormView({
           appearance={choice?.primary === 'playlist' ? 'secondary' : 'primary'}
           className={styles.grow}
           icon={state.checking ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
-          disabled={state.checking || !state.track.title.trim() || !state.track.artist.trim()}
+          disabled={state.checking || !state.track.title.trim() || !hasArtists(state.track.artist)}
           onClick={() => {
             // What the controls say about the cover once the titles said
             // anything; left to the titles when neither does.
@@ -893,7 +896,7 @@ function PlaylistReview({ state, onTrack, onBatch }: {
             onChange={number('year')}
           />
         </Field>
-        <Field size="small" label="Album artist">
+        <Field size="small" label="Album artist" hint={ARTISTS_HINT}>
           <Input size="small" value={state.batch.albumArtist} onChange={textField('albumArtist')} />
         </Field>
         <Field size="small" label="Genre">
