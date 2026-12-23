@@ -21,12 +21,14 @@ import {
   ReOrderDotsVertical20Regular,
 } from '@fluentui/react-icons';
 import {
+  ARTISTS_HINT,
   batchFor,
   countOf,
   coverAsked,
   coverFrom,
   entryTrack,
   formatDuration,
+  hasArtists,
   incompleteTrack,
   isAlbumPlaylist,
   normalizeEntry,
@@ -458,7 +460,7 @@ function PlaylistReview({
               disabled={busy}
             />
           </Field>
-          <Field size="small" label="Album artist" {...libraryNote(notes.artist)}>
+          <Field size="small" label="Album artist" hint={ARTISTS_HINT} {...libraryNote(notes.artist)}>
             <Input
               size="small"
               value={batch.albumArtist}
@@ -535,7 +537,8 @@ function PlaylistReview({
                 </Field>
                 <Field
                   size="small"
-                  validationState={track.artist.trim() ? 'none' : 'error'}
+                  validationState={hasArtists(track.artist) ? 'none' : 'error'}
+                  validationMessage={hasArtists(track.artist) ? undefined : 'The track needs an artist.'}
                 >
                   <Input
                     size="small"

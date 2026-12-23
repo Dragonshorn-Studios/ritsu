@@ -101,4 +101,20 @@ describe('the add dialog', () => {
     // while closed, whatever the stand-in would render.
     expect(openedWith(null)).not.toContain('role="dialog"');
   });
+
+  it('says how to name several artists, in the video form and in the review', () => {
+    // Once under the artist and once under the album artist.
+    expect(openedWith(video).match(/Several artists: separate them with ;/g)).toHaveLength(2);
+    expect(openedWith(playlist)).toContain('Several artists: separate them with ;');
+  });
+
+  it('says why a track of a playlist cannot be downloaded, which turns red without a word otherwise', () => {
+    const first = entries.map((entry, at) =>
+      at === 0 ? { ...entry, track: { ...meta, artist: ' ; ' } } : entry,
+    );
+    const nameless = { ...playlist, entries: first };
+    // Under the one track with no artist, and under no other.
+    expect(openedWith(nameless).match(/The track needs an artist\./g)).toHaveLength(1);
+    expect(openedWith(playlist)).not.toContain('The track needs an artist.');
+  });
 });

@@ -29,4 +29,13 @@ describe('renderLayout', () => {
   it('drops what is empty', () => {
     expect(renderLayout(DEFAULT_TEMPLATE, track({ album: '', trackNumber: null }))).toBe('Artist/Song.mp3');
   });
+
+  it('names a folder by the first of several artists', () => {
+    const both = track({ artist: 'Linkin Park; Jay-Z', albumArtist: 'Jay-Z; Linkin Park' });
+    expect(renderLayout(DEFAULT_TEMPLATE, both)).toBe('Jay-Z/Album/01 - Song.mp3');
+    // Without an album artist all of the track's stand in; the first names the folder.
+    expect(renderLayout(DEFAULT_TEMPLATE, { ...both, albumArtist: ' ; ' })).toBe('Linkin Park/Album/01 - Song.mp3');
+    // A name with other punctuation is one name.
+    expect(renderLayout('{artist}/{title}', track({ artist: 'Earth, Wind & Fire' }))).toBe('Earth, Wind & Fire/Song.mp3');
+  });
 });

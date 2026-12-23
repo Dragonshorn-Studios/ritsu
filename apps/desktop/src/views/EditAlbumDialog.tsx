@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ARTISTS_HINT } from '@ritsu/protocol';
 import type { AlbumDetail, AlbumEdit, AlbumPatch } from '../lib/types';
 import {
   Button,
@@ -155,7 +156,7 @@ export function EditAlbumDialog({ album, isPlaceholder, onClose, onSaved }: Edit
               <Field
                 className={styles.wide}
                 label="Album artist"
-                hint="Players group an album by this. Leave it empty to use each track's artist."
+                hint={`Players group an album by this. Leave it empty to use each track's artist. ${ARTISTS_HINT}`}
               >
                 <Input value={artist} disabled={busy} onChange={(_, data) => setArtist(data.value)} />
               </Field>

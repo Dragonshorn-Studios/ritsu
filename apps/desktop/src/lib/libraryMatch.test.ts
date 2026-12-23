@@ -159,6 +159,18 @@ describe('findInLibrary', () => {
     expect(alike.held).toEqual(new Set(['Dead Beats', 'Live Again']));
   });
 
+  it('goes by every artist a field lists, and takes the one most like any of them', () => {
+    // An album by several artists is in the library under whichever of them comes first there.
+    const both = findInLibrary(library, 'Someone Else; Rick Astley', 'Whenever You Need Somebody', [NEVER]);
+    expect(both.artist).toEqual({ name: 'Rick Astley', likeness: 'same' });
+    expect(both.album).toMatchObject({ artist: 'Rick Astley', likeness: 'same' });
+    // A name that is merely like one of them still counts, after an exact one.
+    const alike = findInLibrary(library, 'Mori Calliope Official; Nobody', '', ['Dead Beats']);
+    expect(alike.artist).toEqual({ name: 'Mori Calliope', likeness: 'close' });
+    // Separators that name nobody name nobody.
+    expect(findInLibrary(library, ' ; ', 'Whenever You Need Somebody', []).artist).toBeNull();
+  });
+
   it("counts a track as held by the file its title makes", () => {
     // A colon cannot be in a file's name, and a name is cut at 120 letters.
     const long = 'word '.repeat(40).trim();

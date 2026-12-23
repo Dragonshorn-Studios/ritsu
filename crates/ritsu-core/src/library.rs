@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 
 use crate::covers::{CoverSource, CoverTarget};
 use crate::error::{Error, Result};
-use crate::model::TrackMeta;
+use crate::model::{first_value, TrackMeta};
 use crate::tags::CoverMark;
 use crate::util::{collapse_ws, natural_cmp, truncate_chars};
 
@@ -233,14 +233,16 @@ fn parse_parts(segment: &str) -> std::result::Result<Vec<Part>, String> {
 
 fn token_value(token: &str, meta: &TrackMeta) -> String {
     match token {
-        "artist" => meta.artist.clone(),
+        // A field that lists several artists names a folder by the first of
+        // them, as a player files an album under its album artist.
+        "artist" => first_value(&meta.artist).to_string(),
         "album" => meta.album.clone(),
         // The album's artist, and the track's own when the album has none: a
         // track without an album artist must not fall out of the layout.
         "album_artist" => {
-            let artist = meta.album_artist.trim();
+            let artist = first_value(&meta.album_artist);
             if artist.is_empty() {
-                meta.artist.clone()
+                first_value(&meta.artist).to_string()
             } else {
                 artist.to_string()
             }
@@ -1597,6 +1599,33 @@ mod tests {
         assert_eq!(
             render_template(LEGACY_DEFAULT_TEMPLATE, &m).unwrap(),
             PathBuf::from("Alohaii, Kyoresu/Album/01 - Song")
+        );
+    }
+
+    #[test]
+    fn a_field_with_several_artists_names_the_folder_by_the_first() {
+        let mut m = meta();
+        m.artist = "Linkin Park; Jay-Z".into();
+        m.album_artist.clear();
+        // All of them stand in for the album artist, and the first names the folder.
+        assert_eq!(
+            render_template(DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Linkin Park/Album/01 - Song")
+        );
+        assert_eq!(
+            render_template(LEGACY_DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Linkin Park/Album/01 - Song")
+        );
+        m.album_artist = "Jay-Z; Linkin Park".into();
+        assert_eq!(
+            render_template(DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Jay-Z/Album/01 - Song")
+        );
+        // A name with other punctuation is one name, separators that name nobody count for nothing.
+        m.album_artist = " ;Earth, Wind & Fire; ".into();
+        assert_eq!(
+            render_template(DEFAULT_TEMPLATE, &m).unwrap(),
+            PathBuf::from("Earth, Wind & Fire/Album/01 - Song")
         );
     }
 
