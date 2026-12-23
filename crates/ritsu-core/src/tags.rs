@@ -259,18 +259,19 @@ fn keeps_values_apart(tag_type: TagType) -> bool {
 /// ID3v2 does it with the names in one frame, separated by the null
 /// character, which is how the specification defines a list and how other
 /// taggers write it. A format that holds one value (an M4A's atoms do) gets
-/// the names as they were typed.
+/// the names as they were typed. A field that names no one, empty or
+/// separators alone, is left out.
 fn set_values(tag: &mut Tag, key: ItemKey, text: &str) {
+    if split_values(text).is_empty() {
+        return;
+    }
     let names: Vec<String> = if keeps_values_apart(tag.tag_type()) {
         split_values(text)
     } else {
         vec![collapse_ws(text)]
     };
-    let Some(first) = names.first().filter(|name| !name.is_empty()) else {
-        return;
-    };
     // `insert` removes what the field held; the names that follow are added.
-    tag.insert(TagItem::new(key, ItemValue::Text(first.clone())));
+    tag.insert(TagItem::new(key, ItemValue::Text(names[0].clone())));
     for name in &names[1..] {
         tag.push(TagItem::new(key, ItemValue::Text(name.clone())));
     }
@@ -942,7 +943,7 @@ mod tests {
 
     /// A sample file of another format than MP3: a few hundredths of a second
     /// of silence as ffmpeg writes it, with no tags.
-    fn sample_as(path: &Path, bytes: &[u8]) {
+    fn write_sample(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
     }
 
@@ -959,7 +960,7 @@ mod tests {
     fn several_artists_get_a_field_of_their_own_in_a_flac_file() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("song.flac");
-        sample_as(&path, include_bytes!("../tests/data/silence.flac"));
+        write_sample(&path, include_bytes!("../tests/data/silence.flac"));
         let tags = several();
         write(&path, &tags, None, None).unwrap();
 
@@ -979,7 +980,7 @@ mod tests {
     fn several_artists_go_into_an_m4a_file_as_they_were_typed() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("song.m4a");
-        sample_as(&path, include_bytes!("../tests/data/silence.m4a"));
+        write_sample(&path, include_bytes!("../tests/data/silence.m4a"));
         let tags = several();
         write(&path, &tags, None, None).unwrap();
 
@@ -1033,6 +1034,44 @@ mod tests {
         };
         write(&path, &separators, None, None).unwrap();
         assert_eq!(read(&path).unwrap().meta.album_artist, "A; B");
+
+        // With no album to stand in for, it names no one at all, in a format
+        // that keeps one value as much as in one that keeps names apart.
+        let alone = TrackMeta {
+            artist: "A; B".into(),
+            album: String::new(),
+            album_artist: " ; ".into(),
+            ..meta()
+        };
+        let check = |file: &str, kind: TagType, bytes: Option<&[u8]>| {
+            let path = dir.path().join(file);
+            match bytes {
+                Some(bytes) => write_sample(&path, bytes),
+                None => sample(&path),
+            }
+            write(&path, &alone, None, None).unwrap();
+            assert!(
+                listed_in(&path, kind, ItemKey::AlbumArtist).is_empty(),
+                "{file}"
+            );
+            let read = read(&path).unwrap();
+            assert_eq!(
+                (read.meta.album_artist.as_str(), read.meta.album.as_str()),
+                ("", ""),
+                "{file}"
+            );
+        };
+        check("song.mp3", TagType::Id3v2, None);
+        check(
+            "song.flac",
+            TagType::VorbisComments,
+            Some(&include_bytes!("../tests/data/silence.flac")[..]),
+        );
+        check(
+            "song.m4a",
+            TagType::Mp4Ilst,
+            Some(&include_bytes!("../tests/data/silence.m4a")[..]),
+        );
     }
 
     #[test]
