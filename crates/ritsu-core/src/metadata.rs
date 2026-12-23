@@ -4,6 +4,7 @@
 //! videos do not, so their titles ("Artist - Song (Official Video)") and
 //! channel names have to be interpreted. Everything here is pure and tested.
 
+use std::iter::once;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -445,59 +446,100 @@ fn credited_names(credit: &str) -> Vec<String> {
         .collect()
 }
 
-/// The title without its credit, and the names the credit lists. A credit
-/// that starts the title is not one: "Featuring You" may be the song.
-fn take_credit_from_title(title: &str) -> (String, Vec<String>) {
+/// A text without its credits, and the names they list. It is read from a
+/// title and from an artist's own name alike. A credit that starts the text is
+/// not one: "Featuring You" may be the song. One that names nobody after its
+/// word is no credit: "Little Feat" is a band. And the text is left as it is
+/// where taking its credits would leave nothing of it, or where a bracket that
+/// was never closed makes it impossible to tell where a credit ends.
+fn take_credit(text: &str) -> (String, Vec<String>) {
     let groups: Vec<(usize, usize)> = BRACKET_GROUP
-        .find_iter(title)
+        .find_iter(text)
         .map(|group| (group.start(), group.end()))
         .collect();
 
-    // In brackets, which say exactly where the credit ends.
+    // In brackets, which say exactly where each credit ends. Every group that
+    // is one is taken; the others stay where they are.
+    let mut names = Vec::new();
+    let mut rest = String::with_capacity(text.len());
+    let mut at = 0;
     for (start, end) in &groups {
-        let text = &title[*start..*end];
-        // The brackets may take more than one byte each, as the CJK ones do.
-        let open = text.chars().next().map_or(0, char::len_utf8);
-        let close = text.chars().next_back().map_or(0, char::len_utf8);
-        let inner = &text[open..text.len() - close];
-        let Some(marker) = FEATURED
-            .find(inner)
-            .filter(|marker| marker.start() == 0 && *start > 0)
-        else {
-            continue;
-        };
-        let names = credited_names(inner[marker.end()..].trim());
-        if names.is_empty() {
-            continue;
+        rest.push_str(&text[at..*start]);
+        at = *end;
+        let found = credit_in_brackets(&text[*start..*end], *start > 0);
+        if found.is_empty() {
+            rest.push_str(&text[*start..*end]);
+        } else {
+            names.extend(found);
         }
-        let rest = format!("{}{}", &title[..*start], &title[*end..]);
-        return (collapse_ws(&EDGE_SEPARATORS.replace_all(&rest, "")), names);
+    }
+    rest.push_str(&text[at..]);
+    if !names.is_empty() {
+        return match left_of(rest) {
+            Some(rest) => (rest, names),
+            None => (text.to_string(), Vec::new()),
+        };
     }
 
     // Outside brackets, as in "Song feat. Someone (Live)": up to the next
-    // bracket, or the end.
-    let Some(marker) = FEATURED.find_iter(title).find(|marker| {
-        !groups
-            .iter()
-            .any(|(start, end)| marker.start() >= *start && marker.start() < *end)
-    }) else {
-        return (title.to_string(), Vec::new());
+    // bracket, or the end. A bracket that was never closed would let the names
+    // run on into all that follows, so there the word is left alone.
+    let Some(marker) = FEATURED
+        .find_iter(text)
+        .find(|marker| !inside_a_group(marker.start(), &groups))
+    else {
+        return (text.to_string(), Vec::new());
     };
-    if title[..marker.start()].trim().is_empty() {
-        return (title.to_string(), Vec::new());
+    if text[..marker.start()].trim().is_empty() || unclosed_before(text, marker.start(), &groups) {
+        return (text.to_string(), Vec::new());
     }
-    let after = &title[marker.end()..];
+    let after = &text[marker.end()..];
     let end = after
         .find(|c: char| OPENS.contains(c))
         .unwrap_or(after.len());
     let names = credited_names(after[..end].trim());
     if names.is_empty() {
-        return (title.to_string(), Vec::new());
+        return (text.to_string(), Vec::new());
     }
-    (
-        collapse_ws(&format!("{} {}", &title[..marker.start()], &after[end..])),
-        names,
-    )
+    match left_of(format!("{} {}", &text[..marker.start()], &after[end..])) {
+        Some(rest) => (rest, names),
+        None => (text.to_string(), Vec::new()),
+    }
+}
+
+/// The names a bracketed group credits, when it is a credit and something
+/// precedes it. The brackets may take more than one byte each, as the CJK
+/// ones do.
+fn credit_in_brackets(group: &str, preceded: bool) -> Vec<String> {
+    let open = group.chars().next().map_or(0, char::len_utf8);
+    let close = group.chars().next_back().map_or(0, char::len_utf8);
+    let inner = group[open..group.len() - close].trim();
+    let Some(marker) = FEATURED
+        .find(inner)
+        .filter(|marker| marker.start() == 0 && preceded)
+    else {
+        return Vec::new();
+    };
+    credited_names(inner[marker.end()..].trim())
+}
+
+/// What is left of a text once its credits are gone and the separators that
+/// only led to them are too; `None` when that is nothing.
+fn left_of(text: String) -> Option<String> {
+    let left = collapse_ws(&EDGE_SEPARATORS.replace_all(&text, ""));
+    (!left.is_empty()).then_some(left)
+}
+
+fn inside_a_group(at: usize, groups: &[(usize, usize)]) -> bool {
+    groups.iter().any(|(start, end)| at >= *start && at < *end)
+}
+
+/// Whether a bracket that is never closed lies before `upto`: what follows it
+/// cannot be told from what would lie inside it.
+fn unclosed_before(text: &str, upto: usize, groups: &[(usize, usize)]) -> bool {
+    text[..upto]
+        .char_indices()
+        .any(|(at, ch)| OPENS.contains(ch) && !groups.iter().any(|(start, _)| *start == at))
 }
 
 /// The artists of a recording and its title, with whoever is featured on it
@@ -509,20 +551,14 @@ pub fn with_featured(artist: &str, title: &str) -> (String, String) {
     if artist.is_empty() || artist == TrackMeta::UNKNOWN_ARTIST {
         return (artist, title.to_string());
     }
-    let (title, credited) = take_credit_from_title(title);
+    let (title, credited) = take_credit(title);
 
-    // "A feat. B": the artist's own name credits someone.
-    let mut names = match FEATURED
-        .find(&artist)
-        .filter(|marker| !artist[..marker.start()].trim().is_empty())
-    {
-        Some(marker) => {
-            let mut names = vec![collapse_ws(&artist[..marker.start()])];
-            names.extend(credited_names(&artist[marker.end()..]));
-            names
-        }
-        None => vec![artist.clone()],
-    };
+    // "A feat. B", or "A (feat. B)": the artist's own name credits someone.
+    let (named, in_name) = take_credit(&artist);
+    let mut names: Vec<String> = Vec::new();
+    for name in once(named).chain(in_name) {
+        keep_once(&mut names, name);
+    }
 
     // YouTube Music lists several artists between commas, and so may one
     // name. The commas separate artists when the title credits one of the
@@ -542,11 +578,17 @@ pub fn with_featured(artist: &str, title: &str) -> (String, String) {
     }
 
     for credit in credited {
-        if !names.iter().any(|name| squish(name) == squish(&credit)) {
-            names.push(credit);
-        }
+        keep_once(&mut names, credit);
     }
     (join_values(names), title)
+}
+
+/// Puts a name among a track's artists unless it is already there, as
+/// "A; B; A" would say A twice.
+fn keep_once(names: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !names.iter().any(|kept| squish(kept) == squish(&name)) {
+        names.push(name);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,15 +1214,65 @@ mod tests {
             credit("Song (feat. B, C & D)", "A"),
             ("A; B; C; D".into(), "Song".into())
         );
-        // In the artist's own name.
+        // In the artist's own name, in brackets or out of them.
         assert_eq!(credit("Song", "A ft. B"), ("A; B".into(), "Song".into()));
+        assert_eq!(
+            credit("Song", "A (feat. B)"),
+            ("A; B".into(), "Song".into())
+        );
+        // A word that ends a name credits nobody: Little Feat is a band,
+        // however YouTube names its channel.
+        assert_eq!(
+            credit("Dixie Chicken", "Little Feat"),
+            ("Little Feat".into(), "Dixie Chicken".into())
+        );
+        let entry = PlaylistEntry {
+            url: String::new(),
+            title: "Dixie Chicken".into(),
+            channel: Some("Little Feat - Topic".into()),
+            duration_sec: None,
+            track: TrackMeta::pending(),
+            cover: None,
+        };
+        assert_eq!(provisional(&entry).artist, "Little Feat");
+        // A name credited twice inside the artist's own name is named once.
+        assert_eq!(credit("Song", "A feat. A"), ("A".into(), "Song".into()));
+        // In brackets, with a space before the word.
+        assert_eq!(
+            credit("Song ( feat. B)", "A"),
+            ("A; B".into(), "Song".into())
+        );
         // An artist twice named is named once.
         assert_eq!(credit("Song (feat. A)", "A"), ("A".into(), "Song".into()));
+        // Every group that is a credit is taken; one that is not stays.
+        assert_eq!(
+            credit("Song (feat. A) (feat. B)", "Main"),
+            ("Main; A; B".into(), "Song".into())
+        );
+        assert_eq!(
+            credit("Song (feat. A) (Live)", "Main"),
+            ("Main; A".into(), "Song (Live)".into())
+        );
+        // What would be left with nothing keeps its credit, and so does a
+        // title whose bracket is never closed: where the names end cannot be told.
+        assert_eq!(
+            credit("— (feat. B)", "Main"),
+            ("Main".into(), "— (feat. B)".into())
+        );
+        assert_eq!(
+            credit("Song (feat. A", "Main"),
+            ("Main".into(), "Song (feat. A".into())
+        );
 
         // A word that starts the title names no one: "Featuring You" may be the song.
         assert_eq!(
             credit("Featuring You", "A"),
             ("A".into(), "Featuring You".into())
+        );
+        // Also when a bracket after the names would leave something of the title.
+        assert_eq!(
+            credit("Featuring You (Live)", "A"),
+            ("A".into(), "Featuring You (Live)".into())
         );
         assert_eq!(
             credit("(feat. A) Song", "A"),

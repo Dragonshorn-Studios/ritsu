@@ -423,8 +423,9 @@ pub fn write(
     // Players group an album by its album artist, and without one a player
     // may scatter a single-artist album over its tracks' artists. So when
     // an album is named but its artist is not, the track's artists stand in,
-    // all of them.
-    let album_artist = if !meta.album.is_empty() && meta.album_artist.is_empty() {
+    // all of them. An artist field that holds only separators names no one,
+    // as an empty one does.
+    let album_artist = if !meta.album.is_empty() && split_values(&meta.album_artist).is_empty() {
         meta.artist.as_str()
     } else {
         meta.album_artist.as_str()
@@ -939,6 +940,58 @@ mod tests {
         assert_eq!(read(&path).unwrap().meta, tags);
     }
 
+    /// A sample file of another format than MP3: a few hundredths of a second
+    /// of silence as ffmpeg writes it, with no tags.
+    fn sample_as(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The names a file's tag lists under a key, in their order.
+    fn listed_in(path: &Path, kind: TagType, key: ItemKey) -> Vec<String> {
+        let file = lofty::read_from_path(path).unwrap();
+        let tag = file.tag(kind).unwrap_or_else(|| panic!("no {kind:?} tag"));
+        tag.get_strings(key)
+            .map(|value| value.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn several_artists_get_a_field_of_their_own_in_a_flac_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.flac");
+        sample_as(&path, include_bytes!("../tests/data/silence.flac"));
+        let tags = several();
+        write(&path, &tags, None, None).unwrap();
+
+        // FLAC keeps values apart natively: one field per name.
+        assert_eq!(
+            listed_in(&path, TagType::VorbisComments, ItemKey::TrackArtist),
+            ["Linkin Park", "Jay-Z"]
+        );
+        assert_eq!(
+            listed_in(&path, TagType::VorbisComments, ItemKey::AlbumArtist),
+            ["Linkin Park", "Jay-Z"]
+        );
+        assert_eq!(read(&path).unwrap().meta, tags);
+    }
+
+    #[test]
+    fn several_artists_go_into_an_m4a_file_as_they_were_typed() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.m4a");
+        sample_as(&path, include_bytes!("../tests/data/silence.m4a"));
+        let tags = several();
+        write(&path, &tags, None, None).unwrap();
+
+        // An M4A's atoms hold one value, so the names go in as one text, and
+        // come back out as the same artists.
+        assert_eq!(
+            listed_in(&path, TagType::Mp4Ilst, ItemKey::TrackArtist),
+            ["Linkin Park; Jay-Z"]
+        );
+        assert_eq!(read(&path).unwrap().meta, tags);
+    }
+
     #[test]
     fn a_name_with_other_punctuation_is_one_artist() {
         let dir = TempDir::new().unwrap();
@@ -970,6 +1023,16 @@ mod tests {
         let written = frames(&path);
         assert_eq!(content(&written, "TPE2"), utf8_list(&["A", "B"]));
         assert_eq!(content(&written, "TPE2"), content(&written, "TPE1"));
+
+        // An album artist that is only separators names no one, as the album
+        // editor may send: the artists stand in all the same.
+        let separators = TrackMeta {
+            artist: "A; B".into(),
+            album_artist: " ; ".into(),
+            ..meta()
+        };
+        write(&path, &separators, None, None).unwrap();
+        assert_eq!(read(&path).unwrap().meta.album_artist, "A; B");
     }
 
     #[test]
@@ -1162,10 +1225,10 @@ mod tests {
     }
 
     /// Rewrites the file's tag with one byte of room to spare, as another
-    /// tagger might leave it.
-    fn cramped(path: &Path) {
+    /// tagger might leave it, in the ID3v2 version given.
+    fn cramped(path: &Path, id3v23: bool) {
         let mut options = WriteOptions::new();
-        options.use_id3v23(true);
+        options.use_id3v23(id3v23);
         let options = options.preferred_padding(1);
         open(path, false)
             .unwrap()
@@ -1179,12 +1242,30 @@ mod tests {
         let path = dir.path().join("song.mp3");
         sample(&path);
         write(&path, &meta(), None, None).unwrap();
-        cramped(&path);
+        cramped(&path, true);
 
         set_source(&path, VIDEO).unwrap();
         assert_eq!(read_source(&path).unwrap().as_deref(), Some(VIDEO));
         assert_eq!(read(&path).unwrap().meta, meta());
         // Nothing is left beside it.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saying_it_in_an_id3v2_4_tag_with_no_room_keeps_that_version() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        sample(&path);
+        write(&path, &several(), None, None).unwrap();
+        cramped(&path, false);
+        assert_eq!(id3_version(&path), 4);
+
+        set_source(&path, VIDEO).unwrap();
+        assert_eq!(read_source(&path).unwrap().as_deref(), Some(VIDEO));
+        // The copy that took the file's place is ID3v2.4 still, as only that
+        // can say the artists.
+        assert_eq!(read(&path).unwrap().meta, several());
+        assert_eq!(id3_version(&path), 4);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -1214,7 +1295,7 @@ mod tests {
         let other = dir.path().join("other.mp3");
         sample(&other);
         write(&other, &meta(), None, None).unwrap();
-        cramped(&other);
+        cramped(&other, true);
         let reading = fs::OpenOptions::new()
             .read(true)
             .share_mode(1)
