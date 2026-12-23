@@ -305,16 +305,25 @@ fn lists_artists(meta: &TrackMeta) -> bool {
 
 /// How to write a change that touches part of a file's tag: with the ID3v2
 /// version the file has. A file written as ID3v2.4 for its several artists
-/// must not come back as ID3v2.3, which cannot say them.
-fn options_as_written(path: &Path) -> WriteOptions {
-    write_options(id3_version_of(path) != Some(4))
+/// must not come back as ID3v2.3, which cannot say them; so where the file
+/// cannot be read to tell, nothing is written at all.
+fn options_as_written(path: &Path) -> Result<WriteOptions> {
+    Ok(write_options(id3_version_of(path)? != Some(4)))
 }
 
-/// The major version of the ID3v2 tag a file starts with; `None` without one.
-fn id3_version_of(path: &Path) -> Option<u8> {
+/// The major version of the ID3v2 tag a file starts with; `None` without
+/// one. A file that cannot be read to tell is an error, and not a file
+/// without one: to take it for that would write an ID3v2.4 file back as
+/// ID3v2.3.
+fn id3_version_of(path: &Path) -> Result<Option<u8>> {
     let mut header = [0u8; 4];
     let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
-    (read.is_ok() && header.starts_with(b"ID3")).then_some(header[3])
+    match read {
+        Ok(()) => Ok(header.starts_with(b"ID3").then_some(header[3])),
+        // Shorter than a tag's header: there is no tag.
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(could_not("read the start of", path, &error)),
+    }
 }
 
 /// The tag type to write for a file, chosen by extension.
@@ -501,7 +510,7 @@ pub fn set_source(path: &Path, url: &str) -> Result<()> {
     // It goes with the file's other frames; a file without any gets some.
     let tag = saying_source_in(frames_of(&file).unwrap_or_default(), url).into();
     file.insert_tag(tag);
-    let use_id3v23 = id3_version_of(path) != Some(4);
+    let use_id3v23 = id3_version_of(path)? != Some(4);
     // With no tag yet there is nothing in the file that was put there to be kept.
     let options = match tag_room(path)? {
         Some(room) => options_kept(&file, path, room, use_id3v23)?,
@@ -640,7 +649,7 @@ pub fn mark_cover(path: &Path, mark: &CoverMark) -> Result<()> {
         .tag_mut(tag_type)
         .ok_or_else(|| Error::internal("The file's tag vanished while it was being changed."))?;
     apply_mark(tag, mark);
-    file.save_to_path(path, options_as_written(path))
+    file.save_to_path(path, options_as_written(path)?)
         .map_err(|e| {
             Error::internal(format!(
                 "Could not write the cover mark to {}: {e}",
@@ -677,7 +686,7 @@ pub fn set_cover(path: &Path, cover: Option<&[u8]>) -> Result<()> {
                 .build(),
         );
     }
-    file.save_to_path(path, options_as_written(path))
+    file.save_to_path(path, options_as_written(path)?)
         .map_err(|e| {
             Error::internal(format!(
                 "Could not write the cover to {}: {e}",
@@ -793,6 +802,36 @@ mod tests {
         sample(&path);
         write(&path, &meta(), Some(&[0xFF, 0xD8, 1]), None).unwrap();
         assert_eq!(id3_version(&path), 3);
+    }
+
+    #[test]
+    fn the_version_a_file_was_written_with_is_read_or_the_change_is_not_made() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("song.mp3");
+        // A file that starts with no tag has none to keep, be it shorter
+        // than a tag's header or not.
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(id3_version_of(&path).unwrap(), None);
+        sample(&path);
+        assert_eq!(id3_version_of(&path).unwrap(), None);
+        write(&path, &several(), None, None).unwrap();
+        assert_eq!(id3_version_of(&path).unwrap(), Some(4));
+
+        // One that cannot be read to tell is no file without a tag: a change
+        // is refused rather than made as ID3v2.3, which cannot say the artists.
+        let gone = dir.path().join("gone.mp3");
+        let error = id3_version_of(&gone).unwrap_err();
+        assert!(
+            error.message.contains("read the start of"),
+            "{}",
+            error.message
+        );
+        let error = options_as_written(&gone).unwrap_err();
+        assert!(
+            error.message.contains("read the start of"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

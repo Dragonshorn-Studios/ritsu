@@ -596,6 +596,7 @@ function PlaylistReview({
                 <Field
                   size="small"
                   validationState={hasArtists(track.artist) ? 'none' : 'error'}
+                  validationMessage={hasArtists(track.artist) ? undefined : 'The track needs an artist.'}
                 >
                   <Input
                     size="small"
