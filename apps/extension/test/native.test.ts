@@ -244,6 +244,112 @@ describe('RitsuConnection', () => {
     connection.close();
   });
 
+  it('sends the album cover a lookup found with the download, and nothing when none was found', async () => {
+    const { connection } = await connect();
+    const request = connection.enqueue([{ url: 'https://youtu.be/x', track: null, coverUrl: undefined }]);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 1,
+      type: 'enqueue',
+      items: [{ url: 'https://youtu.be/x', track: null }],
+    });
+    reply(1, [job({})]);
+    await expect(request).resolves.toMatchObject([{ id: 1 }]);
+
+    const coverUrl = 'https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front';
+    const withCover = connection.enqueue([{ url: 'https://youtu.be/x', track: null, coverUrl }]);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 2,
+      type: 'enqueue',
+      items: [{ url: 'https://youtu.be/x', track: null, coverUrl }],
+    });
+    reply(2, [job({})]);
+    await expect(withCover).resolves.toMatchObject([{ id: 1 }]);
+    connection.close();
+  });
+
+  it('retries enqueue without the album cover when an app from before it refuses it, keeping the cover mark', async () => {
+    const { connection, disconnects } = await connect();
+    const mark = { isCover: false, originalArtist: '' };
+    const request = connection.enqueue([
+      {
+        url: 'https://youtu.be/x',
+        track: null,
+        cover: mark,
+        coverUrl: 'https://coverartarchive.org/release/x/front',
+      },
+    ]);
+    // What an app up to 0.1.10 answers: it knows `cover`, but not `coverUrl`.
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message:
+          'Ritsu did not understand that request (unknown field `coverUrl`, expected one of `url`, `track`, `cover`, `title`, `thumbnail`, `durationSec`).',
+      },
+    });
+    await Promise.resolve();
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 2,
+      type: 'enqueue',
+      items: [{ url: 'https://youtu.be/x', track: null, cover: mark }],
+    });
+    reply(2, [job({ id: 7 })]);
+    await expect(request).resolves.toMatchObject([{ id: 7 }]);
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
+  it('retries enqueue without the cover mark or the album cover when an app from before both refuses it under no id', async () => {
+    const { connection, disconnects } = await connect();
+    const request = connection.enqueue([
+      {
+        url: 'https://youtu.be/x',
+        track: null,
+        cover: { isCover: true, originalArtist: 'The Beatles' },
+        coverUrl: 'https://coverartarchive.org/release/x/front',
+      },
+    ]);
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message:
+          'Ritsu did not understand that request (unknown field `cover`, expected one of `url`, `track`, `title`, `thumbnail`, `durationSec`).',
+      },
+    });
+    await Promise.resolve();
+    // An app that does not know the mark does not know the cover address either.
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 2,
+      type: 'enqueue',
+      items: [{ url: 'https://youtu.be/x', track: null }],
+    });
+    reply(2, [job({ id: 8 })]);
+    await expect(request).resolves.toMatchObject([{ id: 8 }]);
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
+  it('does not retry enqueue when the album cover is refused for where it is', async () => {
+    const { connection } = await connect();
+    const request = connection.enqueue([
+      { url: 'https://youtu.be/x', track: null, coverUrl: 'https://i.ytimg.com/vi/x/maxresdefault.jpg' },
+    ]);
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: { code: 'invalid_request', message: 'An album cover can only come from the Cover Art Archive.' },
+    });
+    await expect(request).rejects.toMatchObject({
+      code: 'invalid_request',
+      message: 'An album cover can only come from the Cover Art Archive.',
+    });
+    expect(vi.mocked(fakePort.postMessage).mock.calls.length).toBe(1);
+    connection.close();
+  });
+
   it('asks for the history of links and gets jobs back', async () => {
     const { connection } = await connect();
     const history = connection.history(['https://youtu.be/x', 'https://youtu.be/y']);
@@ -264,6 +370,101 @@ describe('RitsuConnection', () => {
     const candidate = { artist: 'The Beatles', title: 'The Beatles - Here We Go (Official Video)', channel: null };
     reply(1, [candidate]);
     await expect(found).resolves.toEqual([candidate]);
+    connection.close();
+  });
+
+  it('asks MusicBrainz, through the app, for a track and then for the album of a match', async () => {
+    const { connection } = await connect();
+    const found = connection.lookup('Numb/Encore', 'Linkin Park; Jay-Z', 205);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 1,
+      type: 'lookup',
+      title: 'Numb/Encore',
+      artist: 'Linkin Park; Jay-Z',
+      durationSec: 205,
+    });
+    const match = {
+      recordingId: 'daccb724-8023-432a-854c-e0accb6c8678',
+      title: 'Numb / Encore',
+      artists: 'Jay-Z; Linkin Park',
+      disambiguation: 'explicit',
+      album: 'MTV Ultimate Mash-Ups Presents: Collision Course',
+      year: 2004,
+      trackNumber: 4,
+      trackCount: 7,
+      releaseType: 'ep',
+      country: 'US',
+      releaseId: '75886e2f-929f-4490-b1b1-bcf6ceec5714',
+      releaseGroupId: '8ef859e3-feb2-4dd1-93da-22b91280d768',
+      lengthSec: 205,
+      score: 81,
+    };
+    reply(1, [match]);
+    await expect(found).resolves.toEqual([match]);
+
+    // A title alone is asked for alone, and an empty artist is no artist.
+    const bare = connection.lookup('Here We Go', '');
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({ id: 2, type: 'lookup', title: 'Here We Go' });
+    reply(2, []);
+    await expect(bare).resolves.toEqual([]);
+
+    const details = connection.lookupRelease(match.releaseId, match.releaseGroupId);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 3,
+      type: 'lookupRelease',
+      releaseId: match.releaseId,
+      releaseGroupId: match.releaseGroupId,
+    });
+    const album = {
+      albumArtists: 'Jay-Z; Linkin Park',
+      genres: ['Nu metal'],
+      cover: 'data:image/jpeg;base64,/9j/',
+      coverUrl: 'https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front',
+    };
+    reply(3, album);
+    await expect(details).resolves.toEqual(album);
+    connection.close();
+  });
+
+  it('takes an older app’s refusal of the MusicBrainz lookup as "unsupported", not as trouble', async () => {
+    const { connection, disconnects } = await connect();
+    const found = connection.lookup('Here We Go');
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown variant `lookup`, expected …).',
+      },
+    });
+    await expect(found).rejects.toMatchObject({ code: 'unsupported' });
+    // Also when the refusal comes under no id, as a pre-0.1.1 app sends it.
+    const details = connection.lookupRelease('a09e24b5-e50c-4129-bc00-ff56a198dbbf');
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown variant `lookupRelease`, expected …).',
+      },
+    });
+    await expect(details).rejects.toMatchObject({ code: 'unsupported' });
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
+  it('says plainly when MusicBrainz could not be asked', async () => {
+    const { connection } = await connect();
+    const found = connection.lookup('Here We Go');
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: { code: 'unavailable', message: 'MusicBrainz is busy right now. Try again in a moment.' },
+    });
+    await expect(found).rejects.toMatchObject({
+      code: 'unavailable',
+      message: 'MusicBrainz is busy right now. Try again in a moment.',
+    });
     connection.close();
   });
 

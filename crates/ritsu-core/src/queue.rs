@@ -53,6 +53,31 @@ fn apply_progress(job: &mut Job, progress: DownloadProgress) {
     }
 }
 
+/// The cover a file is given. A download queued from a lookup names the
+/// album cover it found, fetched now that there is a file to put it in; when
+/// it cannot be had, the video's thumbnail goes in after all, as a download
+/// never fails over a cover.
+fn cover_for(
+    job: &Job,
+    thumbnail: Option<&[u8]>,
+    fetch: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let Some(address) = job.cover_url.as_deref() else {
+        return thumbnail.map(<[u8]>::to_vec);
+    };
+    match fetch(address) {
+        Ok(cover) => Some(cover),
+        Err(error) => {
+            log::warn!(
+                "job {}: the album cover at {address} could not be fetched, so the video's thumbnail is used: {}",
+                job.id,
+                error.message
+            );
+            thumbnail.map(<[u8]>::to_vec)
+        }
+    }
+}
+
 impl Worker {
     fn emit(&self, topic: &str, payload: &str) {
         if let Some(sink) = self.sink.get() {
@@ -144,7 +169,10 @@ impl Worker {
         job.eta_sec = None;
         job.set_status(JobStatus::Tagging);
         self.save(job)?;
-        let cover = output.cover.as_deref().map(fs::read).transpose()?;
+        let thumbnail = output.cover.as_deref().map(fs::read).transpose()?;
+        let cover = cover_for(job, thumbnail.as_deref(), |address| {
+            crate::covers::from_url(address).map(|cover| cover.jpeg)
+        });
         // The file is about to land in the library: hold the same lock the
         // reordering holds, so the folder stays still while it does.
         let _guard = self.library_write_lock.lock().expect("library write lock");
@@ -352,5 +380,47 @@ mod tests {
         assert_eq!(job.speed_bps, None);
         assert_eq!(job.eta_sec, None);
         assert_eq!(job.status, JobStatus::Queued);
+    }
+
+    #[test]
+    fn the_file_gets_the_album_cover_a_lookup_found_and_otherwise_the_thumbnail() {
+        let mut job = Job::new("https://youtu.be/x", crate::model::JobSource::App);
+        let thumbnail = [0xFF, 0xD8, 1, 2];
+        let album_cover = [0xFF, 0xD8, 9, 9];
+        // A download that names no album cover has the thumbnail, and asks for nothing.
+        let asked = std::cell::Cell::new(0);
+        assert_eq!(
+            cover_for(&job, Some(&thumbnail), |_| {
+                asked.set(asked.get() + 1);
+                Ok(album_cover.to_vec())
+            }),
+            Some(thumbnail.to_vec())
+        );
+        assert_eq!(asked.get(), 0);
+
+        // One from a lookup gets the album cover it named.
+        job.cover_url = Some("https://coverartarchive.org/release/x/front".into());
+        let fetch = |address: &str| {
+            assert_eq!(address, "https://coverartarchive.org/release/x/front");
+            Ok(album_cover.to_vec())
+        };
+        assert_eq!(
+            cover_for(&job, Some(&thumbnail), fetch),
+            Some(album_cover.to_vec())
+        );
+        // Also when there is no thumbnail to speak of.
+        assert_eq!(cover_for(&job, None, fetch), Some(album_cover.to_vec()));
+
+        // An album cover that cannot be had costs the file its thumbnail, not its download.
+        let missing = |_: &str| {
+            Err(Error::unavailable(
+                "Could not download the image (HTTP 404).",
+            ))
+        };
+        assert_eq!(
+            cover_for(&job, Some(&thumbnail), missing),
+            Some(thumbnail.to_vec())
+        );
+        assert_eq!(cover_for(&job, None, missing), None);
     }
 }

@@ -23,7 +23,8 @@
         "cover": { "isCover": false, "originalArtist": "" },
         "title": "Rick Astley - Never Gonna Give You Up (Official Video)",
         "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
-        "durationSec": 213
+        "durationSec": 213,
+        "coverUrl": "https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front"
       },
       {
         "url": "https://www.youtube.com/watch?v=abc123DEF-_",
@@ -43,5 +44,18 @@
       "https://www.youtube.com/watch?v=abc123DEF-_"
     ]
   },
-  { "id": 8, "type": "findOriginal", "title": "Here We Go" }
+  { "id": 8, "type": "findOriginal", "title": "Here We Go" },
+  {
+    "id": 9,
+    "type": "lookup",
+    "title": "Numb/Encore",
+    "artist": "Linkin Park; Jay-Z",
+    "durationSec": 205
+  },
+  {
+    "id": 10,
+    "type": "lookupRelease",
+    "releaseId": "75886e2f-929f-4490-b1b1-bcf6ceec5714",
+    "releaseGroupId": "8ef859e3-feb2-4dd1-93da-22b91280d768"
+  }
 ]

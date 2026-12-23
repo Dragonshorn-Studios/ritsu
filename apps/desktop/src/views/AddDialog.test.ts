@@ -107,4 +107,11 @@ describe('the add dialog', () => {
     expect(openedWith(video).match(/Several artists: separate them with ;/g)).toHaveLength(2);
     expect(openedWith(playlist)).toContain('Several artists: separate them with ;');
   });
+
+  it('offers to look a video up on MusicBrainz, where a playlist has no tags of one track to fill', () => {
+    expect(openedWith(video)).toContain('Look up on MusicBrainz');
+    // Until a match is chosen, the video's thumbnail is what is shown.
+    expect(openedWith(video)).not.toContain('Video thumbnail');
+    expect(openedWith(playlist)).not.toContain('Look up on MusicBrainz');
+  });
 });

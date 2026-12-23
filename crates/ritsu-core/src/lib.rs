@@ -17,6 +17,7 @@ pub mod library;
 pub mod mediamonkey;
 pub mod metadata;
 pub mod model;
+pub mod musicbrainz;
 pub mod native_host;
 pub mod paths;
 pub mod process;

@@ -320,6 +320,12 @@ pub struct Job {
     /// The tags are still guesses and must be looked up before downloading.
     #[serde(skip)]
     pub probe_pending: bool,
+    /// Where the whole album cover is, on the Cover Art Archive, to go into
+    /// the file in place of the video's thumbnail: set when a download is
+    /// queued from a form that found its cover by a lookup. It is not sent
+    /// to a form, which gets the thumbnail to show.
+    #[serde(skip)]
+    pub cover_url: Option<String>,
 }
 
 impl Job {
@@ -350,6 +356,7 @@ impl Job {
             updated_at: now,
             finished_at: None,
             probe_pending: true,
+            cover_url: None,
         }
     }
 
@@ -491,6 +498,12 @@ pub struct EnqueueItem {
     pub thumbnail: Option<String>,
     #[serde(default)]
     pub duration_sec: Option<u64>,
+    /// Where the whole album cover is, on the Cover Art Archive and nowhere
+    /// else, to go into the file in place of the video's thumbnail. It is
+    /// fetched when the file is tagged, and when it cannot be, the thumbnail
+    /// is used after all.
+    #[serde(default)]
+    pub cover_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +544,27 @@ pub enum NativeRequest {
         id: u64,
         title: String,
     },
+    /// Tracks MusicBrainz holds that may be this one, the ones that say most
+    /// about them first: [`musicbrainz::TrackMatch`]es. The length of the
+    /// video tells one recording of a song from another.
+    #[serde(rename_all = "camelCase")]
+    Lookup {
+        id: u64,
+        title: String,
+        #[serde(default)]
+        artist: Option<String>,
+        #[serde(default)]
+        duration_sec: Option<u64>,
+    },
+    /// What the album of a match says about itself, asked for once the match
+    /// is chosen: [`musicbrainz::ReleaseDetails`].
+    #[serde(rename_all = "camelCase")]
+    LookupRelease {
+        id: u64,
+        release_id: String,
+        #[serde(default)]
+        release_group_id: Option<String>,
+    },
     Show {
         id: u64,
     },
@@ -546,6 +580,8 @@ impl NativeRequest {
             | Self::History { id, .. }
             | Self::Cancel { id, .. }
             | Self::FindOriginal { id, .. }
+            | Self::Lookup { id, .. }
+            | Self::LookupRelease { id, .. }
             | Self::Show { id } => *id,
         }
     }
@@ -670,9 +706,36 @@ mod tests {
                             original_artist: "The Beatles".into()
                         })
                     );
+                    // Where the first download's album cover is, in full.
+                    assert_eq!(
+                        items[0].cover_url.as_deref(),
+                        Some("https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front")
+                    );
+                    assert_eq!(items[1].cover_url, None);
                 }
                 NativeRequest::Cancel { job_id, .. } => assert_eq!(*job_id, 7),
                 NativeRequest::FindOriginal { title, .. } => assert_eq!(title, "Here We Go"),
+                NativeRequest::Lookup {
+                    title,
+                    artist,
+                    duration_sec,
+                    ..
+                } => {
+                    assert_eq!(title, "Numb/Encore");
+                    assert_eq!(artist.as_deref(), Some("Linkin Park; Jay-Z"));
+                    assert_eq!(*duration_sec, Some(205));
+                }
+                NativeRequest::LookupRelease {
+                    release_id,
+                    release_group_id,
+                    ..
+                } => {
+                    assert_eq!(release_id, "75886e2f-929f-4490-b1b1-bcf6ceec5714");
+                    assert_eq!(
+                        release_group_id.as_deref(),
+                        Some("8ef859e3-feb2-4dd1-93da-22b91280d768")
+                    );
+                }
                 NativeRequest::History { urls, .. } => {
                     assert_eq!(urls.len(), 2);
                     assert!(urls[0].starts_with("https://"));
@@ -690,6 +753,41 @@ mod tests {
             let encoded = serde_json::to_value(&response).unwrap();
             assert_eq!(encoded, *raw);
         }
+    }
+
+    #[test]
+    fn a_lookup_s_answer_decodes_as_what_the_forms_are_sent() {
+        let responses = fixture("native-responses.json");
+        let data = |id: i64| {
+            responses
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|response| response["id"] == id)
+                .unwrap_or_else(|| panic!("the fixture answers request {id}"))["data"]
+                .clone()
+        };
+
+        let found: Vec<crate::musicbrainz::TrackMatch> = serde_json::from_value(data(10)).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].title, "Numb / Encore");
+        assert_eq!(found[0].release_type, crate::musicbrainz::ReleaseType::Ep);
+        assert_eq!(
+            found[1].disambiguation.as_deref(),
+            Some("live, 2008-06-29 - National Bowl, Milton Keynes, UK")
+        );
+
+        let details: crate::musicbrainz::ReleaseDetails = serde_json::from_value(data(11)).unwrap();
+        assert_eq!(details.album_artists, "Linkin Park");
+        assert_eq!(details.genres, ["Alternative metal", "Nu metal"]);
+        assert_eq!(
+            details.cover_url.as_deref(),
+            Some("https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front")
+        );
+        assert!(details
+            .cover
+            .as_deref()
+            .is_some_and(|cover| cover.starts_with("data:image/jpeg;base64,")));
     }
 
     #[test]

@@ -147,10 +147,15 @@ pub fn from_clipboard() -> Result<Cover> {
 
 /// Downloads a cover from the web.
 pub fn from_url(url: &str) -> Result<Cover> {
+    from_url_within(url, std::time::Duration::from_secs(30))
+}
+
+/// [`from_url`], giving up after `timeout`.
+pub fn from_url_within(url: &str, timeout: std::time::Duration) -> Result<Cover> {
     let url = crate::util::validate_http_url(url)?;
     let response = reqwest::blocking::Client::builder()
         .user_agent(concat!("ritsu/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(timeout)
         .build()?
         .get(&url)
         .send()

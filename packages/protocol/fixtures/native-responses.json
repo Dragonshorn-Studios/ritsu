@@ -206,5 +206,53 @@
         "finishedAt": 1790000189
       }
     ]
+  },
+  {
+    "id": 10,
+    "ok": true,
+    "data": [
+      {
+        "recordingId": "daccb724-8023-432a-854c-e0accb6c8678",
+        "title": "Numb / Encore",
+        "artists": "Jay-Z; Linkin Park",
+        "disambiguation": "explicit",
+        "album": "MTV Ultimate Mash-Ups Presents: Collision Course",
+        "year": 2004,
+        "trackNumber": 4,
+        "trackCount": 7,
+        "releaseType": "ep",
+        "country": "US",
+        "releaseId": "75886e2f-929f-4490-b1b1-bcf6ceec5714",
+        "releaseGroupId": "8ef859e3-feb2-4dd1-93da-22b91280d768",
+        "lengthSec": 205,
+        "score": 81
+      },
+      {
+        "recordingId": "26cf2dd0-cf73-47a1-802f-6b9f65faa100",
+        "title": "Numb/Encore (live version)",
+        "artists": "Linkin Park",
+        "disambiguation": "live, 2008-06-29 - National Bowl, Milton Keynes, UK",
+        "album": "Road to Revolution: Live at Milton Keynes",
+        "year": 2008,
+        "trackNumber": 4,
+        "trackCount": 10,
+        "releaseType": "album",
+        "country": "GB",
+        "releaseId": "16387596-f168-44de-895a-1553562ccd2e",
+        "releaseGroupId": "019cf9dc-3dd5-34fe-a7f1-a13a7f18831b",
+        "lengthSec": 183,
+        "score": 88
+      }
+    ]
+  },
+  {
+    "id": 11,
+    "ok": true,
+    "data": {
+      "albumArtists": "Linkin Park",
+      "genres": ["Alternative metal", "Nu metal"],
+      "cover": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD",
+      "coverUrl": "https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front"
+    }
   }
 ]

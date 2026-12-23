@@ -210,8 +210,57 @@ export const enqueueItemSchema = z.object({
   title: z.string().max(1000).optional(),
   thumbnail: z.string().max(2000).nullable().optional(),
   durationSec: z.number().nonnegative().nullable().optional(),
+  /**
+   * Where the whole album cover is, on the Cover Art Archive, to go into the
+   * file in place of the video's thumbnail. Sent only after a lookup found the
+   * cover, and left out again when an app from before it was known refuses it.
+   */
+  coverUrl: z.string().min(1).max(2000).optional(),
 });
 export type EnqueueItem = z.infer<typeof enqueueItemSchema>;
+
+/**
+ * A recording MusicBrainz holds that may be the track, on the release that
+ * says most about it: the one to take the album, its artists, the year and
+ * the track number from. Artists are `;` between them, as every artist field.
+ */
+export const trackMatchSchema = z.object({
+  recordingId: z.string().min(1).max(64),
+  title: z.string().max(500),
+  artists: z.string().max(500),
+  /** What MusicBrainz adds to tell the recording from another of the same title; null when it says nothing. */
+  disambiguation: z.string().max(500).nullable(),
+  /** The release the track is on. */
+  album: z.string().max(500),
+  year: z.number().int().min(0).max(9999).nullable(),
+  trackNumber: z.number().int().nonnegative().max(9999).nullable(),
+  /** How many tracks the disc with this one on it has. */
+  trackCount: z.number().int().nonnegative().nullable(),
+  releaseType: z.enum(['album', 'ep', 'single', 'other']),
+  /** Where the release came out, as its ISO code; `XW` is the whole world. */
+  country: z.string().max(8).nullable(),
+  /** Of the release the match is on; names its cover on the Cover Art Archive. */
+  releaseId: z.string().min(1).max(64),
+  releaseGroupId: z.string().min(1).max(64),
+  /** How long the recording is. */
+  lengthSec: z.number().nonnegative().nullable(),
+  /** How well MusicBrainz finds that the recording fits the search, 0 to 100. */
+  score: z.number().int().min(0).max(100),
+});
+export type TrackMatch = z.infer<typeof trackMatchSchema>;
+
+/** What the album of a match says about itself, for finishing the tags from it. */
+export const releaseDetailsSchema = z.object({
+  /** The album's artists, `;` between them; empty when the release names none. */
+  albumArtists: z.string().max(500),
+  /** From the most agreed upon to the least. */
+  genres: z.array(z.string().max(200)).max(50),
+  /** A small copy of the album's cover as a JPEG `data:` URL, for a form to show; null when there is none. */
+  cover: z.string().max(1_000_000).nullable(),
+  /** Where the whole cover is, to go into the file; null when there is none. */
+  coverUrl: z.string().max(2000).nullable(),
+});
+export type ReleaseDetails = z.infer<typeof releaseDetailsSchema>;
 
 export const errorCodeSchema = z.enum([
   'invalid_request',
@@ -264,6 +313,29 @@ export const nativeRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('findOriginal'),
     title: z.string().trim().min(1).max(500),
   }),
+  /**
+   * Tracks MusicBrainz holds that may be this one, the ones that say most
+   * about them first. Answered with [`TrackMatch`](trackMatchSchema)es. The
+   * video's length, when it is known, tells one recording of a song from
+   * another.
+   */
+  z.object({
+    id: z.number().int().nonnegative(),
+    type: z.literal('lookup'),
+    title: z.string().trim().min(1).max(500),
+    artist: z.string().max(500).optional(),
+    durationSec: z.number().nonnegative().optional(),
+  }),
+  /**
+   * What the album of a match says about itself, asked for once the match is
+   * chosen. Answered with [`ReleaseDetails`](releaseDetailsSchema).
+   */
+  z.object({
+    id: z.number().int().nonnegative(),
+    type: z.literal('lookupRelease'),
+    releaseId: z.string().min(1).max(64),
+    releaseGroupId: z.string().min(1).max(64).optional(),
+  }),
 ]);
 export type NativeRequest = z.infer<typeof nativeRequestSchema>;
 
@@ -293,4 +365,5 @@ export type NativeEvent = z.infer<typeof nativeEventSchema>;
 export * from './artists';
 export * from './cover';
 export * from './format';
+export * from './lookup';
 export * from './playlist';

@@ -1421,7 +1421,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .all(|(x, y)| text(*x).eq_ignore_ascii_case(&text(*y)))
 }
 
-fn data_url(mime: &str, data: &[u8]) -> String {
+pub(crate) fn data_url(mime: &str, data: &[u8]) -> String {
     format!(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(data)

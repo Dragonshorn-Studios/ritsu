@@ -29,7 +29,6 @@ import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
   ARTISTS_HINT,
   countOf,
-  coverAsked,
   describeJob,
   entryTrack,
   trackLabel,
@@ -48,6 +47,8 @@ import {
   type OriginalArtistCandidate,
   type PlaylistEntry,
   type PlaylistInfo,
+  type ReleaseDetails,
+  type TrackMatch,
   type TrackMeta,
 } from '@ritsu/protocol';
 
@@ -55,17 +56,19 @@ import { extension } from '../shared/browser';
 import { RitsuConnection, RitsuError, toRitsuError } from '../shared/native';
 import { classifyLink, looksLikeLink, pageKey } from '../shared/youtube';
 import { CoverFields } from './CoverFields';
+import { LookupFields, type LookupSource } from './LookupFields';
 import {
   after,
   againOf,
   downloadsOf,
   editOf,
+  formItems,
   justVideo,
   openPage,
   reviewOf,
   reviewItems,
   singleAlbum,
-  tagsOf,
+  withMatch,
   type Form,
   type PageSource,
   type PageState,
@@ -106,6 +109,10 @@ const useStyles = makeStyles({
     borderRadius: '6px',
     backgroundColor: 'rgba(128, 128, 128, 0.2)',
   },
+  // The album cover a lookup found, square where the video's thumbnail is wide,
+  // with the way back to the thumbnail under it.
+  albumCover: { aspectRatio: '1 / 1' },
+  albumCoverColumn: { display: 'flex', flexDirection: 'column', flexShrink: 0, ...shorthands.gap('4px') },
   videoTitle: { fontSize: '13px', fontWeight: 600, overflowWrap: 'anywhere' },
   // A playlist the video's link named, offered beside the video.
   playlist: { display: 'flex', ...shorthands.gap('10px'), alignItems: 'center', marginTop: '12px', minWidth: 0 },
@@ -188,23 +195,32 @@ function TrackFields({
   value,
   single,
   cover,
+  durationSec,
+  lookup,
   onChange,
   onSingleChange,
   onCover,
+  onMatch,
   onFind,
 }: {
   value: TrackMeta;
   single: boolean;
   /** What the video is said to be a cover of. */
   cover: CoverMark;
+  /** How long the video is, for the lookup. */
+  durationSec: number | null;
+  /** Asks the app what MusicBrainz holds for the track. */
+  lookup: LookupSource;
   onChange: (track: TrackMeta) => void;
   onSingleChange: (single: boolean) => void;
   onCover: (cover: CoverMark) => void;
+  /** A match was chosen: the track is filled from it and its album. */
+  onMatch: (match: TrackMatch, details: ReleaseDetails) => void;
   /** Asks the app whom the song was originally by. */
   onFind: (title: string) => Promise<OriginalArtistCandidate[]>;
 }) {
   const styles = useStyles();
-  const text = (field: 'title' | 'artist' | 'album') => (
+  const text = (field: 'title' | 'artist' | 'album' | 'albumArtist' | 'genre') => (
     _event: ChangeEvent<HTMLInputElement>,
     data: { value: string },
   ) => onChange({ ...value, [field]: data.value });
@@ -230,6 +246,10 @@ function TrackFields({
       >
         <Input size="small" value={value.artist} onChange={text('artist')} />
       </Field>
+      {/* What MusicBrainz holds for the track; a match fills the fields below from itself. */}
+      <div className={styles.wide}>
+        <LookupFields track={value} durationSec={durationSec} source={lookup} onMatch={onMatch} />
+      </div>
       <Field className={styles.wide} size="small" label="Album">
         {/* A single's album follows its title, so there is nothing to type. */}
         <Input
@@ -238,6 +258,9 @@ function TrackFields({
           onChange={text('album')}
           disabled={single}
         />
+      </Field>
+      <Field className={styles.wide} size="small" label="Album artist" hint={ARTISTS_HINT}>
+        <Input size="small" value={value.albumArtist} onChange={text('albumArtist')} />
       </Field>
       {/* What the app worked out from the titles, to change: the file is
           marked from what is said here when it is downloaded. */}
@@ -269,6 +292,9 @@ function TrackFields({
           value={value.year === null ? '' : String(value.year)}
           onChange={(_, data) => onChange({ ...value, year: count(data.value) })}
         />
+      </Field>
+      <Field className={styles.wide} size="small" label="Genre">
+        <Input size="small" value={value.genre} onChange={text('genre')} />
       </Field>
       <Checkbox
         className={styles.wide}
@@ -600,6 +626,16 @@ export function App() {
             onTrack={(track) => setState({ ...state, track })}
             onSingle={(single) => setState({ ...state, single })}
             onCover={(cover) => setState({ ...state, cover })}
+            lookup={{
+              lookup: (track, durationSec) =>
+                connection.current!.lookup(track.title, track.artist || undefined, durationSec ?? undefined),
+              release: (match) => connection.current!.lookupRelease(match.releaseId, match.releaseGroupId),
+            }}
+            // The form takes the track as the match and its album give it, cover included.
+            onMatch={(match, details) =>
+              setState((current) => (current.kind === 'form' ? withMatch(current, match, details) : current))
+            }
+            onAlbumCover={(albumCover) => setState({ ...state, albumCover })}
             find={(title) => connection.current!.findOriginal(title)}
             onAgain={() => void open(state.probe.url, { again: true })}
             onBack={() => leave(state.back)}
@@ -752,6 +788,9 @@ function FormView({
   onTrack,
   onSingle,
   onCover,
+  lookup,
+  onMatch,
+  onAlbumCover,
   find,
   onAgain,
   onBack,
@@ -762,6 +801,12 @@ function FormView({
   onTrack: (track: TrackMeta) => void;
   onSingle: (single: boolean) => void;
   onCover: (cover: CoverMark) => void;
+  /** Asks the app what MusicBrainz holds for the track. */
+  lookup: LookupSource;
+  /** A match was chosen: the track is filled from it and its album, which brings its cover. */
+  onMatch: (match: TrackMatch, details: ReleaseDetails) => void;
+  /** Shows the album cover a lookup found in place of the video's thumbnail, or goes back to the thumbnail. */
+  onAlbumCover: (cover: { preview: string; url: string } | null) => void;
   /** Asks the app whom a song was originally by. */
   find: (title: string) => Promise<OriginalArtistCandidate[]>;
   onAgain: () => void;
@@ -778,7 +823,24 @@ function FormView({
     <>
       <div className={styles.body}>
         <div className={styles.video}>
-          {state.probe.thumbnail ? (
+          {state.albumCover ? (
+            // The album cover a match brought, square, with the way back under it.
+            <div className={styles.albumCoverColumn}>
+              <img
+                src={state.albumCover.preview}
+                alt="Album cover"
+                className={mergeClasses(styles.thumb, styles.albumCover)}
+              />
+              <Button
+                appearance="subtle"
+                size="small"
+                title="Show the video’s thumbnail again, and put that into the file"
+                onClick={() => onAlbumCover(null)}
+              >
+                Video thumbnail
+              </Button>
+            </div>
+          ) : state.probe.thumbnail ? (
             <img src={state.probe.thumbnail} alt="" className={styles.thumb} />
           ) : (
             <div className={styles.thumb} />
@@ -804,9 +866,12 @@ function FormView({
           value={state.track}
           single={state.single}
           cover={state.cover}
+          durationSec={state.probe.durationSec}
+          lookup={lookup}
           onChange={onTrack}
           onSingleChange={onSingle}
           onCover={onCover}
+          onMatch={onMatch}
           onFind={find}
         />
       </div>
@@ -827,21 +892,7 @@ function FormView({
           className={styles.grow}
           icon={state.checking ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
           disabled={state.checking || !state.track.title.trim() || !hasArtists(state.track.artist)}
-          onClick={() => {
-            // What the controls say about the cover once the titles said
-            // anything; left to the titles when neither does.
-            const cover = coverAsked(state.cover, state.probe.cover);
-            onDownload([
-              {
-                url: state.probe.url,
-                track: tagsOf(state.track, state.single),
-                ...(cover ? { cover } : {}),
-                title: state.probe.title,
-                thumbnail: state.probe.thumbnail,
-                durationSec: state.probe.durationSec,
-              },
-            ]);
-          }}
+          onClick={() => onDownload(formItems(state))}
         >
           {choice?.video ?? 'Download MP3'}
         </Button>

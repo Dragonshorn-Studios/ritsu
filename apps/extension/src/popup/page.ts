@@ -3,7 +3,9 @@
  * from the window itself so the rules can be tested without one.
  */
 import {
+  applied,
   batchFor,
+  coverAsked,
   coverFrom,
   isAlbumPlaylist,
   isActive,
@@ -15,6 +17,8 @@ import {
   type PlaylistEntry,
   type PlaylistInfo,
   type ProbeResult,
+  type ReleaseDetails,
+  type TrackMatch,
   type TrackMeta,
 } from '@ritsu/protocol';
 
@@ -33,6 +37,12 @@ export type Form = {
   single: boolean;
   /** What the video is said to be a cover of: what the app worked out from the titles, until it is changed. */
   cover: CoverMark;
+  /**
+   * The album cover a lookup found: shown in place of the video's thumbnail,
+   * and put into the file. Null until a match that has one is chosen, and
+   * once the thumbnail is gone back to.
+   */
+  albumCover?: { preview: string; url: string } | null;
   /**
    * The form came from what the app said last time, and the app has not said
    * yet whether this video is already waiting or in the library; the
@@ -160,6 +170,36 @@ export function editOf(job: Job): Form {
     checking: false,
     back: { kind: 'saved', job },
   };
+}
+
+/** The form once a match was chosen for its track: filled from the match and its album, cover and all. */
+export function withMatch(form: Form, match: TrackMatch, details: ReleaseDetails): Form {
+  return {
+    ...form,
+    track: applied(form.track, match, details),
+    // The album is the match's now, and is no longer made from the title.
+    single: false,
+    albumCover: details.cover && details.coverUrl ? { preview: details.cover, url: details.coverUrl } : null,
+  };
+}
+
+/** What the form asks the app to download. */
+export function formItems(form: Form): EnqueueItem[] {
+  // What the controls say about the cover once the titles said anything;
+  // left to the titles when neither does.
+  const cover = coverAsked(form.cover, form.probe.cover);
+  return [
+    {
+      url: form.probe.url,
+      track: tagsOf(form.track, form.single),
+      ...(cover ? { cover } : {}),
+      title: form.probe.title,
+      thumbnail: form.probe.thumbnail,
+      durationSec: form.probe.durationSec,
+      // The album cover a lookup found goes into the file in place of the thumbnail.
+      ...(form.albumCover ? { coverUrl: form.albumCover.url } : {}),
+    },
+  ];
 }
 
 /** What the popup may ask. */

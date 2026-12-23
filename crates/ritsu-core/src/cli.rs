@@ -17,11 +17,12 @@ use crate::engine::{EngineKind, EngineManager, EnginePhase};
 use crate::error::{Error, Result};
 use crate::library::Library;
 use crate::metadata;
+use crate::musicbrainz;
 use crate::paths::AppPaths;
 use crate::util::validate_http_url;
 use crate::ytdlp::CancelToken;
 
-const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | find-original <title> | download <url> --library <folder>>";
+const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | find-original <title> | lookup <title> [--artist <name>] [--duration <sec>] | lookup-release <release id> <release group id> | download <url> --library <folder>>";
 
 /// Runs a command and returns a process exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -35,6 +36,14 @@ pub fn run(args: &[String]) -> i32 {
         Some("find-original") => match args.get(1) {
             Some(title) => find_original(title),
             None => Err(Error::invalid_request(USAGE)),
+        },
+        Some("lookup") => match args.get(1) {
+            Some(title) => lookup(title, &args[2..]),
+            None => Err(Error::invalid_request(USAGE)),
+        },
+        Some("lookup-release") => match (args.get(1), args.get(2)) {
+            (Some(release), Some(group)) => lookup_release(release, group),
+            _ => Err(Error::invalid_request(USAGE)),
         },
         Some("download") => match args.get(1) {
             Some(url) => download(url, &args[2..]),
@@ -99,6 +108,45 @@ fn probe(url: &str) -> Result<String> {
 fn find_original(title: &str) -> Result<String> {
     let ytdlp = EngineManager::new(AppPaths::detect()?).resolve()?;
     Ok(serde_json::to_string_pretty(&ytdlp.search(title, 6)?)?)
+}
+
+/// The tracks MusicBrainz holds that may be the song, the ones that say most
+/// about them first. The video's length, when given, tells one take from another.
+fn lookup(title: &str, rest: &[String]) -> Result<String> {
+    let option = |name: &str| {
+        rest.iter()
+            .position(|arg| arg == name)
+            .and_then(|at| rest.get(at + 1))
+    };
+    let artist = option("--artist").cloned();
+    let duration = match option("--duration") {
+        Some(seconds) => Some(
+            seconds
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| Error::invalid_request("--duration is a number of seconds."))?,
+        ),
+        None => None,
+    };
+    let found = musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.search(
+        title,
+        artist.as_deref(),
+        duration,
+    )?;
+    Ok(serde_json::to_string_pretty(&found)?)
+}
+
+/// What the album of a match says about itself. The cover itself is not
+/// printed, only how large it is and where the whole one is.
+fn lookup_release(release_id: &str, group_id: &str) -> Result<String> {
+    let details =
+        musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.release(release_id, Some(group_id))?;
+    Ok(serde_json::to_string_pretty(&json!({
+        "albumArtists": details.album_artists,
+        "genres": details.genres,
+        "coverBytes": details.cover.as_deref().map(|cover| cover.len() * 3 / 4),
+        "coverUrl": details.cover_url,
+    }))?)
 }
 
 fn download(url: &str, rest: &[String]) -> Result<String> {

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 
 import {
   IDS,
@@ -17,6 +18,8 @@ import {
   playlistSummary,
   pongSchema,
   probeResultSchema,
+  releaseDetailsSchema,
+  trackMatchSchema,
   trackMetaSchema,
   type PlaylistInfo,
   type ProbeResult,
@@ -73,6 +76,53 @@ describe('fixtures decode on the TypeScript side', () => {
     // Only a whole mark says anything.
     expect(enqueueItemSchema.safeParse({ ...item, cover: { isCover: true } }).success).toBe(false);
     expect(enqueueItemSchema.safeParse({ ...item, cover: { originalArtist: 'The Beatles' } }).success).toBe(false);
+    // A download may say where its album cover is, in full, or say nothing.
+    const coverUrl = 'https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front';
+    expect(enqueueItemSchema.parse({ ...item, coverUrl }).coverUrl).toBe(coverUrl);
+    expect(enqueueItemSchema.parse(item)).not.toHaveProperty('coverUrl');
+  });
+
+  it('asks MusicBrainz for a track, and then for the album of the match chosen', () => {
+    expect(
+      nativeRequestSchema.safeParse({ id: 9, type: 'lookup', title: 'Numb/Encore', artist: 'Linkin Park; Jay-Z', durationSec: 205 }).success,
+    ).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 9, type: 'lookup', title: 'Numb/Encore' }).success).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 9, type: 'lookup', title: '  ' }).success).toBe(false);
+    expect(nativeRequestSchema.safeParse({ id: 9, type: 'lookup', title: 'Numb/Encore', artist: '' }).success).toBe(true);
+    expect(
+      nativeRequestSchema.safeParse({ id: 10, type: 'lookupRelease', releaseId: 'a'.repeat(36), releaseGroupId: 'b'.repeat(36) }).success,
+    ).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 10, type: 'lookupRelease', releaseId: 'a'.repeat(36) }).success).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 10, type: 'lookupRelease' }).success).toBe(false);
+  });
+
+  it("a lookup's answer decodes as what a form fills itself from", () => {
+    const responses = fixture('native-responses.json') as Array<{ id: number; data?: unknown }>;
+    const data = (id: number): unknown => responses.find((response) => response.id === id)?.data;
+
+    const found = z.array(trackMatchSchema).parse(data(10));
+    expect(found.map((match) => match.title)).toEqual(['Numb / Encore', 'Numb/Encore (live version)']);
+    expect(found[0]).toMatchObject({
+      artists: 'Jay-Z; Linkin Park',
+      album: 'MTV Ultimate Mash-Ups Presents: Collision Course',
+      releaseType: 'ep',
+      year: 2004,
+      trackNumber: 4,
+      trackCount: 7,
+      lengthSec: 205,
+      score: 81,
+    });
+    expect(trackMatchSchema.safeParse({ ...found[0], releaseType: 'lp' }).success).toBe(false);
+    expect(trackMatchSchema.safeParse({ ...found[0], score: 101 }).success).toBe(false);
+
+    expect(releaseDetailsSchema.parse(data(11))).toEqual({
+      albumArtists: 'Linkin Park',
+      genres: ['Alternative metal', 'Nu metal'],
+      cover: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD',
+      coverUrl: 'https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front',
+    });
+    // An album with no cover, or that names no artists, says so with nulls and an empty list.
+    expect(releaseDetailsSchema.safeParse({ albumArtists: '', genres: [], cover: null, coverUrl: null }).success).toBe(true);
   });
 
   it('asks after the original artist of a named song', () => {
