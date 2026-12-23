@@ -227,6 +227,7 @@ function TrackFields({
         required
         hint={ARTISTS_HINT}
         validationState={hasArtists(value.artist) ? 'none' : 'error'}
+        validationMessage={hasArtists(value.artist) ? undefined : 'The track needs an artist.'}
       >
         <Input size="small" value={value.artist} onChange={text('artist')} />
       </Field>

@@ -107,4 +107,14 @@ describe('the add dialog', () => {
     expect(openedWith(video).match(/Several artists: separate them with ;/g)).toHaveLength(2);
     expect(openedWith(playlist)).toContain('Several artists: separate them with ;');
   });
+
+  it('says why a track of a playlist cannot be downloaded, which turns red without a word otherwise', () => {
+    const first = entries.map((entry, at) =>
+      at === 0 ? { ...entry, track: { ...meta, artist: ' ; ' } } : entry,
+    );
+    const nameless = { ...playlist, entries: first };
+    // Under the one track with no artist, and under no other.
+    expect(openedWith(nameless).match(/The track needs an artist\./g)).toHaveLength(1);
+    expect(openedWith(playlist)).not.toContain('The track needs an artist.');
+  });
 });

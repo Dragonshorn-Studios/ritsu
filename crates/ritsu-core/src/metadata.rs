@@ -495,9 +495,16 @@ fn take_credit(text: &str) -> (String, Vec<String>) {
         return (text.to_string(), Vec::new());
     }
     let after = &text[marker.end()..];
-    let end = after
+    let mut end = after
         .find(|c: char| OPENS.contains(c))
         .unwrap_or(after.len());
+    // A dash with a space on either side ends the names, as it ends a name;
+    // "Jay-Z" does not.
+    for dash in [" - ", " – ", " — "] {
+        if let Some(at) = after[..end].find(dash) {
+            end = at;
+        }
+    }
     let names = credited_names(after[..end].trim());
     if names.is_empty() {
         return (text.to_string(), Vec::new());
@@ -510,7 +517,8 @@ fn take_credit(text: &str) -> (String, Vec<String>) {
 
 /// The names a bracketed group credits, when it is a credit and something
 /// precedes it. The brackets may take more than one byte each, as the CJK
-/// ones do.
+/// ones do. A credit with a bracket of its own in it is not read: where its
+/// names end cannot be told.
 fn credit_in_brackets(group: &str, preceded: bool) -> Vec<String> {
     let open = group.chars().next().map_or(0, char::len_utf8);
     let close = group.chars().next_back().map_or(0, char::len_utf8);
@@ -521,6 +529,9 @@ fn credit_in_brackets(group: &str, preceded: bool) -> Vec<String> {
     else {
         return Vec::new();
     };
+    if inner.chars().any(|ch| OPENS.contains(ch)) {
+        return Vec::new();
+    }
     credited_names(inner[marker.end()..].trim())
 }
 
@@ -1297,6 +1308,21 @@ mod tests {
         assert_eq!(
             credit(&long, "Main"),
             ("Main; B".into(), long.replace(" feat. B", ""))
+        );
+        // A dash with a space on either side ends the names; "Jay-Z" does not.
+        assert_eq!(
+            credit("Song feat. B - Live at Wembley", "Main"),
+            ("Main; B".into(), "Song - Live at Wembley".into())
+        );
+        assert_eq!(
+            credit("Song ft. Jay-Z (Live)", "Main"),
+            ("Main; Jay-Z".into(), "Song (Live)".into())
+        );
+        // A credit with a bracket of its own in it is not read, as where its
+        // names end cannot be told.
+        assert_eq!(
+            credit("Song (feat. B [Remix])", "Main"),
+            ("Main".into(), "Song (feat. B [Remix])".into())
         );
 
         // A word that starts the title names no one: "Featuring You" may be the song.
