@@ -258,6 +258,10 @@ export class RitsuConnection {
           if (parsed.success) {
             resolve(parsed.data);
           } else {
+            console.warn(
+              `Ritsu answered request ${id} in a shape this extension does not know:`,
+              z.prettifyError(parsed.error),
+            );
             reject(new RitsuError('internal', 'Ritsu answered in a shape this extension does not know.'));
           }
         },
@@ -275,6 +279,10 @@ export class RitsuConnection {
     }
     const response = nativeResponseSchema.safeParse(message);
     if (!response.success) {
+      // Neither an event nor an answer. It is nothing to act on, but it is
+      // said, as a list of jobs that quietly stops updating is hard to miss
+      // and harder to explain.
+      console.warn('Ritsu sent what this extension does not know. It is ignored:', z.prettifyError(response.error));
       return;
     }
     if (response.data.id === null) {

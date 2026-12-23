@@ -25,6 +25,8 @@ pub mod queue;
 pub mod registration;
 pub mod service;
 pub mod shell;
+#[cfg(test)]
+mod stand_in;
 pub mod tags;
 pub mod util;
 pub mod ytdlp;

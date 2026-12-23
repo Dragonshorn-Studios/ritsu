@@ -6,7 +6,7 @@
 //! request the app makes waits its turn, whichever thread it comes from.
 
 use std::cmp::Reverse;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -38,10 +38,17 @@ pub const TOP_MATCHES: usize = 8;
 /// MusicBrainz has a client make one request a second.
 const GAP: Duration = Duration::from_secs(1);
 /// A busy MusicBrainz answers 503 and says when to come back. It is asked
-/// again that often, for that long in all, before the lookup is given up.
+/// again two seconds later, or sooner when it says to come back sooner, until
+/// it has answered so twelve times or fifteen seconds have gone by since the
+/// first ask: then the lookup is given up.
 const BUSY_TRIES: usize = 12;
 const BUSY_WAIT: Duration = Duration::from_secs(2);
 const BUSY_LIMIT: Duration = Duration::from_secs(15);
+/// What the one who asked is told when MusicBrainz cannot be asked. What
+/// kept it from answering is written to the log.
+const TOOK_TOO_LONG: &str = "MusicBrainz did not answer in time. Try again.";
+const UNREACHABLE: &str = "MusicBrainz could not be reached. Check the connection.";
+const UNKNOWN_SHAPE: &str = "MusicBrainz answered in a shape Ritsu does not know.";
 /// How far a recording's length may be from the video's to be the same take.
 const NEAR: u64 = 5;
 /// The most characters a form's field holds, as the protocol says of a
@@ -679,14 +686,20 @@ pub fn is_cover_address(address: &str) -> bool {
     address.starts_with(COVER_ARCHIVE)
 }
 
-fn cover_address(kind: &str, id: &str, size: &str) -> String {
-    format!("{COVER_ARCHIVE}{kind}/{id}/{size}")
+/// An address under `archive`, which is the archive's, ending in a slash.
+fn cover_address(archive: &str, kind: &str, id: &str, size: &str) -> String {
+    format!("{archive}{kind}/{id}/{size}")
 }
 
-/// Where the cover of a match is on the Cover Art Archive: a small one for a
-/// form and the whole one for the file. The release's is named first; a
-/// release group's stands in for a release that has no cover of its own.
-pub fn cover_addresses(release_id: &str, release_group_id: Option<&str>) -> Vec<(String, String)> {
+/// Where the cover of a match is on the Cover Art Archive at `archive`: a
+/// small one for a form and the whole one for the file. The release's is
+/// named first; a release group's stands in for a release that has no cover
+/// of its own.
+fn cover_addresses(
+    archive: &str,
+    release_id: &str,
+    release_group_id: Option<&str>,
+) -> Vec<(String, String)> {
     let groups = [
         (is_id(release_id), "release", release_id),
         (
@@ -700,8 +713,8 @@ pub fn cover_addresses(release_id: &str, release_group_id: Option<&str>) -> Vec<
         .filter(|(known, _, _)| *known)
         .map(|(_, kind, id)| {
             (
-                cover_address(kind, id, PREVIEW),
-                cover_address(kind, id, "front"),
+                cover_address(archive, kind, id, PREVIEW),
+                cover_address(archive, kind, id, "front"),
             )
         })
         .collect()
@@ -769,12 +782,11 @@ impl Pace {
     }
 }
 
-static PACE: OnceLock<Pace> = OnceLock::new();
+static PACE: OnceLock<Arc<Pace>> = OnceLock::new();
 
-/// Waits for the app's next turn with MusicBrainz.
-fn wait_turn() {
-    let pace = PACE.get_or_init(|| Pace::new(GAP));
-    std::thread::sleep(pace.turn().saturating_duration_since(Instant::now()));
+/// The pace every request the app makes keeps to, whichever thread asks.
+fn pace() -> Arc<Pace> {
+    Arc::clone(PACE.get_or_init(|| Arc::new(Pace::new(GAP))))
 }
 
 /// What one request to MusicBrainz came to.
@@ -810,19 +822,46 @@ fn asked(sleep: &mut impl FnMut(Duration), mut ask: impl FnMut() -> Answer) -> R
 /// The app's side of talking to MusicBrainz.
 pub struct Lookup {
     client: reqwest::blocking::Client,
+    /// Where MusicBrainz is asked, ending in no slash, and where the covers
+    /// of its releases are kept, ending in one: the app's addresses, except
+    /// in a test, which puts a stand-in in their place.
+    api: String,
+    archive: String,
+    /// Waited with before every request, so that the app keeps to one a
+    /// second whichever of its threads asks.
+    pace: Arc<Pace>,
 }
 
 impl Lookup {
     /// `version` is the app's, which MusicBrainz asks a client to tell.
     pub fn new(version: &str) -> Result<Self> {
+        Self::toward(version, API, COVER_ARCHIVE, pace(), TIMEOUT)
+    }
+
+    /// [`Lookup::new`], asking the services at `api` and `archive`, keeping
+    /// to `pace`, and giving up on an answer that stays out longer than
+    /// `timeout`. The addresses end as the app's do: `api` with no slash,
+    /// `archive` with one.
+    fn toward(
+        version: &str,
+        api: &str,
+        archive: &str,
+        pace: Arc<Pace>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .user_agent(format!(
                 "Ritsu/{version} ( https://github.com/Dragonshorn-Studios/ritsu )"
             ))
-            .timeout(TIMEOUT)
+            .timeout(timeout)
             .build()
             .map_err(|error| Error::internal(format!("MusicBrainz could not be asked: {error}")))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            api: api.to_string(),
+            archive: archive.to_string(),
+            pace,
+        })
     }
 
     /// The recordings MusicBrainz holds that may be this track, the ones
@@ -865,7 +904,7 @@ impl Lookup {
         duration_sec: Option<u64>,
         limit: u8,
     ) -> Result<Vec<TrackMatch>> {
-        let mut url = Url::parse(API).expect("a constant address");
+        let mut url = Url::parse(&self.api).expect("an address of MusicBrainz's own");
         url.path_segments_mut()
             .expect("an address that takes a path")
             .pop_if_empty()
@@ -897,18 +936,24 @@ impl Lookup {
         };
         if let Some(group) = release_group_id {
             // Asked for its artists too: without them the answer has no one to name.
-            let url = format!("{API}/release-group/{group}?inc=artists+genres&fmt=json");
+            let url = format!(
+                "{}/release-group/{group}?inc=artists+genres&fmt=json",
+                self.api
+            );
             let answer = self.get(&Url::parse(&url).expect("an address of MusicBrainz's own"))?;
             (details.album_artists, details.genres) = release_details(&answer);
         }
-        for (preview, whole) in cover_addresses(release_id, release_group_id) {
+        for (preview, whole) in cover_addresses(&self.archive, release_id, release_group_id) {
             match crate::covers::from_url_within(&preview, COVER_TIMEOUT) {
-                Ok(cover) => {
+                Ok(Some(cover)) => {
                     details.cover = Some(data_url("image/jpeg", &cover.jpeg));
                     details.cover_url = Some(whole);
                     break;
                 }
-                // A cover is the least of it: the video's thumbnail goes into the file instead.
+                // A cover is the least of it: the video's thumbnail goes into
+                // the file instead. Most releases have no cover there, which
+                // is nobody's failure; an archive that cannot be asked is.
+                Ok(None) => log::debug!("there is no cover at {preview}"),
                 Err(error) => log::warn!(
                     "the cover at {preview} could not be fetched: {}",
                     error.message
@@ -920,36 +965,100 @@ impl Lookup {
 
     /// One request, waiting for its turn and for a busy MusicBrainz.
     fn get(&self, url: &Url) -> Result<Value> {
-        let ask = || {
-            wait_turn();
-            let response = self.client.get(url.clone()).send();
-            match response {
-                Ok(response) if is_busy(response.status()) => Answer::Busy(retry_after(&response)),
-                Ok(response) if response.status().is_success() => match response.json::<Value>() {
-                    Ok(value) => Answer::Got(value),
-                    Err(_) => Answer::Failed(Error::unavailable(
-                        "MusicBrainz answered in a shape Ritsu does not know.",
-                    )),
-                },
-                Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
-                    Answer::Failed(Error::unavailable(
-                        "MusicBrainz no longer knows that release.",
-                    ))
-                }
-                Ok(response) => Answer::Failed(Error::unavailable(format!(
-                    "MusicBrainz answered HTTP {}.",
-                    response.status().as_u16()
-                ))),
-                Err(error) if error.is_timeout() => Answer::Failed(Error::unavailable(
-                    "MusicBrainz did not answer in time. Try again.",
-                )),
-                Err(_) => Answer::Failed(Error::unavailable(
-                    "MusicBrainz could not be reached. Check the connection.",
-                )),
-            }
-        };
-        asked(&mut |wait| std::thread::sleep(wait), ask)
+        asked(&mut |wait| std::thread::sleep(wait), || {
+            let turn = self.pace.turn();
+            std::thread::sleep(turn.saturating_duration_since(Instant::now()));
+            answer_to(self.client.get(url.clone()).send(), url.path())
+        })
     }
+}
+
+/// What one request to MusicBrainz came to. Whatever came to nothing is
+/// written to the log with what caused it; the one who asked is told only
+/// what to do about it. `path` says which request it was.
+fn answer_to(sent: reqwest::Result<reqwest::blocking::Response>, path: &str) -> Answer {
+    let failed = |message: &str, cause: &dyn std::error::Error| {
+        log::warn!(
+            "the request to MusicBrainz for {path} came to nothing. {message} Cause: {}",
+            causes(cause)
+        );
+        Answer::Failed(Error::unavailable(message))
+    };
+    match sent {
+        Ok(response) if is_busy(response.status()) => Answer::Busy(retry_after(&response)),
+        Ok(response) if response.status().is_success() => match response.json::<Value>() {
+            Ok(value) => Answer::Got(value),
+            Err(error) => failed(why_unread(&error), &error),
+        },
+        Ok(response) => {
+            let status = response.status();
+            // What MusicBrainz says of it: a request it refuses, it explains.
+            let explained = response.text().unwrap_or_default();
+            log::warn!(
+                "MusicBrainz answered {status} to the request for {path}: {}",
+                excerpt(&explained)
+            );
+            let message = if status == reqwest::StatusCode::NOT_FOUND {
+                "MusicBrainz no longer knows that release.".to_string()
+            } else {
+                format!("MusicBrainz answered HTTP {}.", status.as_u16())
+            };
+            Answer::Failed(Error::unavailable(message))
+        }
+        Err(error) => failed(
+            if error.is_timeout() {
+                TOOK_TOO_LONG
+            } else {
+                UNREACHABLE
+            },
+            &error,
+        ),
+    }
+}
+
+/// Why an answer that began to come could not be read. The library calls
+/// that a failure to decode whether the answer stopped coming or was not
+/// JSON once it had, so it is told by what caused the error: only JSON that
+/// was read whole and made no sense fails to parse.
+fn why_unread(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return TOOK_TOO_LONG;
+    }
+    let mut cause = std::error::Error::source(error);
+    while let Some(this) = cause {
+        if this.is::<serde_json::Error>() {
+            return UNKNOWN_SHAPE;
+        }
+        cause = this.source();
+    }
+    UNREACHABLE
+}
+
+/// An error and what caused it, each after the last: a library's own word
+/// for what went wrong is usually the last of them. One that says its cause
+/// itself is not made to say it twice.
+fn causes(error: &dyn std::error::Error) -> String {
+    let mut said = error.to_string();
+    let mut cause = error.source();
+    while let Some(this) = cause {
+        let word = this.to_string();
+        if !said.contains(&word) {
+            said.push_str(": ");
+            said.push_str(&word);
+        }
+        cause = this.source();
+    }
+    said
+}
+
+/// The first words of what was said, on one line, for the log.
+fn excerpt(said: &str) -> String {
+    let said = collapse_ws(said);
+    let end = said
+        .char_indices()
+        .nth(200)
+        .map_or(said.len(), |(at, _)| at);
+    said[..end].to_string()
 }
 
 fn is_busy(status: reqwest::StatusCode) -> bool {
@@ -975,6 +1084,7 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorCode;
+    use crate::stand_in::{asked_of, query_of, stand_in, Reply, StandIn};
 
     const RELEASE: &str = "a09e24b5-e50c-4129-bc00-ff56a198dbbf";
     const GROUP: &str = "a580c858-69a5-4afd-9541-48ec1322caa4";
@@ -1528,7 +1638,7 @@ mod tests {
 
     #[test]
     fn the_cover_comes_from_the_release_first_and_its_group_second() {
-        let addresses = cover_addresses(RELEASE, Some(GROUP));
+        let addresses = cover_addresses(COVER_ARCHIVE, RELEASE, Some(GROUP));
         assert_eq!(
             addresses,
             vec![
@@ -1542,12 +1652,12 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(cover_addresses(RELEASE, None).len(), 1);
+        assert_eq!(cover_addresses(COVER_ARCHIVE, RELEASE, None).len(), 1);
         // An id is put into an address, so it may be nothing but one: one that
         // is not names no cover, and the other still does.
         assert!(is_id(RELEASE) && !is_id("not an id"));
-        assert!(cover_addresses("../..", None).is_empty());
-        let addresses = cover_addresses("../..", Some(GROUP));
+        assert!(cover_addresses(COVER_ARCHIVE, "../..", None).is_empty());
+        let addresses = cover_addresses(COVER_ARCHIVE, "../..", Some(GROUP));
         assert_eq!(addresses.len(), 1);
         assert!(addresses[0].0.contains("/release-group/"));
     }
@@ -1767,5 +1877,325 @@ mod tests {
             lookup.release(RELEASE, Some("not an id")).unwrap_err().code,
             ErrorCode::InvalidRequest
         );
+    }
+
+    /// A lookup asking stand-ins in place of MusicBrainz and the Cover Art
+    /// Archive: they keep no pace, and it gives up on them quickly.
+    fn lookup_toward(musicbrainz: &StandIn, archive: &StandIn) -> Lookup {
+        Lookup::toward(
+            "test",
+            &format!("{}/ws/2", musicbrainz.at),
+            &format!("{}/", archive.at),
+            Arc::new(Pace::new(Duration::ZERO)),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+    }
+
+    /// A stand-in that is never asked anything.
+    fn nowhere() -> StandIn {
+        stand_in(Vec::new())
+    }
+
+    /// One request of a lookup's own, to whatever answers at `musicbrainz`.
+    fn ask(lookup: &Lookup, musicbrainz: &StandIn) -> Result<Value> {
+        lookup.get(&Url::parse(&format!("{}/ws/2/release/{RELEASE}", musicbrainz.at)).unwrap())
+    }
+
+    /// A cover as the archive holds it.
+    fn jpeg() -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&image::RgbImage::from_pixel(
+                500,
+                500,
+                image::Rgb([90, 30, 40]),
+            ))
+            .expect("a JPEG is writable");
+        bytes.into_inner()
+    }
+
+    fn group_answer() -> Vec<u8> {
+        fixture("musicbrainz-release-group.json")
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn a_search_is_sent_as_its_query_says_and_its_answer_read() {
+        let musicbrainz = stand_in(vec![Reply::ok(
+            fixture("musicbrainz-search.json").to_string(),
+        )]);
+        let found = lookup_toward(&musicbrainz, &nowhere())
+            .search("Numb/Encore", Some("Linkin Park; Jay-Z"), Some(205))
+            .unwrap();
+        // A search that names the artist is the one request it takes.
+        let asked = musicbrainz.asked();
+        assert_eq!(asked.len(), 1);
+        let sent = asked_of(&asked[0]);
+        assert_eq!(sent.path(), "/ws/2/recording");
+        assert_eq!(
+            query_of(&sent),
+            strings_of(&[
+                (
+                    "query",
+                    r#"recording:(numb OR encore) AND artistname:"Linkin Park""#
+                ),
+                ("limit", "40"),
+                ("fmt", "json"),
+            ])
+        );
+        assert_eq!(titles(&found)[0], "Numb / Encore");
+        assert_eq!(found[0].artists, "Jay-Z; Linkin Park");
+    }
+
+    #[test]
+    fn nothing_by_the_artist_has_the_title_looked_for_on_its_own() {
+        let musicbrainz = stand_in(vec![
+            Reply::ok(r#"{"count": 0, "recordings": []}"#),
+            Reply::ok(fixture("musicbrainz-search.json").to_string()),
+        ]);
+        let found = lookup_toward(&musicbrainz, &nowhere())
+            .search("Numb/Encore", Some("Nobody in particular"), Some(205))
+            .unwrap();
+        let asked = musicbrainz.asked();
+        assert_eq!(asked.len(), 2);
+        // For the title alone, as long as the video, and more widely.
+        let again = asked_of(&asked[1]);
+        assert_eq!(again.path(), "/ws/2/recording");
+        assert_eq!(
+            query_of(&again),
+            strings_of(&[
+                (
+                    "query",
+                    "recording:(numb OR encore) AND dur:[200000 TO 210000]"
+                ),
+                ("limit", "100"),
+                ("fmt", "json"),
+            ])
+        );
+        // Any artist's "Numb" is nobody's "Numb/Encore".
+        assert!(!titles(&found).contains(&"Numb"));
+        assert_eq!(titles(&found)[0], "Numb / Encore");
+    }
+
+    #[test]
+    fn a_release_is_asked_of_musicbrainz_and_its_cover_of_the_archive() {
+        let musicbrainz = stand_in(vec![Reply::ok(group_answer())]);
+        let archive = stand_in(vec![Reply::ok(jpeg())]);
+        let details = lookup_toward(&musicbrainz, &archive)
+            .release(RELEASE, Some(GROUP))
+            .unwrap();
+        assert_eq!(
+            musicbrainz.asked(),
+            [format!(
+                "GET /ws/2/release-group/{GROUP}?inc=artists+genres&fmt=json HTTP/1.1"
+            )]
+        );
+        assert_eq!(
+            archive.asked(),
+            [format!("GET /release/{RELEASE}/front-500 HTTP/1.1")]
+        );
+        assert_eq!(details.album_artists, "Linkin Park");
+        assert_eq!(details.genres[0], "Alternative metal");
+        let whole = format!("{}/release/{RELEASE}/front", archive.at);
+        assert_eq!(details.cover_url.as_deref(), Some(whole.as_str()));
+        assert!(
+            details
+                .cover
+                .as_deref()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,/9j/"),
+            "the small copy of the cover goes to the form"
+        );
+    }
+
+    #[test]
+    fn a_release_without_a_cover_of_its_own_takes_its_group_s() {
+        let musicbrainz = stand_in(vec![Reply::ok(group_answer())]);
+        let archive = stand_in(vec![Reply::status(404), Reply::ok(jpeg())]);
+        let details = lookup_toward(&musicbrainz, &archive)
+            .release(RELEASE, Some(GROUP))
+            .unwrap();
+        assert_eq!(
+            archive.asked(),
+            [
+                format!("GET /release/{RELEASE}/front-500 HTTP/1.1"),
+                format!("GET /release-group/{GROUP}/front-500 HTTP/1.1"),
+            ]
+        );
+        let whole = format!("{}/release-group/{GROUP}/front", archive.at);
+        assert_eq!(details.cover_url.as_deref(), Some(whole.as_str()));
+        assert!(details.cover.is_some());
+        assert_eq!(musicbrainz.asked().len(), 1);
+
+        // With no cover anywhere, the album is still known and no cover is shown.
+        let musicbrainz = stand_in(vec![Reply::ok(group_answer())]);
+        let archive = stand_in(vec![Reply::status(404), Reply::status(404)]);
+        let details = lookup_toward(&musicbrainz, &archive)
+            .release(RELEASE, Some(GROUP))
+            .unwrap();
+        assert_eq!((details.cover, details.cover_url), (None, None));
+        assert_eq!(details.album_artists, "Linkin Park");
+        assert_eq!(archive.asked().len(), 2);
+
+        // Without a group there is one place to look, and nothing else asked.
+        let archive = stand_in(vec![Reply::status(404)]);
+        let details = lookup_toward(&nowhere(), &archive)
+            .release(RELEASE, None)
+            .unwrap();
+        assert_eq!(
+            archive.asked(),
+            [format!("GET /release/{RELEASE}/front-500 HTTP/1.1")]
+        );
+        assert_eq!(
+            (details.album_artists, details.cover),
+            (String::new(), None)
+        );
+    }
+
+    #[test]
+    fn a_busy_musicbrainz_is_asked_again_until_it_answers_or_is_given_up() {
+        let musicbrainz = stand_in(vec![
+            Reply::status(503).header("Retry-After: 0"),
+            Reply::status(429).header("Retry-After: 0"),
+            Reply::ok(r#"{"answer": true}"#),
+        ]);
+        let answer = ask(&lookup_toward(&musicbrainz, &nowhere()), &musicbrainz).unwrap();
+        assert_eq!(answer, json!({"answer": true}));
+        assert_eq!(musicbrainz.asked().len(), 3);
+
+        // Until it has said so twelve times, and not once more.
+        let musicbrainz = stand_in(vec![
+            Reply::status(503).header("Retry-After: 0");
+            BUSY_TRIES
+        ]);
+        let error = ask(&lookup_toward(&musicbrainz, &nowhere()), &musicbrainz).unwrap_err();
+        assert_eq!(
+            error.message,
+            "MusicBrainz is busy right now. Try again in a moment."
+        );
+        assert_eq!(musicbrainz.asked().len(), BUSY_TRIES);
+    }
+
+    #[test]
+    fn a_request_that_came_to_nothing_is_blamed_on_what_kept_it() {
+        let musicbrainz = stand_in(vec![
+            Reply::status(404),
+            Reply::status(500),
+            Reply::status(400).header("Content-Type: application/json"),
+            // A page where JSON should be.
+            Reply::ok("<html>Maintenance</html>"),
+            // An answer that stops before it is complete.
+            Reply::ok(r#"{"count": 1, "recordings": [{"id": "a09e24b5""#).cut_short(400),
+        ]);
+        let lookup = lookup_toward(&musicbrainz, &nowhere());
+        let blame = || ask(&lookup, &musicbrainz).unwrap_err().message;
+        assert_eq!(blame(), "MusicBrainz no longer knows that release.");
+        assert_eq!(blame(), "MusicBrainz answered HTTP 500.");
+        assert_eq!(blame(), "MusicBrainz answered HTTP 400.");
+        // Only an answer that came whole and made no sense is a shape Ritsu
+        // does not know; one that stopped is MusicBrainz not reached.
+        assert_eq!(blame(), UNKNOWN_SHAPE);
+        assert_eq!(blame(), UNREACHABLE);
+        assert_eq!(musicbrainz.asked().len(), 5);
+
+        // One that never starts coming.
+        let musicbrainz = stand_in(vec![Reply::ok("{}").held_for(Duration::from_secs(30))]);
+        assert_eq!(
+            ask(&lookup_toward(&musicbrainz, &nowhere()), &musicbrainz)
+                .unwrap_err()
+                .message,
+            TOOK_TOO_LONG
+        );
+        // And one whose head comes and whose body never does, which the
+        // library calls a failure to decode too.
+        let musicbrainz = stand_in(vec![Reply::ok("{}").body_held_for(Duration::from_secs(30))]);
+        assert_eq!(
+            ask(&lookup_toward(&musicbrainz, &nowhere()), &musicbrainz)
+                .unwrap_err()
+                .message,
+            TOOK_TOO_LONG
+        );
+
+        // One that cannot be sent for any other reason: MusicBrainz not
+        // reached. A port nobody listens on would say it better, but systems
+        // differ in whether a connection to one is refused at once or left
+        // until it times out.
+        let unsent = Url::parse("ftp://127.0.0.1/ws/2/release").unwrap();
+        assert_eq!(lookup.get(&unsent).unwrap_err().message, UNREACHABLE);
+    }
+
+    #[test]
+    fn an_error_is_followed_by_what_caused_it_once() {
+        #[derive(Debug)]
+        struct Outside(Inside);
+        #[derive(Debug)]
+        struct Inside;
+        impl std::fmt::Display for Outside {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("could not be asked")
+            }
+        }
+        impl std::error::Error for Outside {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        impl std::fmt::Display for Inside {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the door was closed")
+            }
+        }
+        impl std::error::Error for Inside {}
+        assert_eq!(
+            causes(&Outside(Inside)),
+            "could not be asked: the door was closed"
+        );
+
+        // An error that says its cause itself does not say it twice.
+        let wrapped = std::io::Error::other(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ));
+        assert_eq!(causes(&wrapped), "connection reset");
+    }
+
+    #[test]
+    fn what_musicbrainz_says_of_a_refused_request_is_kept_to_its_first_words_on_one_line() {
+        let kept = excerpt(&"Not\na valid UUID. ".repeat(100));
+        assert!(kept.starts_with("Not a valid UUID. Not a valid UUID."));
+        assert!(!kept.contains('\n'));
+        assert_eq!(kept.chars().count(), 200);
+        assert_eq!(excerpt("  short  "), "short");
+        assert_eq!(excerpt(""), "");
+    }
+
+    #[test]
+    fn a_lookup_keeps_to_the_pace_whatever_it_is() {
+        let musicbrainz = stand_in(vec![Reply::ok("{}"); 3]);
+        let lookup = Lookup::toward(
+            "test",
+            &format!("{}/ws/2", musicbrainz.at),
+            "",
+            Arc::new(Pace::new(Duration::from_millis(150))),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let started = Instant::now();
+        for _ in 0..3 {
+            ask(&lookup, &musicbrainz).unwrap();
+        }
+        // The first request goes at once; each one after waits for the gap.
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(musicbrainz.asked().len(), 3);
+    }
+
+    /// Pairs of `&str` as a query comes out of an address.
+    fn strings_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
     }
 }

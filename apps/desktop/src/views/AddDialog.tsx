@@ -21,11 +21,9 @@ import {
   ReOrderDotsVertical20Regular,
 } from '@fluentui/react-icons';
 import {
-  applied,
   ARTISTS_HINT,
   batchFor,
   countOf,
-  coverAsked,
   coverFrom,
   entryTrack,
   formatDuration,
@@ -49,6 +47,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { ChangeEvent, Dispatch, SetStateAction } from 'react';
 
 import { api } from '../lib/api';
+import { albumCoverOf, videoItem, withMatch, type AlbumCover, type TrackProbe } from '../lib/addForm';
 import { renderLayout } from '../lib/layout';
 import { findInLibrary, libraryNotes } from '../lib/libraryMatch';
 import { useRitsu } from '../lib/ritsu';
@@ -57,8 +56,6 @@ import { LookupFields } from '../components/LookupFields';
 import { useCommonStyles } from '../components/styles';
 import { isTrackMetaValid, TrackForm } from '../components/TrackForm';
 import type { LibraryTree } from '../lib/types';
-
-type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
 
 const useStyles = makeStyles({
   video: { display: 'flex', gap: '12px', alignItems: 'center', minWidth: '0' },
@@ -134,13 +131,6 @@ const FALLBACK_BATCH: BatchTags = {
 /** A note from the library, as a warning under the field it is about. */
 const libraryNote = (message: string | null) =>
   message ? { validationState: 'warning' as const, validationMessage: message } : {};
-
-/** An album cover as a lookup's answer gives it: what the form shows, and where the file gets the whole one. */
-type AlbumCover = { preview: string; url: string };
-
-/** The cover of an album as a lookup's answer gives it, or null when it has none. */
-const albumCoverOf = (details: ReleaseDetails): AlbumCover | null =>
-  details.cover && details.coverUrl ? { preview: details.cover, url: details.coverUrl } : null;
 
 /**
  * Asks for the tags of a looked-up video, or lets a playlist's tracks be
@@ -293,20 +283,7 @@ function VideoForm({
   const submit = async () => {
     setBusy(true);
     try {
-      await api.enqueue([
-        {
-          url: video.url,
-          track: meta,
-          // What the controls say about the cover once the titles said
-          // anything; left to the titles when neither does.
-          cover: coverAsked(cover, video.cover),
-          title: video.title,
-          thumbnail: video.thumbnail,
-          durationSec: video.durationSec,
-          // The album cover a lookup found goes into the file in place of the thumbnail.
-          ...(albumCover ? { coverUrl: albumCover.url } : {}),
-        },
-      ]);
+      await api.enqueue([videoItem(video, meta, cover, albumCover)]);
       notify(`Added "${meta.title}" to the queue`, 'success');
       onClose();
     } catch (error) {
@@ -318,7 +295,10 @@ function VideoForm({
 
   /** A match was chosen: the track is filled from it and its album, which brings its cover. */
   const takeMatch = (match: TrackMatch, details: ReleaseDetails) => {
-    setMeta(applied(meta, match, details));
+    // Over what the form holds once its album has answered, which can take a
+    // moment: a title typed meanwhile is kept, as a snapshot of the form
+    // from the click would not know of it.
+    setMeta((current) => withMatch(current ?? meta, match, details));
     setAlbumCover(albumCoverOf(details));
   };
 

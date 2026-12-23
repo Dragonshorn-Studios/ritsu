@@ -102,15 +102,33 @@ afterEach(() => {
 
 describe('RitsuConnection', () => {
   it('matches answers to requests and checks their shape', async () => {
-    const { connection } = await connect();
+    const { connection, events } = await connect();
     const ping = connection.ping();
     expect(fakePort.postMessage).toHaveBeenCalledWith({ id: 1, type: 'ping' });
     reply(1, { version: '0.1.0', accent: null, dev: false });
     await expect(ping).resolves.toEqual({ version: '0.1.0', accent: null, dev: false });
 
+    // An answer of an unknown shape is refused, and what is wrong with it is
+    // said: whoever opens the console can tell what the app sent.
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const probe = connection.probe('https://youtu.be/x');
     reply(2, { kind: 'track', nonsense: true });
     await expect(probe).rejects.toMatchObject({ code: 'internal' });
+    expect(warned).toHaveBeenLastCalledWith(
+      'Ritsu answered request 2 in a shape this extension does not know:',
+      expect.stringContaining('at url'),
+    );
+
+    // A message that is neither an event nor an answer is said and ignored:
+    // it is nothing to act on, but a list of jobs that quietly stops
+    // updating is hard to explain without it.
+    listeners.message[0]?.({ hello: 'there' });
+    expect(warned).toHaveBeenLastCalledWith(
+      'Ritsu sent what this extension does not know. It is ignored:',
+      expect.stringContaining('at ok'),
+    );
+    expect(events).toEqual([]);
+    warned.mockRestore();
     connection.close();
   });
 

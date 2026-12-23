@@ -55,8 +55,8 @@ fn apply_progress(job: &mut Job, progress: DownloadProgress) {
 
 /// The cover a file is given. A download queued from a lookup names the
 /// album cover it found, fetched now that there is a file to put it in; when
-/// it cannot be had, the video's thumbnail goes in after all, as a download
-/// never fails over a cover.
+/// it cannot be had, the video's thumbnail goes in after all when it has
+/// one, as a download never fails over a cover.
 fn cover_for(
     job: &Job,
     thumbnail: Option<&[u8]>,
@@ -69,13 +69,33 @@ fn cover_for(
         Ok(cover) => Some(cover),
         Err(error) => {
             log::warn!(
-                "job {}: the album cover at {address} could not be fetched, so the video's thumbnail is used: {}",
+                "job {}: the album cover at {address} could not be fetched, so the video's thumbnail goes in when there is one: {}",
                 job.id,
                 error.message
             );
             thumbnail.map(<[u8]>::to_vec)
         }
     }
+}
+
+/// The cover a file is given, as [`cover_for`] has it, unless the job is
+/// cancelled before or while it is fetched. Fetching can take a while, and a
+/// job cancelled meanwhile is cancelled all the same, so that its file stays
+/// out of the library.
+fn cover_unless_cancelled(
+    job: &Job,
+    thumbnail: Option<&[u8]>,
+    cancel: &CancelToken,
+    fetch: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
+    if cancel.is_cancelled() {
+        return Err(Error::cancelled());
+    }
+    let cover = cover_for(job, thumbnail, fetch);
+    if cancel.is_cancelled() {
+        return Err(Error::cancelled());
+    }
+    Ok(cover)
 }
 
 impl Worker {
@@ -170,9 +190,9 @@ impl Worker {
         job.set_status(JobStatus::Tagging);
         self.save(job)?;
         let thumbnail = output.cover.as_deref().map(fs::read).transpose()?;
-        let cover = cover_for(job, thumbnail.as_deref(), |address| {
+        let cover = cover_unless_cancelled(job, thumbnail.as_deref(), cancel, |address| {
             crate::covers::from_url(address).map(|cover| cover.jpeg)
-        });
+        })?;
         // The file is about to land in the library: hold the same lock the
         // reordering holds, so the folder stays still while it does.
         let _guard = self.library_write_lock.lock().expect("library write lock");
@@ -422,5 +442,39 @@ mod tests {
             Some(thumbnail.to_vec())
         );
         assert_eq!(cover_for(&job, None, missing), None);
+    }
+
+    #[test]
+    fn a_job_cancelled_while_its_cover_is_fetched_is_cancelled_all_the_same() {
+        let mut job = Job::new("https://youtu.be/x", crate::model::JobSource::App);
+        job.cover_url = Some("https://coverartarchive.org/release/x/front".into());
+        let thumbnail = [0xFF, 0xD8, 1, 2];
+        let album_cover = [0xFF, 0xD8, 9, 9];
+        let fetch = |_: &str| Ok(album_cover.to_vec());
+        // Left alone, the cover is had and the job goes on.
+        assert_eq!(
+            cover_unless_cancelled(&job, Some(&thumbnail), &CancelToken::new(), fetch).unwrap(),
+            Some(album_cover.to_vec())
+        );
+
+        // Cancelled while the cover was fetched, which can take a while: that
+        // is what the job came to, cover or no.
+        let cancel = CancelToken::new();
+        let outcome = cover_unless_cancelled(&job, Some(&thumbnail), &cancel, |_| {
+            cancel.cancel();
+            Ok(album_cover.to_vec())
+        });
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::Cancelled);
+
+        // Cancelled before: nothing is fetched, as nothing would come of it.
+        let asked = std::cell::Cell::new(0);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let outcome = cover_unless_cancelled(&job, Some(&thumbnail), &cancel, |_| {
+            asked.set(asked.get() + 1);
+            Ok(album_cover.to_vec())
+        });
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(asked.get(), 0);
     }
 }
