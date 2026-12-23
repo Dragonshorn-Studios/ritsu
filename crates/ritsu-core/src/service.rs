@@ -30,6 +30,7 @@ use crate::model::{
     EnqueueItem, FileLocation, Job, JobSource, JobStatus, NativeRequest, OriginalArtistCandidate,
     PlaylistEntry, ProbeResult, TrackMeta,
 };
+use crate::musicbrainz::{self, Lookup, ReleaseDetails, TrackMatch};
 use crate::paths::{is_dev_build, AppPaths};
 use crate::queue::Queue;
 use crate::registration::{self, RegistrationStatus};
@@ -49,6 +50,18 @@ fn video_id_of(url: &str) -> String {
         .ok()
         .and_then(|parsed| youtube_video_id(&parsed))
         .unwrap_or_default()
+}
+
+/// Where a download's album cover is, when the one queuing it says. The app
+/// fetches it, so it may only be where the app's own lookups found it.
+fn cover_address_of(address: Option<&str>) -> Result<Option<String>> {
+    match address {
+        None => Ok(None),
+        Some(address) if musicbrainz::is_cover_address(address) => Ok(Some(address.to_string())),
+        Some(_) => Err(Error::invalid_request(
+            "An album cover can only come from the Cover Art Archive.",
+        )),
+    }
 }
 
 /// The tags a job starts with for a playlist entry, and whether they are
@@ -449,6 +462,28 @@ impl Service {
             .search(&title, ORIGINAL_ARTIST_CANDIDATES)
     }
 
+    /// The tracks MusicBrainz holds that may be this one, the ones that say
+    /// most about them first. The video's length, when it is known, tells one
+    /// recording of a song from another.
+    pub fn lookup_track(
+        &self,
+        title: &str,
+        artist: Option<&str>,
+        duration_sec: Option<u64>,
+    ) -> Result<Vec<TrackMatch>> {
+        Lookup::new(&self.version.lock().expect("lock"))?.search(title, artist, duration_sec)
+    }
+
+    /// What the album of a match says about itself: its artists, its genres
+    /// and its cover.
+    pub fn lookup_release(
+        &self,
+        release_id: &str,
+        release_group_id: Option<&str>,
+    ) -> Result<ReleaseDetails> {
+        Lookup::new(&self.version.lock().expect("lock"))?.release(release_id, release_group_id)
+    }
+
     fn library(&self) -> Result<Library> {
         let dir = self
             .settings
@@ -478,6 +513,7 @@ impl Service {
                 job.title = item.title.clone().unwrap_or_default();
                 job.thumbnail = item.thumbnail.clone();
                 job.duration_sec = item.duration_sec;
+                job.cover_url = cover_address_of(item.cover_url.as_deref())?;
                 // The hint follows from the mark and the titles, both now set.
                 job.refresh_cover();
                 Ok(job)
@@ -1339,6 +1375,23 @@ impl Service {
             NativeRequest::FindOriginal { title, .. } => {
                 Ok(serde_json::to_value(self.find_original_artists(&title)?)?)
             }
+            NativeRequest::Lookup {
+                title,
+                artist,
+                duration_sec,
+                ..
+            } => Ok(serde_json::to_value(self.lookup_track(
+                &title,
+                artist.as_deref(),
+                duration_sec,
+            )?)?),
+            NativeRequest::LookupRelease {
+                release_id,
+                release_group_id,
+                ..
+            } => Ok(serde_json::to_value(
+                self.lookup_release(&release_id, release_group_id.as_deref())?,
+            )?),
             NativeRequest::Show { .. } => {
                 self.request_show_window();
                 Ok(serde_json::Value::Null)
@@ -1395,6 +1448,7 @@ mod tests {
             title: None,
             thumbnail: None,
             duration_sec: None,
+            cover_url: None,
         }
     }
 
@@ -1433,6 +1487,7 @@ mod tests {
                         title: Some("Alohaii - Here We Go (The Beatles cover)".into()),
                         thumbnail: None,
                         duration_sec: None,
+                        cover_url: None,
                     },
                     EnqueueItem {
                         url: "https://youtu.be/def".into(),
@@ -1441,6 +1496,7 @@ mod tests {
                         title: Some("Alohaii - Here We Go (The Beatles cover)".into()),
                         thumbnail: None,
                         duration_sec: None,
+                        cover_url: None,
                     },
                     EnqueueItem {
                         url: "https://youtu.be/ghi".into(),
@@ -1449,6 +1505,7 @@ mod tests {
                         title: Some("Alohaii - Here We Go (The Beatles cover)".into()),
                         thumbnail: None,
                         duration_sec: None,
+                        cover_url: None,
                     },
                 ],
                 JobSource::Extension,
@@ -1479,6 +1536,79 @@ mod tests {
     }
 
     #[test]
+    fn a_download_says_where_its_album_cover_is_and_only_from_the_cover_archive() {
+        let service = ready();
+        let mut with_cover = item("https://youtu.be/abc");
+        with_cover.cover_url = Some("https://coverartarchive.org/release/x/front".into());
+        let jobs = service
+            .enqueue(
+                &[with_cover.clone(), item("https://youtu.be/def")],
+                JobSource::Extension,
+            )
+            .unwrap();
+        assert_eq!(
+            jobs[0].cover_url.as_deref(),
+            Some("https://coverartarchive.org/release/x/front")
+        );
+        assert_eq!(jobs[1].cover_url, None);
+        // Kept with the job until the file is tagged.
+        let again = service.jobs_by_ids(&[jobs[0].id]).unwrap();
+        assert_eq!(again[0].cover_url, jobs[0].cover_url);
+        assert!(!serde_json::to_string(&again[0])
+            .unwrap()
+            .contains("coverUrl"));
+
+        // The app fetches the cover itself, so nowhere else may be named:
+        // not a look-alike of the archive, nor the archive over plain HTTP.
+        for elsewhere in [
+            "https://i.ytimg.com/vi/abc/maxresdefault.jpg",
+            "https://coverartarchive.org.evil.example/release/x/front",
+            "https://coverartarchive.org@evil.example/release/x/front",
+            "http://coverartarchive.org/release/x/front",
+            "",
+        ] {
+            let mut refusing = item("https://youtu.be/abc");
+            refusing.cover_url = Some(elsewhere.into());
+            let error = service
+                .enqueue(&[refusing], JobSource::Extension)
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{elsewhere}");
+        }
+        assert_eq!(service.jobs(JobFilter::Active, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_lookup_is_refused_before_musicbrainz_is_asked() {
+        let service = service();
+        // Nothing is named, or a release is named by something that is not its id.
+        let blank = service
+            .handle_native(NativeRequest::Lookup {
+                id: 1,
+                title: "  ".into(),
+                artist: None,
+                duration_sec: None,
+            })
+            .unwrap_err();
+        assert_eq!(blank.code, ErrorCode::InvalidRequest);
+        let error = service
+            .handle_native(NativeRequest::LookupRelease {
+                id: 2,
+                release_id: "../..".into(),
+                release_group_id: None,
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        let error = service
+            .handle_native(NativeRequest::LookupRelease {
+                id: 3,
+                release_id: "a09e24b5-e50c-4129-bc00-ff56a198dbbf".into(),
+                release_group_id: Some("not an id".into()),
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+    }
+
+    #[test]
     fn an_original_artist_too_long_to_write_is_refused() {
         let service = ready();
         let error = service
@@ -1493,6 +1623,7 @@ mod tests {
                     title: None,
                     thumbnail: None,
                     duration_sec: None,
+                    cover_url: None,
                 }],
                 JobSource::Extension,
             )

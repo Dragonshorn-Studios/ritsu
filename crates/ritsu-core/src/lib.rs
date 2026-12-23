@@ -17,6 +17,7 @@ pub mod library;
 pub mod mediamonkey;
 pub mod metadata;
 pub mod model;
+pub mod musicbrainz;
 pub mod native_host;
 pub mod paths;
 pub mod process;
@@ -24,6 +25,8 @@ pub mod queue;
 pub mod registration;
 pub mod service;
 pub mod shell;
+#[cfg(test)]
+mod stand_in;
 pub mod tags;
 pub mod util;
 pub mod ytdlp;

@@ -145,16 +145,29 @@ pub fn from_clipboard() -> Result<Cover> {
     prepare(DynamicImage::ImageRgba8(buffer))
 }
 
-/// Downloads a cover from the web.
+/// Downloads a cover from the web, for a user who named where it is and for
+/// a download's file: an address with nothing at it fails as much as one
+/// that cannot be asked.
 pub fn from_url(url: &str) -> Result<Cover> {
+    from_url_within(url, std::time::Duration::from_secs(30))?
+        .ok_or_else(|| Error::unavailable("Could not download the image (HTTP 404 Not Found)."))
+}
+
+/// [`from_url`], giving up after `timeout`, and `Ok(None)` when there is
+/// nothing at the address: most releases have no cover where a lookup looks
+/// for one, which is nobody's failure.
+pub fn from_url_within(url: &str, timeout: std::time::Duration) -> Result<Option<Cover>> {
     let url = crate::util::validate_http_url(url)?;
     let response = reqwest::blocking::Client::builder()
         .user_agent(concat!("ritsu/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(timeout)
         .build()?
         .get(&url)
         .send()
         .map_err(|error| Error::unavailable(format!("Could not download the image: {error}")))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !response.status().is_success() {
         return Err(Error::unavailable(format!(
             "Could not download the image (HTTP {}).",
@@ -178,7 +191,7 @@ pub fn from_url(url: &str) -> Result<Cover> {
             "That image is too large (30 MB at most).",
         ));
     }
-    decode(&bytes)
+    decode(&bytes).map(Some)
 }
 
 /// Brings a cover in from wherever it comes from; `None` when it is to be removed.
@@ -194,10 +207,12 @@ pub fn load(source: &CoverSource) -> Result<Option<Cover>> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::time::Duration;
 
     use image::ImageFormat;
 
     use super::*;
+    use crate::stand_in::{stand_in, Reply};
 
     fn png(width: u32, height: u32, color: Rgba<u8>) -> Vec<u8> {
         let image = RgbaImage::from_pixel(width, height, color);
@@ -254,6 +269,47 @@ mod tests {
     #[test]
     fn a_url_that_is_not_http_is_refused_before_anything_is_downloaded() {
         assert!(from_url("file:///C:/Windows/win.ini").is_err());
+    }
+
+    #[test]
+    fn a_cover_that_is_not_there_is_told_from_one_that_cannot_be_fetched() {
+        let within = |reply| {
+            let service = stand_in(vec![reply]);
+            from_url_within(&format!("{}/front-500", service.at), Duration::from_secs(2))
+        };
+        // Nothing at the address: not a failure for a lookup, which tries
+        // the next place a cover may be.
+        assert!(within(Reply::status(404)).unwrap().is_none());
+        // An archive that cannot be asked is.
+        let error = within(Reply::status(503)).unwrap_err();
+        assert_eq!(
+            error.message,
+            "Could not download the image (HTTP 503 Service Unavailable)."
+        );
+        assert_eq!(error.code, crate::error::ErrorCode::Unavailable);
+
+        // To one who named the address, both are failures, said as before.
+        let service = stand_in(vec![Reply::status(404)]);
+        let error = from_url(&format!("{}/front", service.at)).unwrap_err();
+        assert_eq!(
+            error.message,
+            "Could not download the image (HTTP 404 Not Found)."
+        );
+
+        // And what is there is had, by either.
+        let service = stand_in(vec![Reply::ok(png(10, 10, Rgba([1, 2, 3, 255])))]);
+        assert_eq!(
+            from_url(&format!("{}/front", service.at)).unwrap().width,
+            10
+        );
+        let service = stand_in(vec![Reply::ok(png(12, 10, Rgba([1, 2, 3, 255])))]);
+        assert_eq!(
+            from_url_within(&format!("{}/front", service.at), Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+                .width,
+            12
+        );
     }
 
     #[test]

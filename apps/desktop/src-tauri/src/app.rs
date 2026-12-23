@@ -48,6 +48,8 @@ pub fn run() {
             commands::get_snapshot,
             commands::probe,
             commands::find_original_artists,
+            commands::lookup_track,
+            commands::lookup_release,
             commands::enqueue,
             commands::enqueue_playlist,
             commands::list_jobs,

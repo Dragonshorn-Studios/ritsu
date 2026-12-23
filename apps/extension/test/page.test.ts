@@ -1,12 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
-import { trackMetaSchema, type Job, type PlaylistInfo, type ProbeResult, type TrackMeta } from '@ritsu/protocol';
+import {
+  trackMetaSchema,
+  type Job,
+  type PlaylistInfo,
+  type ProbeResult,
+  type ReleaseDetails,
+  type TrackMatch,
+  type TrackMeta,
+} from '@ritsu/protocol';
 
 import {
   after,
   againOf,
   downloadsOf,
   editOf,
+  formItems,
   justVideo,
   openPage,
   reviewItems,
@@ -15,6 +24,8 @@ import {
   singleAlbum,
   tagsOf,
   videoOf,
+  withMatch,
+  type Form,
   type PageSource,
   type PageState,
   type PageStep,
@@ -439,5 +450,85 @@ describe('justVideo and reviewItems', () => {
         durationSec: null,
       },
     ]);
+  });
+});
+
+describe('a match from MusicBrainz', () => {
+  /** A video of the song as a form has it: title and artist from the video, a single until the album is known. */
+  const form: Form = {
+    kind: 'form',
+    probe: { ...track('abc123DEF-_'), durationSec: 205, thumbnail: 'https://i.ytimg.com/vi/abc123DEF-_/maxresdefault.jpg' },
+    track: { title: 'Numb/Encore', artist: 'Linkin Park; Jay-Z', album: '', albumArtist: '', trackNumber: null, year: null, genre: '' },
+    single: true,
+    cover: { isCover: false, originalArtist: '' },
+    checking: false,
+    back: { kind: 'paste' },
+  };
+  const match: TrackMatch = {
+    recordingId: 'daccb724-8023-432a-854c-e0accb6c8678',
+    title: 'Numb / Encore',
+    artists: 'Jay-Z; Linkin Park',
+    disambiguation: 'explicit',
+    album: 'MTV Ultimate Mash-Ups Presents: Collision Course',
+    year: 2004,
+    trackNumber: 4,
+    trackCount: 7,
+    releaseType: 'ep',
+    country: 'US',
+    releaseId: '75886e2f-929f-4490-b1b1-bcf6ceec5714',
+    releaseGroupId: '8ef859e3-feb2-4dd1-93da-22b91280d768',
+    lengthSec: 205,
+    score: 81,
+  };
+  const coverUrl = 'https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front';
+  const details: ReleaseDetails = {
+    albumArtists: 'Jay-Z; Linkin Park',
+    genres: ['Nu metal', 'Rock'],
+    cover: 'data:image/jpeg;base64,/9j/',
+    coverUrl,
+  };
+
+  it('fills the tags from itself and its album, and the track is a single no longer', () => {
+    const filled = withMatch(form, match, details);
+    expect(filled).toMatchObject({
+      track: {
+        title: 'Numb / Encore',
+        artist: 'Jay-Z; Linkin Park',
+        albumArtist: 'Jay-Z; Linkin Park',
+        album: 'MTV Ultimate Mash-Ups Presents: Collision Course',
+        trackNumber: 4,
+        year: 2004,
+        genre: 'Nu metal',
+      },
+      single: false,
+      albumCover: { preview: 'data:image/jpeg;base64,/9j/', url: coverUrl },
+      // Everything else about the form stays as it was.
+      cover: form.cover,
+      back: form.back,
+      probe: form.probe,
+    });
+    expect(form.albumCover).toBeUndefined();
+  });
+
+  it('brings no cover when its album has none', () => {
+    expect(withMatch(form, match, { ...details, cover: null, coverUrl: null }).albumCover).toBeNull();
+  });
+
+  it('downloads with the album cover, and with the video’s thumbnail again once that is gone back to', () => {
+    const filled = withMatch(form, match, details);
+    const [item] = formItems(filled);
+    // The app is told where the whole cover is; the small copy stays in the form.
+    expect(item).toEqual({
+      url: form.probe.url,
+      track: filled.track,
+      title: form.probe.title,
+      thumbnail: form.probe.thumbnail,
+      durationSec: 205,
+      coverUrl,
+    });
+    expect(trackMetaSchema.safeParse(item?.track).success).toBe(true);
+    expect(formItems({ ...filled, albumCover: null })[0]).not.toHaveProperty('coverUrl');
+    // A form no lookup touched asks for the thumbnail, as before.
+    expect(formItems(form)[0]).not.toHaveProperty('coverUrl');
   });
 });

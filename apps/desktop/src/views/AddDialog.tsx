@@ -24,7 +24,6 @@ import {
   ARTISTS_HINT,
   batchFor,
   countOf,
-  coverAsked,
   coverFrom,
   entryTrack,
   formatDuration,
@@ -40,21 +39,23 @@ import {
   type PlaylistEntry,
   type PlaylistInfo,
   type ProbeResult,
+  type ReleaseDetails,
+  type TrackMatch,
   type TrackMeta,
 } from '@ritsu/protocol';
 import { useEffect, useMemo, useState } from 'react';
 import type { ChangeEvent, Dispatch, SetStateAction } from 'react';
 
 import { api } from '../lib/api';
+import { albumCoverOf, videoItem, withMatch, type AlbumCover, type TrackProbe } from '../lib/addForm';
 import { renderLayout } from '../lib/layout';
 import { findInLibrary, libraryNotes } from '../lib/libraryMatch';
 import { useRitsu } from '../lib/ritsu';
 import { CoverFields, NOT_A_COVER } from '../components/CoverFields';
+import { LookupFields } from '../components/LookupFields';
 import { useCommonStyles } from '../components/styles';
 import { isTrackMetaValid, TrackForm } from '../components/TrackForm';
 import type { LibraryTree } from '../lib/types';
-
-type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
 
 const useStyles = makeStyles({
   video: { display: 'flex', gap: '12px', alignItems: 'center', minWidth: '0' },
@@ -66,6 +67,10 @@ const useStyles = makeStyles({
     borderRadius: '4px',
     backgroundColor: 'var(--card)',
   },
+  // The album cover a lookup found, square where the video's thumbnail is wide,
+  // with the way back to the thumbnail under it.
+  albumCover: { height: '96px' },
+  albumCoverColumn: { display: 'flex', flexDirection: 'column', flexShrink: 0, alignItems: 'flex-start', gap: '2px' },
   videoTitle: { fontWeight: 600, overflowWrap: 'anywhere' },
   // A playlist the video's link named, offered beside the video.
   playlist: {
@@ -147,6 +152,9 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   // What the video is said to be a cover of: what the app worked out from
   // the titles, until it is changed.
   const [cover, setCover] = useState<CoverMark>(NOT_A_COVER);
+  // The album cover a lookup found, kept the same way: the form shows it in
+  // place of the video's thumbnail, and the download names it for the file.
+  const [albumCover, setAlbumCover] = useState<AlbumCover | null>(null);
   // What the library holds, for the review to say when a name is already there.
   const [library, setLibrary] = useState<LibraryTree | null>(null);
   // The tracks the app is already carrying: their rows are locked, since
@@ -182,6 +190,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
     setBatch(playlist ? batchFor(playlist) : FALLBACK_BATCH);
     setMeta(video?.track ?? null);
     setCover(video ? coverFrom(video.cover) : NOT_A_COVER);
+    setAlbumCover(null);
   }
 
   return (
@@ -215,6 +224,8 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             setMeta={setMeta}
             cover={cover}
             setCover={setCover}
+            albumCover={albumCover}
+            setAlbumCover={setAlbumCover}
             playlist={playlist}
             busy={busy}
             setBusy={setBusy}
@@ -240,6 +251,8 @@ function VideoForm({
   setMeta,
   cover,
   setCover,
+  albumCover,
+  setAlbumCover,
   playlist,
   busy,
   setBusy,
@@ -253,6 +266,9 @@ function VideoForm({
   /** What the video is said to be a cover of, kept the same way. */
   cover: CoverMark;
   setCover: Dispatch<SetStateAction<CoverMark>>;
+  /** The album cover a lookup found, kept the same way; null while the video's thumbnail is shown. */
+  albumCover: AlbumCover | null;
+  setAlbumCover: Dispatch<SetStateAction<AlbumCover | null>>;
   /** The playlist the link named besides the video, when it named one. */
   playlist: PlaylistInfo | null;
   onReview: () => void;
@@ -267,18 +283,7 @@ function VideoForm({
   const submit = async () => {
     setBusy(true);
     try {
-      await api.enqueue([
-        {
-          url: video.url,
-          track: meta,
-          // What the controls say about the cover once the titles said
-          // anything; left to the titles when neither does.
-          cover: coverAsked(cover, video.cover),
-          title: video.title,
-          thumbnail: video.thumbnail,
-          durationSec: video.durationSec,
-        },
-      ]);
+      await api.enqueue([videoItem(video, meta, cover, albumCover)]);
       notify(`Added "${meta.title}" to the queue`, 'success');
       onClose();
     } catch (error) {
@@ -288,12 +293,38 @@ function VideoForm({
     }
   };
 
+  /** A match was chosen: the track is filled from it and its album, which brings its cover. */
+  const takeMatch = (match: TrackMatch, details: ReleaseDetails) => {
+    // Over what the form holds once its album has answered, which can take a
+    // moment: a title typed meanwhile is kept, as a snapshot of the form
+    // from the click would not know of it.
+    setMeta((current) => withMatch(current ?? meta, match, details));
+    setAlbumCover(albumCoverOf(details));
+  };
+
   return (
     <DialogBody>
       <DialogTitle>Download MP3</DialogTitle>
       <DialogContent className={common.column}>
         <div className={styles.video}>
-          {video.thumbnail ? (
+          {albumCover ? (
+            <div className={styles.albumCoverColumn}>
+              <img
+                src={albumCover.preview}
+                alt="Album cover"
+                className={mergeClasses(styles.thumb, styles.albumCover)}
+              />
+              <Button
+                appearance="subtle"
+                size="small"
+                title="Show the video’s thumbnail again, and put that into the file"
+                disabled={busy}
+                onClick={() => setAlbumCover(null)}
+              >
+                Video thumbnail
+              </Button>
+            </div>
+          ) : video.thumbnail ? (
             <img src={video.thumbnail} alt="" className={styles.thumb} />
           ) : (
             <div className={styles.thumb} />
@@ -326,6 +357,13 @@ function VideoForm({
             </Button>
           </div>
         )}
+        {/* What MusicBrainz holds for the track; a match fills the tags below from itself. */}
+        <LookupFields
+          track={meta}
+          durationSec={video.durationSec}
+          onMatch={takeMatch}
+          disabled={busy}
+        />
         <TrackForm value={meta} onChange={setMeta} disabled={busy} />
         <CoverFields
           title={meta.title}

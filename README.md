@@ -45,6 +45,9 @@ artist, album and title, writes the tags with the cover, and files it as
   afterwards for a track or for a whole album.
 - **Several artists**, as the song was made: `;` between them in any artist
   field, and each is written to the file as an artist of its own.
+- **Tags from MusicBrainz**, the open music database: look the track up by
+  its title and artist, pick the match, and the album, the year, the track
+  number and the album cover are filled in.
 - **A library that browses by artist and album**, with covers, ready for
   Windows Explorer and players such as MediaMonkey.
 - **Playlists.** Queue a whole playlist; each video is tagged from its own
@@ -86,6 +89,18 @@ whatever is wrong and press Download. A **Cover** checkbox, ticked already
 when the video's title says the song is someone else's, names the original
 artist; **Find** asks YouTube for the song and offers whoever its videos
 name most often.
+
+**Look up on MusicBrainz…** asks the open music database for the track, by
+its title and artist, and offers what it holds: the song's recordings, each
+with its album, the year and the track's place on it. Pick one, and the tags
+are filled in from it and from its album — the artists, the album, its
+artists, the year, the track number and the genre most agreed on — and its
+album cover takes the place of the video's thumbnail, with **Video
+thumbnail** to go back. The video's length tells one recording of a song
+from another: a live video finds the live album. A channel's name is often
+not whom the song was released by. The video "Alohaii - Here We Go (feat.
+kyOresu)" is released as *Here We Go* by `Lone Alpha; kyOresu`, on *Virtual
+Paradise*.
 
 A link can name a video *and* the playlist it sits in: YouTube puts a `list`
 on most links to videos opened from a playlist, an album or an "up next"
@@ -171,6 +186,11 @@ the track under each of them and shows them as `Linkin Park; Jay-Z`.
 MediaMonkey reads embedded covers on its own; it picks up changed files on
 its next library scan.
 
+The album cover a lookup found is fetched from the Cover Art Archive, in
+full, when the file is tagged, and goes into it in place of the video's
+thumbnail. When it cannot be had, the thumbnail goes in after all: a
+download never fails over a cover.
+
 Each file also records which video it was downloaded from, in a text frame of
 Ritsu's own (`RITSU_URL`). MediaMonkey keeps such frames in its library, and
 that is how Ritsu tells a download again after MediaMonkey has moved it and
@@ -224,8 +244,16 @@ is ticked already when the video's title says so, and **Original artist**
 names whose song it is. Both are written to the file when it downloads (the
 cover genre keyword, and `TOPE`, the original artist), and win over what the
 titles say. **Find** asks YouTube for the song and offers whoever its videos
-name most often, to fill the name in with a click. On any link to a YouTube
-video, the context menu has "Download audio with Ritsu".
+name most often, to fill the name in with a click. The album artist and the
+genre have their fields here too, and **Look up on MusicBrainz** offers the
+recordings MusicBrainz holds for the title and the artist; the one picked
+fills the tags from itself and its album, cover included, as
+[in the app](#adding-a-download). On any link to a YouTube video, the
+context menu has "Download audio with Ritsu".
+
+The extension makes no request of its own. It talks to the app, and the app
+asks MusicBrainz for a lookup's title, artist and video length, and for
+nothing else.
 
 <table>
   <tr>
@@ -284,6 +312,7 @@ flowchart LR
     host -- "named pipe" --> app[Ritsu app]
     app -- "Tauri commands" --- window[Window]
     app --> worker[Queue worker] --> engine[yt-dlp and ffmpeg] --> folder[(Music folder)]
+    app -- "a lookup" --> musicbrainz[(MusicBrainz)]
 ```
 
 The browser starts `ritsu.exe` as a native messaging host, which relays to
@@ -294,7 +323,7 @@ the host for the extensions whose ids the app has allowed.
 
 | Folder | What it is |
 |---|---|
-| `crates/ritsu-core` | Everything except the window: queue, downloads, tags, library, the pipe server, the native host, the browser registration |
+| `crates/ritsu-core` | Everything except the window: queue, downloads, tags, library, the lookup in MusicBrainz, the pipe server, the native host, the browser registration |
 | `apps/desktop` | The window (React, Fluent UI) and the thin Tauri layer that connects it to the core |
 | `apps/extension` | The browser extension: popup, context menu, and the per-browser build |
 | `packages/protocol` | The messages and shapes both sides share, with fixtures that tests in Rust and TypeScript both check |
@@ -322,6 +351,8 @@ Two other things come in handy:
 cargo run -p ritsu-core --example cli -- engine-setup    # fetch yt-dlp and ffmpeg without the window
 cargo run -p ritsu-core --example cli -- probe <url>     # what yt-dlp reports about a link
 cargo run -p ritsu-core --example cli -- find-original <title>   # whom YouTube says a song was originally by
+cargo run -p ritsu-core --example cli -- lookup <title> [--artist <name>] [--duration <sec>]   # what MusicBrainz holds for a track, the best matches first
+cargo run -p ritsu-core --example cli -- lookup-release <release id> <release group id>        # an album's artists, genres and cover
 node scripts/nmh-smoke.mjs                               # pretend to be the browser, against the running app
 ```
 

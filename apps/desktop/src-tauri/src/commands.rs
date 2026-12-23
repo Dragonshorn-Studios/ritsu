@@ -13,6 +13,7 @@ use ritsu_core::library::{AlbumDetail, AlbumPatch, CoverSweep, LibraryTree, Rewr
 use ritsu_core::model::{
     EnqueueItem, Job, JobSource, OriginalArtistCandidate, PlaylistEntry, ProbeResult, TrackMeta,
 };
+use ritsu_core::musicbrainz::{ReleaseDetails, TrackMatch};
 use ritsu_core::registration::RegistrationStatus;
 use ritsu_core::service::{AlbumEdit, PlayerStatus, Service, Snapshot};
 use ritsu_core::tags::CoverMark;
@@ -64,6 +65,35 @@ pub async fn find_original_artists(
 ) -> Result<Vec<OriginalArtistCandidate>> {
     blocking(service.inner(), move |service| {
         service.find_original_artists(&title)
+    })
+    .await
+}
+
+/// Tracks MusicBrainz holds that may be this one, the ones that say most
+/// about them first.
+#[tauri::command]
+pub async fn lookup_track(
+    title: String,
+    artist: Option<String>,
+    duration_sec: Option<u64>,
+    service: Core<'_>,
+) -> Result<Vec<TrackMatch>> {
+    blocking(service.inner(), move |service| {
+        service.lookup_track(&title, artist.as_deref(), duration_sec)
+    })
+    .await
+}
+
+/// What the album of a match says about itself: its artists, its genres and
+/// its cover.
+#[tauri::command]
+pub async fn lookup_release(
+    release_id: String,
+    release_group_id: Option<String>,
+    service: Core<'_>,
+) -> Result<ReleaseDetails> {
+    blocking(service.inner(), move |service| {
+        service.lookup_release(&release_id, release_group_id.as_deref())
     })
     .await
 }

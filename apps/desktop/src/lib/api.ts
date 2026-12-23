@@ -8,6 +8,8 @@ import type {
   OriginalArtistCandidate,
   PlaylistEntry,
   ProbeResult,
+  ReleaseDetails,
+  TrackMatch,
   TrackMeta,
 } from '@ritsu/protocol';
 
@@ -55,6 +57,12 @@ export const api = {
   /** Videos of a song, for finding whom it was originally by: the candidates, the ones named most often first. */
   findOriginalArtists: (title: string) =>
     invoke<OriginalArtistCandidate[]>('find_original_artists', { title }),
+  /** Tracks MusicBrainz holds that may be this one, the ones that say most about them first. The video's length, when known, tells one take from another. */
+  lookupTrack: (title: string, artist?: string, durationSec?: number) =>
+    invoke<TrackMatch[]>('lookup_track', { title, artist, durationSec }),
+  /** What the album of a match says about itself: its artists, its genres and its cover. */
+  lookupRelease: (releaseId: string, releaseGroupId?: string) =>
+    invoke<ReleaseDetails>('lookup_release', { releaseId, releaseGroupId }),
   enqueue: (items: EnqueueItem[]) => invoke<Job[]>('enqueue', { items }),
   enqueuePlaylist: (title: string, entries: PlaylistEntry[]) =>
     invoke<Job[]>('enqueue_playlist', { title, entries }),

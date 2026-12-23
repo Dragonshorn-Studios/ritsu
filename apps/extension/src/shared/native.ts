@@ -13,6 +13,8 @@ import {
   originalArtistCandidateSchema,
   pongSchema,
   probeResultSchema,
+  releaseDetailsSchema,
+  trackMatchSchema,
   type EnqueueItem,
   type ErrorCode,
   type Job,
@@ -20,6 +22,8 @@ import {
   type OriginalArtistCandidate,
   type Pong,
   type ProbeResult,
+  type ReleaseDetails,
+  type TrackMatch,
 } from '@ritsu/protocol';
 import { z } from 'zod';
 
@@ -52,30 +56,40 @@ export function toRitsuError(error: unknown): RitsuError {
 
 const jobList = z.array(jobSchema);
 const candidateList = z.array(originalArtistCandidateSchema);
+const matchList = z.array(trackMatchSchema);
 
-/** Removes an unset `cover` key so ordinary downloads send no `cover` field on the wire. */
-function omitEmptyCover(items: EnqueueItem[]): EnqueueItem[] {
+/** Sends only what is set: a download without a cover mark sends no `cover`, and one without an album cover sends no `coverUrl`. */
+function omitUnsent(items: EnqueueItem[]): EnqueueItem[] {
   return items.map((item) => {
-    if (item.cover != null) {
-      return item;
-    }
-    const { cover: _, ...rest } = item;
-    return rest;
+    const { cover, coverUrl, ...rest } = item;
+    return { ...rest, ...(cover != null ? { cover } : {}), ...(coverUrl ? { coverUrl } : {}) };
   });
 }
 
-/** Strips `cover` from every item, for an app from before `EnqueueItem` knew the field. */
-function withoutCover(items: EnqueueItem[]): EnqueueItem[] {
-  return items.map(({ cover: _, ...rest }) => rest);
+/** A field of a download that an app from before it was known refuses. */
+type Refused = 'cover' | 'coverUrl';
+
+/** Takes fields off every item, for an app that refused them. */
+function without(items: EnqueueItem[], fields: readonly Refused[]): EnqueueItem[] {
+  return items.map((item) => {
+    const kept: EnqueueItem = { ...item };
+    for (const field of fields) {
+      delete kept[field];
+    }
+    return kept;
+  });
 }
 
-/** Whether an error is an older app's `deny_unknown_fields` refusal of `EnqueueItem.cover`. */
-function rejectedUnknownCoverField(error: unknown): boolean {
-  return (
-    error instanceof RitsuError &&
-    error.code === 'invalid_request' &&
-    error.message.includes('unknown field `cover`')
-  );
+/** The field an older app refused for being unknown to it, when its error says which; `null` for any other failure. */
+function refusedField(code: string, message: string): Refused | null {
+  if (code !== 'invalid_request') {
+    return null;
+  }
+  // Spelled with the backtick that follows the name, so that `cover` is not `coverUrl`.
+  if (message.includes('unknown field `cover`')) {
+    return 'cover';
+  }
+  return message.includes('unknown field `coverUrl`') ? 'coverUrl' : null;
 }
 
 /** What the browser said when the port broke off, in words. */
@@ -109,8 +123,8 @@ export class RitsuConnection {
       timer: ReturnType<typeof setTimeout>;
       /** The popup can do without the answer: an older app may not know the request. */
       optional: boolean;
-      /** Sent `cover` on at least one item, so an app from before id-echoing may refuse it under no id. */
-      sendsCover: boolean;
+      /** Sent one of these on at least one item, so an app from before it may refuse them under no id. */
+      sends: Refused[];
     }
   >();
   private closed = false;
@@ -144,18 +158,26 @@ export class RitsuConnection {
   }
 
   async enqueue(items: EnqueueItem[]): Promise<Job[]> {
-    const prepared = omitEmptyCover(items);
-    const sendsCover = prepared.some((item) => item.cover !== undefined);
+    const prepared = omitUnsent(items);
+    const sends: Refused[] = [];
+    if (prepared.some((item) => item.cover !== undefined)) {
+      sends.push('cover');
+    }
+    if (prepared.some((item) => item.coverUrl !== undefined)) {
+      sends.push('coverUrl');
+    }
     try {
-      return await this.request({ type: 'enqueue', items: prepared }, jobList, { sendsCover });
+      return await this.request({ type: 'enqueue', items: prepared }, jobList, { sends });
     } catch (error) {
-      // An app from before `EnqueueItem.cover` rejects unknown fields at
-      // deserialization (before queueing anything): retry once without `cover`
-      // so downloads still go through.
-      if (sendsCover && rejectedUnknownCoverField(error)) {
-        return this.request({ type: 'enqueue', items: withoutCover(prepared) }, jobList);
+      // An app from before a field rejects it at deserialization (before
+      // queueing anything): ask once more without it, and without whatever
+      // came after it, so that downloads still go through.
+      const refused = error instanceof RitsuError ? refusedField(error.code, error.message) : null;
+      const gone: Refused[] = refused === 'cover' ? ['cover', 'coverUrl'] : refused === 'coverUrl' ? ['coverUrl'] : [];
+      if (!gone.some((field) => sends.includes(field))) {
+        throw error;
       }
-      throw error;
+      return this.request({ type: 'enqueue', items: without(prepared, gone) }, jobList);
     }
   }
 
@@ -171,6 +193,28 @@ export class RitsuConnection {
   /** Videos of a song, for finding whom it was originally by: the candidates, the ones named most often first. */
   findOriginal(title: string): Promise<OriginalArtistCandidate[]> {
     return this.request({ type: 'findOriginal', title }, candidateList, { optional: true });
+  }
+
+  /**
+   * Tracks MusicBrainz holds that may be this one, the ones that say most
+   * about them first. The video's length, when it is known, tells one
+   * recording of a song from another.
+   */
+  lookup(title: string, artist?: string, durationSec?: number): Promise<TrackMatch[]> {
+    return this.request(
+      { type: 'lookup', title, ...(artist ? { artist } : {}), ...(durationSec === undefined ? {} : { durationSec }) },
+      matchList,
+      { optional: true },
+    );
+  }
+
+  /** What the album of a match says about itself: its artists, its genres and its cover. */
+  lookupRelease(releaseId: string, releaseGroupId?: string): Promise<ReleaseDetails> {
+    return this.request(
+      { type: 'lookupRelease', releaseId, ...(releaseGroupId ? { releaseGroupId } : {}) },
+      releaseDetailsSchema,
+      { optional: true },
+    );
   }
 
   /** Brings the app's window to the front. */
@@ -193,7 +237,7 @@ export class RitsuConnection {
   private request<T>(
     message: Record<string, unknown>,
     schema: z.ZodType<T>,
-    { optional = false, sendsCover = false }: { optional?: boolean; sendsCover?: boolean } = {},
+    { optional = false, sends = [] }: { optional?: boolean; sends?: Refused[] } = {},
   ): Promise<T> {
     if (this.closed) {
       return Promise.reject(new RitsuError('host_unreachable', 'The connection to Ritsu is closed.'));
@@ -208,12 +252,16 @@ export class RitsuConnection {
       this.pending.set(id, {
         timer,
         optional,
-        sendsCover,
+        sends,
         resolve: (data) => {
           const parsed = schema.safeParse(data);
           if (parsed.success) {
             resolve(parsed.data);
           } else {
+            console.warn(
+              `Ritsu answered request ${id} in a shape this extension does not know:`,
+              z.prettifyError(parsed.error),
+            );
             reject(new RitsuError('internal', 'Ritsu answered in a shape this extension does not know.'));
           }
         },
@@ -231,6 +279,10 @@ export class RitsuConnection {
     }
     const response = nativeResponseSchema.safeParse(message);
     if (!response.success) {
+      // Neither an event nor an answer. It is nothing to act on, but it is
+      // said, as a list of jobs that quietly stops updating is hard to miss
+      // and harder to explain.
+      console.warn('Ritsu sent what this extension does not know. It is ignored:', z.prettifyError(response.error));
       return;
     }
     if (response.data.id === null) {
@@ -273,8 +325,11 @@ export class RitsuConnection {
       this.onDisconnect(new RitsuError(error.code, error.message));
       return;
     }
-    const match = error.message.includes('unknown field `cover`')
-      ? [...this.pending].find(([, waiter]) => waiter.sendsCover)
+    // An older app that refuses a download's field cannot say which download
+    // it refused: the refusal goes to the oldest one that sent the field.
+    const refused = refusedField(error.code, error.message);
+    const match = refused
+      ? [...this.pending].find(([, waiter]) => waiter.sends.includes(refused))
       : [...this.pending].find(([, waiter]) => waiter.optional);
     if (!match) {
       return;
