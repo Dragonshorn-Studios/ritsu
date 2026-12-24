@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use url::Url;
 
 use crate::config::ConfigStore;
 use crate::db::Db;
@@ -22,7 +23,8 @@ use crate::events::{EventSink, JOBS_UPDATED};
 use crate::library::Library;
 use crate::metadata;
 use crate::model::{Job, JobStatus, ProbeResult};
-use crate::ytdlp::{CancelToken, DownloadProgress, Stage};
+use crate::util::youtube_video_id;
+use crate::ytdlp::{picture, CancelToken, DownloadProgress, Stage};
 
 /// How often progress is written to the database and broadcast.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
@@ -69,7 +71,7 @@ fn cover_for(
         Ok(cover) => Some(cover),
         Err(error) => {
             log::warn!(
-                "job {}: the album cover at {address} could not be fetched, so the video's thumbnail goes in when there is one: {}",
+                "job {}: the album cover at {address} could not be fetched, so the track's own picture goes in when there is one: {}",
                 job.id,
                 error.message
             );
@@ -98,6 +100,51 @@ fn cover_unless_cancelled(
     Ok(cover)
 }
 
+/// Said of a link queued as one track that leads to a whole list of them.
+const A_LIST_NOT_A_TRACK: &str = "That link leads to a playlist or a set, not to one track. Open it in Ritsu's popup, or paste it into the window, to choose which tracks to download from it.";
+
+/// Takes what yt-dlp said of a link into the job queued for it, which was
+/// queued without tags: a link that led to the track by another way, as a
+/// SoundCloud short link does, gives way to the track's own address from now
+/// on, and that is kept with the job, so that the track is known by it from
+/// then on. A link that leads to a list of tracks is refused: each track is
+/// a job of its own, chosen in a review.
+fn adopt_probe(job: &mut Job, info: &serde_json::Value) -> Result<()> {
+    if info.get("entries").is_some_and(serde_json::Value::is_array) {
+        return Err(Error::invalid_request(A_LIST_NOT_A_TRACK));
+    }
+    let ProbeResult::Track {
+        url,
+        title,
+        track,
+        duration_sec,
+        thumbnail,
+        ..
+    } = metadata::track_probe(info, &job.url)
+    else {
+        return Err(Error::invalid_request(A_LIST_NOT_A_TRACK));
+    };
+    if url != job.url {
+        log::info!("job {} is at {url}, not at {}", job.id, job.url);
+        job.url = url;
+    }
+    // YouTube's id of a video; a SoundCloud track's number is kept by no
+    // job, as it is no id of the kind the library is searched by.
+    job.video_id = Url::parse(&job.url)
+        .ok()
+        .and_then(|parsed| youtube_video_id(&parsed))
+        .unwrap_or_default();
+    job.title = title;
+    job.duration_sec = duration_sec;
+    job.thumbnail = thumbnail;
+    job.track = *track;
+    job.probe_pending = false;
+    // What the titles now say about being a cover, for the popup following
+    // this download.
+    job.refresh_cover();
+    Ok(())
+}
+
 impl Worker {
     fn emit(&self, topic: &str, payload: &str) {
         if let Some(sink) = self.sink.get() {
@@ -121,36 +168,11 @@ impl Worker {
 
         let ytdlp = self.engine.resolve()?;
         if job.probe_pending {
-            let info = ytdlp.probe(&job.url)?;
-            match metadata::track_probe(&info, &job.url) {
-                ProbeResult::Track {
-                    video_id,
-                    title,
-                    track,
-                    duration_sec,
-                    thumbnail,
-                    ..
-                } => {
-                    job.video_id = video_id;
-                    job.title = title;
-                    job.duration_sec = duration_sec;
-                    job.thumbnail = thumbnail;
-                    // Tags the user confirmed in the app or the extension
-                    // win over what the video says.
-                    if job.probe_pending {
-                        job.track = *track;
-                    }
-                    job.probe_pending = false;
-                    // What the titles now say about being a cover, for the
-                    // popup following this download.
-                    job.refresh_cover();
-                }
-                ProbeResult::Playlist { .. } => {
-                    return Err(Error::invalid_request(
-                        "That link is a playlist rather than a single video.",
-                    ));
-                }
-            }
+            // Asked about shallowly: a link queued from the browser's menu
+            // may lead to a playlist, which is not read track by track to be
+            // found so.
+            let info = ytdlp.probe_shallow(&job.url)?;
+            adopt_probe(job, &info)?;
         }
 
         let settings = self.settings.get();
@@ -189,7 +211,7 @@ impl Worker {
         job.eta_sec = None;
         job.set_status(JobStatus::Tagging);
         self.save(job)?;
-        let thumbnail = output.cover.as_deref().map(fs::read).transpose()?;
+        let thumbnail = picture(output.cover.as_deref(), job.thumbnail.as_deref(), &url)?;
         let cover = cover_unless_cancelled(job, thumbnail.as_deref(), cancel, |address| {
             crate::covers::from_url(address).map(|cover| cover.jpeg)
         })?;
@@ -371,6 +393,71 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::JobSource;
+
+    #[test]
+    fn a_track_is_taken_at_its_own_address_with_what_was_said_of_it() {
+        // Queued from a short link, and by the browser's menu, so with no tags.
+        let mut job = Job::new(
+            "https://on.soundcloud.com/qdzBWHKcafdYwHWW7",
+            JobSource::Extension,
+        );
+        assert!(job.probe_pending);
+        let said = serde_json::json!({
+            "id": "293",
+            "webpage_url": "https://soundcloud.com/forss/flickermood",
+            "title": "Flickermood",
+            "duration": 213.886,
+            "artists": ["Forss"],
+            "genre": "Electronic",
+            "thumbnail": "https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg"
+        });
+        adopt_probe(&mut job, &said).unwrap();
+        // At the address SoundCloud keeps for it from now on; and without a
+        // number for an id, which would be taken for a video's.
+        assert_eq!(job.url, "https://soundcloud.com/forss/flickermood");
+        assert_eq!(job.video_id, "");
+        assert_eq!(job.title, "Flickermood");
+        assert_eq!(job.duration_sec, Some(214));
+        assert_eq!(job.track.artist, "Forss");
+        assert_eq!(
+            job.thumbnail.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg")
+        );
+        assert!(!job.probe_pending);
+
+        // A video keeps its link as given, and the id YouTube knows it by.
+        let mut job = Job::new("https://youtu.be/dQw4w9WgXcQ?t=43", JobSource::App);
+        let said = serde_json::json!({
+            "id": "dQw4w9WgXcQ",
+            "title": "Rick Astley - Never Gonna Give You Up",
+            "duration": 213,
+            "channel": "Rick Astley"
+        });
+        adopt_probe(&mut job, &said).unwrap();
+        assert_eq!(job.url, "https://youtu.be/dQw4w9WgXcQ?t=43");
+        assert_eq!(job.video_id, "dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn a_link_that_leads_to_a_list_is_refused_rather_than_taken_for_one_track() {
+        let mut job = Job::new(
+            "https://on.soundcloud.com/leading-to-a-set",
+            JobSource::Extension,
+        );
+        let listed = serde_json::json!({
+            "_type": "playlist",
+            "title": "Soulhack",
+            "entries": [{ "id": "293", "title": "Flickermood" }]
+        });
+        let error = adopt_probe(&mut job, &listed).unwrap_err();
+        assert_eq!(error.message, A_LIST_NOT_A_TRACK);
+        // Nothing of the list is taken for the track: the job stays as it
+        // was queued, with nothing said of it yet.
+        assert!(job.probe_pending);
+        assert_eq!(job.title, "");
+        assert!(job.thumbnail.is_none());
+    }
 
     #[test]
     fn progress_updates_the_job_without_leaving_the_download_stage() {

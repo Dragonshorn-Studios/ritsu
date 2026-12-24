@@ -73,12 +73,63 @@ const album: ProbeResult = {
   },
 };
 
+/** A SoundCloud track as the app describes one: named by its own address, with its artwork for a picture. */
+const artwork = 'https://i1.sndcdn.com/artworks-0000-original.jpg';
+const soundcloud: ProbeResult = {
+  kind: 'track',
+  url: 'https://soundcloud.com/forss/flickermood',
+  videoId: '293',
+  title: 'Flickermood',
+  track: {
+    ...meta,
+    title: 'Flickermood',
+    artist: 'Forss',
+    album: 'Soulhack',
+    albumArtist: 'Forss',
+    trackNumber: 1,
+    year: 2003,
+    genre: 'Electronic',
+  },
+  durationSec: 260,
+  thumbnail: artwork,
+  channel: 'Forss',
+  playlist: null,
+};
+const preview =
+  'SoundCloud offers only a 30-second preview of this track: hearing it whole needs SoundCloud Go+.';
+const unreadable =
+  'SoundCloud would not say what this track is: it may need Go+, be hidden, or be asked for too often.';
+/** A set as the app lists one: two tracks that can be had, one it offers only a preview of, one it would not speak of. */
+const set: ProbeResult = {
+  kind: 'playlist',
+  url: 'https://soundcloud.com/forss/sets/soulhack',
+  title: 'Soulhack',
+  count: 4,
+  truncated: false,
+  albumType: 'album',
+  entries: [
+    { url: 'https://soundcloud.com/forss/flickermood', title: 'Flickermood', channel: 'Forss', durationSec: 260, track: soundcloud.track, thumbnail: artwork },
+    { url: 'https://soundcloud.com/forss/second', title: 'Second', channel: 'Forss', durationSec: 200, track: { ...meta, title: 'Second', artist: 'Forss' } },
+    {
+      url: 'https://soundcloud.com/forss/third',
+      title: 'Third',
+      channel: 'Forss',
+      durationSec: 30,
+      track: { ...meta, title: 'Third', artist: 'Forss' },
+      unavailableReason: preview,
+    },
+    { url: '', title: '', channel: null, durationSec: null, track: null, unavailableReason: unreadable },
+  ],
+};
+
 /**
  * The dialog as the render that opens it shows it: static markup is one
  * render alone, without anything an effect adds afterwards.
  */
 const openedWith = (result: ProbeResult | null) =>
-  renderToStaticMarkup(createElement(AddDialog, { result, onClose: () => undefined }));
+  renderToStaticMarkup(
+    createElement(AddDialog, { result, onClose: () => undefined, onOpenSet: () => Promise.resolve() }),
+  );
 
 describe('the add dialog', () => {
   it.each([
@@ -123,5 +174,68 @@ describe('the add dialog', () => {
     // Until a match is chosen, the video's thumbnail is what is shown.
     expect(openedWith(video)).not.toContain('Video thumbnail');
     expect(openedWith(playlist)).not.toContain('Look up on MusicBrainz');
+  });
+
+  it('shows a SoundCloud track’s artwork as its picture, named for what it is', () => {
+    const html = openedWith(soundcloud);
+    expect(html).toContain(`src="${artwork}" alt="Track artwork"`);
+    // A video's thumbnail is decoration beside its title, as before.
+    expect(openedWith({ ...video, thumbnail: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg' })).toContain(
+      'src="https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg" alt=""',
+    );
+  });
+
+  it('lists the tracks of a set that cannot be had with the reason, and offers only the rest', () => {
+    const html = openedWith(set);
+    expect(html).toContain('Download album');
+    expect(html).toContain('4 tracks, 2 of which cannot be downloaded, ready to check before anything is downloaded.');
+    // Two rows to type in, numbered from one without a gap for the two in between.
+    expect(html).toContain('aria-label="Title of track 1"');
+    expect(html).toContain('aria-label="Title of track 2"');
+    expect(html).not.toContain('aria-label="Title of track 3"');
+    expect(html).not.toContain('aria-label="Title of track 4"');
+    expect(html.match(/<span class="[^"]*">[12]<\/span>/g)).toHaveLength(2);
+    expect(html).toContain(preview);
+    // A track SoundCloud would not name is known by its place in the set.
+    expect(html).toContain('Track 4');
+    expect(html).toContain(unreadable);
+    expect(html).toContain('Download all 2');
+    expect(html).not.toContain('Just this');
+  });
+
+  it('numbers the tracks that can be had from one, wherever the others stand', () => {
+    const entries = set.kind === 'playlist' ? set.entries : [];
+    const later: ProbeResult = { ...set, kind: 'playlist', count: 4, entries: [entries[3]!, entries[2]!, entries[0]!, entries[1]!] };
+    const html = openedWith(later);
+    expect(html.match(/<span class="[^"]*">[12]<\/span>/g)).toHaveLength(2);
+    expect(html).not.toMatch(/<span class="[^"]*">[34]<\/span>/);
+    expect(html).toContain('Track 1');
+    expect(html).toContain('Third');
+  });
+
+  it('offers nothing to download when no track of a set can be had', () => {
+    const entries = set.kind === 'playlist' ? set.entries : [];
+    const none: ProbeResult = { ...set, kind: 'playlist', count: 2, entries: [entries[2]!, entries[3]!] };
+    const html = openedWith(none);
+    expect(html).toContain('Download all 0');
+    expect(html).toMatch(/<button[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>)[\s\S])*Download all 0<\/button>/);
+  });
+
+  it('offers the SoundCloud set a track was opened from a click away, without reading it', () => {
+    const html = openedWith({ ...soundcloud, setBeside: 'https://soundcloud.com/forss/sets/city-ports-ep' });
+    // On the track, which is what was asked for. The set is named by its
+    // address until it is read, and is not read with the track.
+    expect(html).toContain('Download the whole set…');
+    expect(html).toContain('From the set <span');
+    expect(html).toContain('>city ports ep</span>');
+    expect(html).toMatch(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Download<\/button>/);
+    expect(html).not.toContain('Just this');
+    expect(html).not.toContain('Drag to put the tracks in order');
+    // A track on its own names no set.
+    expect(openedWith(soundcloud)).not.toContain('Download the whole set…');
+    // A YouTube album beside a video is read with it, and offered as before.
+    const beside = openedWith(album);
+    expect(beside).toContain('Just this video');
+    expect(beside).not.toContain('Download the whole set…');
   });
 });

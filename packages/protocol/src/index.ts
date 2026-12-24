@@ -92,8 +92,12 @@ export const jobSourceSchema = z.enum(['app', 'extension']);
 export const jobSchema = z.object({
   id: z.number().int().positive(),
   url: z.string().max(4000),
+  /**
+   * The id the site gives the track: a YouTube video's id, which spells out
+   * its address on its own, or a SoundCloud track's number there.
+   */
   videoId: z.string().max(200),
-  /** The video's own title, kept for display. */
+  /** The track's own title, kept for display. */
   title: z.string().max(1000),
   track: trackMetaSchema,
   /**
@@ -137,25 +141,43 @@ export const jobSchema = z.object({
 });
 export type Job = z.infer<typeof jobSchema>;
 
-export const playlistEntrySchema = z.object({
-  url: z.string().max(4000),
-  title: z.string().max(1000),
-  channel: z.string().max(500).nullable(),
-  durationSec: z.number().nonnegative().nullable(),
-  /**
-   * What Ritsu would tag the track with going by the video's title alone.
-   * The app fills it in for every entry it lists, so that the tags can be
-   * checked before anything is downloaded; sent back, they are what gets
-   * downloaded with, and the video is not looked up again. Read as absent
-   * from an app that predates it.
-   */
-  track: trackMetaSchema.nullish(),
-  /**
-   * What the video's title says about the track being a cover. Absent when
-   * it does not say so, and from an app too old to say.
-   */
-  cover: coverHintSchema.nullish(),
-});
+export const playlistEntrySchema = z
+  .object({
+    url: z.string().max(4000),
+    title: z.string().max(1000),
+    channel: z.string().max(500).nullable(),
+    durationSec: z.number().nonnegative().nullable(),
+    /**
+     * What Ritsu would tag the track with going by its title alone. The app
+     * fills it in for every entry it lists, so that the tags can be checked
+     * before anything is downloaded; sent back, they are what gets downloaded
+     * with, and the track is not looked up again. Read as absent from an app
+     * that predates it.
+     */
+    track: trackMetaSchema.nullish(),
+    /**
+     * What a YouTube video's title says about the track being a cover. Absent
+     * when it does not say so, and from an app too old to say.
+     */
+    cover: coverHintSchema.nullish(),
+    /**
+     * Where the picture of the track is, when the listing knows: the artwork of
+     * a SoundCloud track, which is the cover its file is given. Absent when it
+     * is unknown, and from an app that predates it.
+     */
+    thumbnail: z.string().max(2000).nullish(),
+    /**
+     * Why the track cannot be downloaded, when it cannot: SoundCloud offers
+     * only a preview of a track that needs Go+, and cannot always say what a
+     * track of a set is. Such an entry is shown and left out of a download,
+     * and comes with no address. Absent when the track can be had, and from an
+     * app that predates it.
+     */
+    unavailableReason: z.string().min(1).max(500).nullish(),
+  })
+  .refine((entry) => entry.url.trim() !== '' || Boolean(entry.unavailableReason), {
+    message: 'An entry with no address says why it cannot be had.',
+  });
 export type PlaylistEntry = z.infer<typeof playlistEntrySchema>;
 
 /** A playlist as the app read it. */
@@ -166,6 +188,13 @@ export const playlistInfoSchema = z.object({
   /** True when `entries` was capped and holds fewer items than `count`. */
   truncated: z.boolean(),
   entries: z.array(playlistEntrySchema).max(500),
+  /**
+   * What SoundCloud calls one of its sets: an album, an EP or a playlist. A
+   * form makes the set an album's worth of tags from the first two and not the
+   * third. Absent for a YouTube playlist, whose address says what it is, when
+   * SoundCloud says nothing Ritsu knows, and from an app that predates it.
+   */
+  albumType: z.enum(['album', 'ep', 'playlist']).nullish(),
 });
 export type PlaylistInfo = z.infer<typeof playlistInfoSchema>;
 
@@ -173,6 +202,11 @@ export const probeResultSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('track'),
     url: z.string().max(4000),
+    /**
+     * The id the site gives the track: a YouTube video's id, which a job
+     * keeps; or a SoundCloud track's number there, which no job keeps, as it
+     * only tells tracks apart.
+     */
     videoId: z.string().max(200),
     title: z.string().max(1000),
     track: trackMetaSchema,
@@ -190,6 +224,14 @@ export const probeResultSchema = z.discriminatedUnion('kind', [
      * link to a video alone, and when the playlist could not be read.
      */
     playlist: playlistInfoSchema.nullish(),
+    /**
+     * The address of the SoundCloud set a track was opened from, when the link
+     * named one. The set is not read with the track, which would cost three
+     * requests of SoundCloud for each of the set's tracks; it is looked up at
+     * this address when asked for. Absent for a track alone, and from an app
+     * that predates it.
+     */
+    setBeside: z.string().max(2000).nullish(),
   }),
   z.object({ kind: z.literal('playlist') }).extend(playlistInfoSchema.shape),
 ]);
@@ -343,6 +385,12 @@ export const pongSchema = z.object({
   version: z.string(),
   accent: z.string().regex(/^#[0-9a-f]{6}$/).nullable(),
   dev: z.boolean(),
+  /**
+   * The sites the app knows, by name. An app from before a site was added
+   * says nothing of it here, and would read a link of that site as it reads
+   * any other site's; see [`tooOldFor`](sites.tooOldFor).
+   */
+  sites: z.array(z.string().max(40)).optional(),
 });
 export type Pong = z.infer<typeof pongSchema>;
 
@@ -367,3 +415,4 @@ export * from './cover';
 export * from './format';
 export * from './lookup';
 export * from './playlist';
+export * from './sites';

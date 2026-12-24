@@ -164,16 +164,18 @@ fn download(url: &str, rest: &[String]) -> Result<String> {
     let ytdlp = EngineManager::new(AppPaths::detect()?).resolve()?;
     let info = ytdlp.probe(&url)?;
     let probed = metadata::track_probe(&info, &url);
-    let (video_title, video_id, track) = match probed {
+    let (video_title, video_id, track, own, thumbnail) = match probed {
         crate::model::ProbeResult::Track {
+            url,
             title,
             video_id,
             track,
+            thumbnail,
             ..
-        } => (title, video_id, *track),
+        } => (title, video_id, *track, url, thumbnail),
         crate::model::ProbeResult::Playlist { .. } => {
             return Err(Error::invalid_request(
-                "That link is a playlist; pass a single video.",
+                "That link is a playlist; pass a single track.",
             ));
         }
     };
@@ -181,7 +183,7 @@ fn download(url: &str, rest: &[String]) -> Result<String> {
     fs::create_dir_all(&staging)?;
     let last_percent = Cell::new(None);
     let output = ytdlp.download(
-        &url,
+        &own,
         &staging,
         AudioQuality::Vbr0,
         &CancelToken::new(),
@@ -194,7 +196,7 @@ fn download(url: &str, rest: &[String]) -> Result<String> {
             println!("download {}% ({:?})", percent.unwrap_or(0), progress.stage);
         },
     )?;
-    let cover = output.cover.as_deref().map(fs::read).transpose()?;
+    let cover = crate::ytdlp::picture(output.cover.as_deref(), thumbnail.as_deref(), &own)?;
     let mark = metadata::cover_mark(&video_title, &track.title);
     let file_path = library.finalize(
         0,
@@ -203,7 +205,7 @@ fn download(url: &str, rest: &[String]) -> Result<String> {
         &track,
         crate::library::DEFAULT_TEMPLATE,
         &mark,
-        &crate::util::video_address(&video_id, &url),
+        &crate::util::video_address(&video_id, &own),
     )?;
     Ok(serde_json::to_string_pretty(&json!({
         "filePath": file_path,

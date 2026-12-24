@@ -1,12 +1,17 @@
 /**
  * The extension's background script. Its only job is the context menu: a
- * right-click on a YouTube link sends the video to Ritsu, and a badge on the
- * toolbar icon says whether that worked. Anything needing an explanation
- * opens in the popup instead.
+ * right-click on a link to a YouTube video, a SoundCloud track, or a playlist
+ * or set of either sends it to Ritsu, and a badge on the toolbar icon says
+ * whether that worked. A track is sent as it is; a list is read first and its
+ * tracks sent one by one. Anything needing an explanation opens in the popup
+ * instead.
  */
-import { RitsuConnection } from '../shared/native';
-import { YOUTUBE_MATCH_PATTERNS, classifyLink } from '../shared/youtube';
+import { siteOf, tooOldFor } from '@ritsu/protocol';
+
 import { extension } from '../shared/browser';
+import { LINK_MATCH_PATTERNS, classifyLink } from '../shared/links';
+import { RitsuConnection } from '../shared/native';
+import { menuItems } from '../popup/page';
 
 const MENU_ID = 'ritsu-download-link';
 /** How long the verdict stays on the badge. */
@@ -17,7 +22,7 @@ extension.runtime.onInstalled.addListener(() => {
     id: MENU_ID,
     title: 'Download audio with Ritsu',
     contexts: ['link'],
-    targetUrlPatterns: YOUTUBE_MATCH_PATTERNS,
+    targetUrlPatterns: LINK_MATCH_PATTERNS,
   });
 });
 
@@ -38,8 +43,16 @@ async function send(url: string) {
     () => undefined,
   );
   try {
-    // Without tags, the app works them out from the video's own metadata.
-    await connection.enqueue([{ url, track: null }]);
+    if (siteOf(url) === 'soundcloud') {
+      // An app from before SoundCloud would read the link as it reads any
+      // other site's, and may keep 30 seconds of a track for the whole of it.
+      const tooOld = tooOldFor((await connection.ping()).sites, url);
+      if (tooOld) {
+        throw new Error(tooOld);
+      }
+    }
+    // Without tags, the app works them out from the track's own metadata.
+    await connection.enqueue(await menuItems({ probe: (link) => connection.probe(link) }, url));
     verdict = '✓';
   } catch (error) {
     console.error('Ritsu could not take the link', error);

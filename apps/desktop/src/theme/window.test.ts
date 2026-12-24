@@ -45,6 +45,15 @@ describe('the window', () => {
     expect(config.app.windows.map((window: { dragDropEnabled?: boolean }) => window.dragDropEnabled)).toEqual([false]);
   });
 
+  it('lets the window show the pictures of both sites, packed and in development alike', () => {
+    // A host the policy leaves out shows as a broken image, without a word.
+    const config = JSON.parse(readFileSync(join(source, '..', 'src-tauri', 'tauri.conf.json'), 'utf8'));
+    const pictures = (policy: string) => policy.split(';').map((part) => part.trim()).find((part) => part.startsWith('img-src '));
+    for (const policy of [config.app.security.csp, config.app.security.devCsp]) {
+      expect(pictures(policy)).toBe("img-src 'self' data: blob: https://i.ytimg.com https://img.youtube.com https://*.sndcdn.com");
+    }
+  });
+
   it('defines every variable its styles read', () => {
     // A variable that nobody defines takes its whole declaration with it,
     // without a word: the markers for dragging a track were never drawn.

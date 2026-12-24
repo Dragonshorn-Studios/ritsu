@@ -2,20 +2,29 @@
 //!
 //! YouTube Music uploads carry real `track` / `artist` / `album` fields. Plain
 //! videos do not, so their titles ("Artist - Song (Official Video)") and
-//! channel names have to be interpreted. Everything here is pure and tested.
+//! channel names have to be interpreted. SoundCloud names the track and its
+//! uploader but no album, and says whether a track can be had whole. A
+//! SoundCloud set is an album, an EP or a playlist, and says which; its
+//! tracks are looked up one by one.
+//! Everything here is pure and tested.
 
 use std::iter::once;
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::Value;
+use url::Url;
 
+use crate::error::{Error, Result};
 use crate::model::{
     join_values, CoverHint, OriginalArtistCandidate, PlaylistEntry, PlaylistInfo, ProbeResult,
     TrackMeta,
 };
 use crate::tags::CoverMark;
-use crate::util::collapse_ws;
+use crate::util::{
+    collapse_ws, is_soundcloud_artwork, is_soundcloud_secret_link, site_of, soundcloud_address,
+    Site,
+};
 
 /// Bracketed groups made only of these words say nothing about the song and
 /// are stripped from titles: "(Official Video)", "[4K]", "(Cover)", "(Lyrics)".
@@ -265,7 +274,23 @@ fn year(info: &Value) -> Option<u32> {
     None
 }
 
-/// Derives tags from a single video's yt-dlp info dict.
+/// The artists yt-dlp lists for a recording, one entry each and joined as
+/// every artist field is; `None` when it lists none. yt-dlp makes its
+/// `artist` string from this list, and swaps a comma inside one artist's
+/// name for a full-width "，", so the list is read rather than that string.
+fn listed_artists(info: &Value) -> Option<String> {
+    let names: Vec<String> = info
+        .get("artists")?
+        .as_array()?
+        .iter()
+        .filter_map(|name| name.as_str())
+        .map(collapse_ws)
+        .filter(|name| !name.is_empty())
+        .collect();
+    (!names.is_empty()).then(|| join_values(names))
+}
+
+/// Derives tags from a single track's yt-dlp info dict.
 pub fn track_from_info(info: &Value) -> TrackMeta {
     let title = text(info, "title").unwrap_or_default();
     let channel = ["uploader", "channel", "creator"]
@@ -274,12 +299,17 @@ pub fn track_from_info(info: &Value) -> TrackMeta {
         .unwrap_or_default();
 
     let split = split_artist_title(title, channel);
+    // A track name that only repeats the title says nothing of its own, as
+    // SoundCloud's does: the title is read for the artist and the song then.
     let track_title = text(info, "track")
+        .filter(|track| *track != title)
         .map(str::to_string)
         .or_else(|| split.as_ref().map(|(_, t)| t.clone()))
         .unwrap_or_else(|| clean_title(title));
-    let artist = text(info, "artist")
-        .map(str::to_string)
+    // Whoever the publisher names, else whoever the title says, else whoever
+    // uploaded the track. A name of yt-dlp's own making gets its commas back.
+    let artist = listed_artists(info)
+        .or_else(|| text(info, "artist").map(|artist| artist.replace('，', ",")))
         .or_else(|| split.as_ref().map(|(a, _)| a.clone()))
         .unwrap_or_else(|| collapse_ws(channel));
     // Whoever the title or the artist's name credits joins the artists.
@@ -303,23 +333,197 @@ pub fn track_from_info(info: &Value) -> TrackMeta {
     .normalized()
 }
 
-/// Builds the probe answer for a single video.
+/// Whether an answer of yt-dlp's is SoundCloud's: its extractor is named after
+/// the site, or it says the page is there.
+fn is_soundcloud(info: &Value) -> bool {
+    ["extractor_key", "ie_key"]
+        .iter()
+        .any(|key| text(info, key).is_some_and(|name| name.starts_with("Soundcloud")))
+        || text(info, "webpage_url")
+            .and_then(|page| Url::parse(page).ok())
+            .is_some_and(|page| site_of(&page) == Some(Site::SoundCloud))
+}
+
+/// The address a SoundCloud page is at, whichever spelling of its link was
+/// asked for, a short link included: SoundCloud answers with it. A private
+/// track asked for by its secret link keeps the token, which is how it is
+/// reached at all and which SoundCloud's own address for it may leave out.
+/// Any other answer keeps the link as it was asked.
+pub fn address_of(info: &Value, asked: &str) -> String {
+    let said = text(info, "webpage_url")
+        .and_then(|page| Url::parse(page).ok())
+        .and_then(|page| soundcloud_address(&page));
+    let secret = Url::parse(asked)
+        .ok()
+        .filter(is_soundcloud_secret_link)
+        .and_then(|page| soundcloud_address(&page));
+    match (said, secret) {
+        // Asked for by its secret link, for a track whose address as said
+        // carries no token: the link that was asked by is the way in.
+        (Some(said), Some(secret))
+            if !Url::parse(&said).is_ok_and(|page| is_soundcloud_secret_link(&page)) =>
+        {
+            secret
+        }
+        (Some(said), _) => said,
+        (None, _) => asked.to_string(),
+    }
+}
+
+/// Where the picture of a track is, for a form to show; `None` when yt-dlp
+/// names none. SoundCloud's is taken only when it is the track's artwork:
+/// for a track without any, yt-dlp names the uploader's avatar, which is no
+/// cover of an album.
+pub fn artwork_of(info: &Value) -> Option<String> {
+    let thumbnail = text(info, "thumbnail")?;
+    (!is_soundcloud(info) || is_soundcloud_artwork(thumbnail)).then(|| thumbnail.to_string())
+}
+
+/// Whether yt-dlp's answer for a SoundCloud track offers nothing but
+/// previews: the 30 seconds SoundCloud lets be heard of a track that needs
+/// Go+. A format that is one says so at the end of its id.
+fn only_previews(info: &Value) -> bool {
+    let Some(formats) = info.get("formats").and_then(Value::as_array) else {
+        return false;
+    };
+    !formats.is_empty()
+        && formats
+            .iter()
+            .all(|format| text(format, "format_id").is_some_and(|id| id.ends_with("_preview")))
+}
+
+/// What a form says of a SoundCloud track that offers nothing but a preview.
+pub const PREVIEW_TRACK: &str =
+    "SoundCloud offers only a 30-second preview of this track: hearing it whole needs SoundCloud Go+.";
+
+/// What a form says of a SoundCloud set whose tracks are all previews.
+pub const PREVIEW_SET: &str =
+    "SoundCloud offers only 30-second previews of this set: hearing its tracks whole needs SoundCloud Go+.";
+
+/// The most tracks of a SoundCloud set that are looked up one by one for a
+/// review. Each takes yt-dlp about half a second, and three requests of the
+/// six hundred or so SoundCloud takes in ten minutes.
+pub const SET_TRACKS_READ: usize = 50;
+
+/// What is said of a track of a set that yt-dlp could not say anything about.
+const UNREADABLE: &str =
+    "SoundCloud would not say what this track is: it may need Go+, be hidden, or be asked for too often.";
+
+/// Builds the probe answer for a single track.
 pub fn track_probe(info: &Value, url: &str) -> ProbeResult {
     let title = text(info, "title").unwrap_or_default().to_string();
     let track = track_from_info(info);
     ProbeResult::Track {
-        url: url.to_string(),
+        url: address_of(info, url),
         video_id: text(info, "id").unwrap_or_default().to_string(),
         cover: cover_hint(&title, &track.title),
         title,
         track: Box::new(track),
         duration_sec: number(info, "duration").map(|d| d.round().max(0.0) as u64),
-        thumbnail: text(info, "thumbnail").map(str::to_string),
+        thumbnail: artwork_of(info),
         channel: ["uploader", "channel", "creator"]
             .iter()
             .find_map(|key| text(info, key))
             .map(str::to_string),
         playlist: None,
+        set_beside: None,
+    }
+}
+
+/// Whether yt-dlp's answer for a SoundCloud track is one Ritsu can download:
+/// not a preview alone, which it never mistakes for the track.
+pub fn check_soundcloud_track(info: &Value) -> Result<()> {
+    if is_soundcloud(info) && only_previews(info) {
+        return Err(Error::probe_failed(PREVIEW_TRACK));
+    }
+    Ok(())
+}
+
+/// Builds what is known about a SoundCloud set from yt-dlp's listing of it,
+/// which has looked each track up, so that the review has every track's
+/// name, artist, length and genre. A track SoundCloud offers only a preview
+/// of is listed with that said, and left out of a download; so is one yt-dlp
+/// could not say anything about, which comes back as nothing at all. A set
+/// whose every track is one of those is refused as a whole.
+pub fn set_from_info(info: &Value, url: &str, max_entries: usize) -> Result<PlaylistInfo> {
+    let mut entries: Vec<PlaylistEntry> = info
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().map(set_entry).collect())
+        .unwrap_or_default();
+    let refused = entries
+        .iter()
+        .any(|entry| entry.unavailable_reason.as_deref() == Some(PREVIEW_TRACK));
+    if !entries.is_empty() && entries.iter().all(|entry| !entry.is_available()) {
+        return Err(Error::probe_failed(if refused {
+            PREVIEW_SET.to_string()
+        } else {
+            UNREADABLE.to_string()
+        }));
+    }
+    let count = number(info, "playlist_count")
+        .map(|c| c as u32)
+        .unwrap_or(entries.len() as u32);
+    entries.truncate(max_entries);
+    Ok(PlaylistInfo {
+        url: address_of(info, url),
+        title: text(info, "title").unwrap_or("Set").to_string(),
+        count,
+        truncated: count as usize > entries.len(),
+        entries,
+        album_type: album_type_of(info).map(str::to_string),
+    })
+}
+
+/// What SoundCloud calls a set: an album, an EP or a playlist. A form makes
+/// a set an album's worth of tags from the first two and not from the third,
+/// so a word that is none of them is left out, and the address decides.
+fn album_type_of(info: &Value) -> Option<&'static str> {
+    ["album", "ep", "playlist"]
+        .into_iter()
+        .find(|known| text(info, "album_type") == Some(known))
+}
+
+/// One track of a set as yt-dlp listed it, or the entry that says it could
+/// not be read.
+fn set_entry(entry: &Value) -> PlaylistEntry {
+    // Its own address on the site, which a listing that has looked the track
+    // up names; anything else, a stream or SoundCloud's API, is no page to
+    // come back to, and is not kept in its place.
+    let Some(url) = text(entry, "webpage_url")
+        .and_then(|page| Url::parse(page).ok())
+        .and_then(|page| soundcloud_address(&page))
+    else {
+        return unreadable();
+    };
+    let mut listed = PlaylistEntry {
+        url,
+        title: text(entry, "title").unwrap_or("Untitled").to_string(),
+        channel: ["uploader", "channel", "creator"]
+            .iter()
+            .find_map(|key| text(entry, key))
+            .map(str::to_string),
+        duration_sec: number(entry, "duration").map(|d| d.round().max(0.0) as u64),
+        track: track_from_info(entry),
+        cover: None,
+        thumbnail: artwork_of(entry),
+        unavailable_reason: only_previews(entry).then(|| PREVIEW_TRACK.to_string()),
+    };
+    // So that the tags can be checked before anything is downloaded.
+    listed.cover = cover_hint(&listed.title, &listed.track.title);
+    listed
+}
+
+fn unreadable() -> PlaylistEntry {
+    PlaylistEntry {
+        url: String::new(),
+        title: String::new(),
+        channel: None,
+        duration_sec: None,
+        track: TrackMeta::pending(),
+        cover: None,
+        thumbnail: None,
+        unavailable_reason: Some(UNREADABLE.to_string()),
     }
 }
 
@@ -351,6 +555,8 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
                         duration_sec: number(entry, "duration").map(|d| d.round().max(0.0) as u64),
                         track: TrackMeta::pending(),
                         cover: None,
+                        thumbnail: None,
+                        unavailable_reason: None,
                     };
                     // So that the tags can be checked before anything is downloaded.
                     listed.track = provisional(&listed);
@@ -372,6 +578,7 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
         count,
         truncated,
         entries: entries.into_iter().take(max_entries).collect(),
+        album_type: None,
     }
 }
 
@@ -1061,6 +1268,13 @@ mod tests {
     fn release_date_takes_four_digits() {
         let info = json!({ "release_date": "1987-11-26" });
         assert_eq!(year(&info), Some(1987));
+        // The year it was released rather than the year it was put online.
+        let info = json!({ "release_date": "1987-11-26", "upload_date": "20210315" });
+        assert_eq!(year(&info), Some(1987));
+        // The year SoundCloud says comes before either date.
+        let info =
+            json!({ "release_year": 1999, "release_date": "20030602", "upload_date": "20210315" });
+        assert_eq!(year(&info), Some(1999));
         let info = json!({});
         assert_eq!(year(&info), None);
     }
@@ -1117,6 +1331,453 @@ mod tests {
         assert_eq!(playlist.entries[0].duration_sec, Some(100));
     }
 
+    /// What yt-dlp said of a track on SoundCloud on 2026-12-23, as it says it
+    /// of any track that can be had without signing in: the fields Ritsu
+    /// reads, and nothing of the rest.
+    fn soundcloud_track() -> serde_json::Value {
+        json!({
+            "id": "293",
+            "extractor_key": "Soundcloud",
+            "webpage_url": "https://soundcloud.com/forss/flickermood",
+            "title": "Flickermood",
+            "track": "Flickermood",
+            "uploader": "Forss",
+            "artist": "Forss",
+            "artists": ["Forss"],
+            "genre": "Electronic",
+            "genres": ["Electronic"],
+            "release_year": 2003,
+            "release_timestamp": 1054512000,
+            "timestamp": 1190472346,
+            "upload_date": "20070922",
+            "release_date": "20030602",
+            "duration": 213.886,
+            "thumbnail": "https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg",
+            "formats": [
+                { "format_id": "hls_aac_96k", "ext": "m4a", "protocol": "m3u8_native", "abr": 96 },
+                { "format_id": "hls_aac_160k", "ext": "m4a", "protocol": "m3u8_native", "abr": 160 }
+            ]
+        })
+    }
+
+    /// A track as a set's listing names it once it has looked it up: at a
+    /// stream where the address is otherwise, and on the set, which is its
+    /// album.
+    fn on_the_set(mut track: serde_json::Value) -> serde_json::Value {
+        track["album"] = json!("Soulhack");
+        track["album_artist"] = json!("Forss");
+        track["url"] = json!(
+            "https://playback.media-streaming.soundcloud.cloud/aac_160k/playlist.m3u8?Policy=x"
+        );
+        track
+    }
+
+    /// Tracks of a set as yt-dlp lists them, with the place it keeps for one
+    /// it could not read.
+    fn soundcloud_set() -> serde_json::Value {
+        let mut ports = soundcloud_track();
+        ports["id"] = json!("290");
+        ports["webpage_url"] = json!("https://soundcloud.com/forss/city-ports");
+        ports["title"] = json!("City Ports");
+        ports["track"] = json!("City Ports");
+        ports["duration"] = json!(142.233);
+        json!({
+            "id": "18",
+            "extractor_key": "SoundcloudSet",
+            "webpage_url": "https://soundcloud.com/forss/sets/soulhack",
+            "title": "Soulhack",
+            "playlist_count": 3,
+            "album_type": "album",
+            "entries": [on_the_set(soundcloud_track()), null, on_the_set(ports)]
+        })
+    }
+
+    /// What SoundCloud gives of a track that needs Go+: 30 seconds, in names
+    /// that end so.
+    fn preview() -> serde_json::Value {
+        json!({
+            "id": "2248160819",
+            "webpage_url": "https://soundcloud.com/gorillaz/the-hardest-thing-feat-tony",
+            "title": "The Hardest Thing (feat. Tony Allen)",
+            "track": "The Hardest Thing (feat. Tony Allen)",
+            "uploader": "Gorillaz",
+            "artist": "Gorillaz",
+            "artists": ["Gorillaz"],
+            "album": "The Mountain",
+            "album_artist": "Gorillaz",
+            "duration": 30.0,
+            "formats": [
+                { "format_id": "hls_mp3_1_0_preview" },
+                { "format_id": "http_mp3_1_0_preview" }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_soundcloud_track_is_tagged_from_what_soundcloud_says_of_it() {
+        let info = soundcloud_track();
+        let probe = track_probe(
+            &info,
+            "https://m.soundcloud.com/forss/flickermood/?in=forss/sets/soulhack",
+        );
+        let ProbeResult::Track {
+            url,
+            video_id,
+            title,
+            duration_sec,
+            thumbnail,
+            channel,
+            track,
+            ..
+        } = probe
+        else {
+            panic!("expected a track");
+        };
+        // At its own address, whichever spelling was asked for.
+        assert_eq!(url, "https://soundcloud.com/forss/flickermood");
+        assert_eq!(video_id, "293");
+        assert_eq!(title, "Flickermood");
+        assert_eq!(duration_sec, Some(214));
+        assert_eq!(
+            thumbnail.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg")
+        );
+        assert_eq!(channel.as_deref(), Some("Forss"));
+        assert_eq!(track.title, "Flickermood");
+        // Whoever published it, else whoever uploaded it.
+        assert_eq!(track.artist, "Forss");
+        // The year its release came out, read from its date; and the genre
+        // SoundCloud files it under. A track says nothing of an album.
+        assert_eq!(track.year, Some(2003));
+        assert_eq!(track.genre, "Electronic");
+        assert_eq!(track.album, "");
+        assert_eq!(track.album_artist, "");
+
+        // A page named with the marks of a share on it is still spelled out.
+        assert_eq!(
+            address_of(
+                &json!({ "webpage_url": "https://m.soundcloud.com/forss/flickermood/?utm_source=clipboard" }),
+                "https://soundcloud.com/forss/flickermood"
+            ),
+            "https://soundcloud.com/forss/flickermood"
+        );
+
+        // Anywhere else the link is kept as it was asked for.
+        assert_eq!(
+            address_of(
+                &json!({ "webpage_url": "https://www.youtube.com/watch?v=abc" }),
+                "https://youtu.be/abc"
+            ),
+            "https://youtu.be/abc"
+        );
+
+        // A track asked about through a short link is at the address
+        // SoundCloud answered with, not at the short one.
+        let said = |page: &str| json!({ "webpage_url": page });
+        assert_eq!(
+            address_of(
+                &said("https://soundcloud.com/forss/flickermood"),
+                "https://on.soundcloud.com/qdzBWHKcafdYwHWW7"
+            ),
+            "https://soundcloud.com/forss/flickermood"
+        );
+
+        // A private track asked for by its secret link keeps the token when
+        // SoundCloud's own address for it carries none, without which the
+        // track could not be reached again; when it carries one, that
+        // address is the one kept.
+        assert_eq!(
+            address_of(
+                &said("https://soundcloud.com/forss/flickermood"),
+                "https://m.soundcloud.com/forss/flickermood/s-VnXgH/"
+            ),
+            "https://soundcloud.com/forss/flickermood/s-VnXgH"
+        );
+        assert_eq!(
+            address_of(
+                &said("https://soundcloud.com/forss/flickermood/s-NEW"),
+                "https://soundcloud.com/forss/flickermood/s-OLD?utm_source=clipboard"
+            ),
+            "https://soundcloud.com/forss/flickermood/s-NEW"
+        );
+    }
+
+    #[test]
+    fn a_soundcloud_track_without_a_release_date_takes_its_upload_year() {
+        let mut info = soundcloud_track();
+        for said in ["release_year", "release_timestamp", "release_date"] {
+            info.as_object_mut().unwrap().remove(said);
+        }
+        info["upload_date"] = json!("20261201");
+        info["timestamp"] = json!(1764547200);
+        assert_eq!(track_from_info(&info).year, Some(2026));
+    }
+
+    #[test]
+    fn a_track_name_that_repeats_the_title_leaves_the_title_to_be_read() {
+        // SoundCloud's "track" is its title over again, so a title that names
+        // the artist is read as artist and song.
+        let mut info = soundcloud_track();
+        info["title"] = json!("Forss - Flickermood");
+        info["track"] = json!("Forss - Flickermood");
+        for said in ["artist", "artists"] {
+            info.as_object_mut().unwrap().remove(said);
+        }
+        let track = track_from_info(&info);
+        assert_eq!(track.artist, "Forss");
+        assert_eq!(track.title, "Flickermood");
+
+        // A name of the track's own, as YouTube Music gives, still wins.
+        info["track"] = json!("Flickermood");
+        assert_eq!(track_from_info(&info).title, "Flickermood");
+        info["title"] = json!("Flickermood (Official Video)");
+        assert_eq!(track_from_info(&info).title, "Flickermood");
+    }
+
+    #[test]
+    fn the_artists_yt_dlp_lists_are_each_an_artist() {
+        let artists = |artists: serde_json::Value| {
+            let mut info = json!({ "title": "Song", "uploader": "Uploader" });
+            info["artists"] = artists;
+            track_from_info(&info).artist
+        };
+        assert_eq!(artists(json!(["A", "B"])), "A; B");
+        // What a publisher writes in one line stays one name: a comma by
+        // itself separates nothing.
+        assert_eq!(
+            artists(json!(["Taylor Swift, LP Giobbi"])),
+            "Taylor Swift, LP Giobbi"
+        );
+        // Without the list, the comma yt-dlp swaps for a full-width one
+        // inside a name is the name's own.
+        let info =
+            json!({ "title": "Song", "uploader": "Uploader", "artist": "Earth， Wind & Fire" });
+        assert_eq!(track_from_info(&info).artist, "Earth, Wind & Fire");
+        // Nobody named: whoever uploaded it.
+        let info = json!({ "title": "Song", "uploader": "Forss" });
+        assert_eq!(track_from_info(&info).artist, "Forss");
+        // A list with nothing in it names nobody either.
+        assert_eq!(artists(json!([])), "Uploader");
+    }
+
+    #[test]
+    fn a_soundcloud_picture_is_taken_only_when_it_is_artwork() {
+        let mut info = soundcloud_track();
+        // yt-dlp names the uploader's avatar when a track has no artwork.
+        info["thumbnail"] = json!("https://i1.sndcdn.com/avatars-000067273316-smsiqx-original.jpg");
+        let ProbeResult::Track { thumbnail, .. } =
+            track_probe(&info, "https://soundcloud.com/forss/flickermood")
+        else {
+            panic!("expected a track");
+        };
+        assert_eq!(thumbnail, None);
+
+        // An answer that says where the page is, and not which extractor read
+        // it, is known for SoundCloud's by that address.
+        let mut at = soundcloud_track();
+        at.as_object_mut().unwrap().remove("extractor_key");
+        at["thumbnail"] = json!("https://i1.sndcdn.com/avatars-000067273316-smsiqx-original.jpg");
+        let ProbeResult::Track { thumbnail, .. } =
+            track_probe(&at, "https://soundcloud.com/forss/flickermood")
+        else {
+            panic!("expected a track");
+        };
+        assert_eq!(thumbnail, None);
+
+        // The other way round: said by the extractor that read it, with no page named.
+        let mut by_name = soundcloud_track();
+        by_name.as_object_mut().unwrap().remove("webpage_url");
+        by_name["thumbnail"] =
+            json!("https://i1.sndcdn.com/avatars-000067273316-smsiqx-original.jpg");
+        let ProbeResult::Track { thumbnail, .. } =
+            track_probe(&by_name, "https://soundcloud.com/forss/flickermood")
+        else {
+            panic!("expected a track");
+        };
+        assert_eq!(thumbnail, None);
+
+        // Anywhere else the picture is shown as yt-dlp names it.
+        let video = json!({
+            "title": "Song",
+            "uploader": "Uploader",
+            "thumbnail": "https://i.ytimg.com/vi/abc/maxresdefault.jpg"
+        });
+        let ProbeResult::Track { thumbnail, .. } = track_probe(&video, "https://youtu.be/abc")
+        else {
+            panic!("expected a track");
+        };
+        assert_eq!(
+            thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/abc/maxresdefault.jpg")
+        );
+    }
+
+    #[test]
+    fn a_soundcloud_track_that_offers_only_a_preview_is_refused() {
+        let mut info = soundcloud_track();
+        info["formats"] = preview()["formats"].clone();
+        let error = check_soundcloud_track(&info).unwrap_err();
+        assert_eq!(error.message, PREVIEW_TRACK);
+
+        // A preview beside the whole of it is no obstacle.
+        info["formats"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "format_id": "hls_aac_160k" }));
+        assert!(check_soundcloud_track(&info).is_ok());
+
+        // Only SoundCloud's formats are read for it, and an answer that names
+        // none, or an empty list, says nothing of previews.
+        assert!(
+            check_soundcloud_track(&json!({ "extractor_key": "Soundcloud", "formats": [] }))
+                .is_ok()
+        );
+        assert!(check_soundcloud_track(&json!({
+            "extractor_key": "Youtube",
+            "formats": [{ "format_id": "http_mp3_1_0_preview" }]
+        }))
+        .is_ok());
+        assert!(check_soundcloud_track(&json!({ "extractor_key": "Soundcloud" })).is_ok());
+    }
+
+    #[test]
+    fn a_soundcloud_set_is_read_track_by_track() {
+        let set = set_from_info(
+            &soundcloud_set(),
+            "https://m.soundcloud.com/forss/sets/soulhack/",
+            500,
+        )
+        .unwrap();
+        assert_eq!(set.url, "https://soundcloud.com/forss/sets/soulhack");
+        assert_eq!(set.title, "Soulhack");
+        assert_eq!(set.count, 3);
+        assert!(!set.truncated);
+        assert_eq!(set.entries.len(), 3);
+        // What SoundCloud calls the set, for a form to treat it as an album;
+        // a word Ritsu does not know is left out, and the address decides.
+        assert_eq!(set.album_type.as_deref(), Some("album"));
+        for (said, known) in [
+            ("ep", Some("ep")),
+            ("playlist", Some("playlist")),
+            ("compilation", None),
+            ("", None),
+        ] {
+            let mut other = soundcloud_set();
+            other["album_type"] = json!(said);
+            let other =
+                set_from_info(&other, "https://soundcloud.com/forss/sets/soulhack", 500).unwrap();
+            assert_eq!(other.album_type.as_deref(), known, "{said}");
+        }
+        let flickermood = &set.entries[0];
+        // At its own address, and not at the stream the listing names.
+        assert_eq!(flickermood.url, "https://soundcloud.com/forss/flickermood");
+        assert_eq!(flickermood.title, "Flickermood");
+        assert_eq!(flickermood.channel.as_deref(), Some("Forss"));
+        assert_eq!(flickermood.duration_sec, Some(214));
+        assert_eq!(flickermood.track.title, "Flickermood");
+        assert_eq!(flickermood.track.artist, "Forss");
+        // On the set, which is the album, and by whoever uploaded it.
+        assert_eq!(flickermood.track.album, "Soulhack");
+        assert_eq!(flickermood.track.album_artist, "Forss");
+        assert_eq!(flickermood.track.year, Some(2003));
+        assert_eq!(flickermood.track.genre, "Electronic");
+        assert_eq!(
+            flickermood.thumbnail.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg")
+        );
+        assert!(flickermood.is_available());
+        // A track yt-dlp could not read keeps its place, and says so.
+        let unsaid = &set.entries[1];
+        assert!(!unsaid.is_available());
+        assert_eq!(unsaid.unavailable_reason.as_deref(), Some(UNREADABLE));
+        assert!(unsaid.url.is_empty());
+        assert_eq!(set.entries[2].title, "City Ports");
+
+        // A listing that says nothing of where a track's page is, as one
+        // that names SoundCloud's API or a stream in its place, has nothing
+        // to come back to: the track keeps its place and says it cannot be
+        // had, whatever else the listing says of it.
+        let mut bare = soundcloud_set();
+        bare["entries"][1] = json!({ "id": "293", "title": "Flickermood" });
+        bare["entries"][2] = json!({
+            "id": "290",
+            "url": "https://api.soundcloud.com/tracks/290?secret_token=s-VnXgH",
+            "title": "City Ports"
+        });
+        let listed =
+            set_from_info(&bare, "https://soundcloud.com/forss/sets/soulhack", 500).unwrap();
+        assert!(listed.entries[0].is_available());
+        for unsaid in &listed.entries[1..] {
+            assert!(!unsaid.is_available());
+            assert_eq!(unsaid.unavailable_reason.as_deref(), Some(UNREADABLE));
+            assert!(unsaid.url.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_preview_among_a_set_s_tracks_is_marked_and_the_rest_kept() {
+        let mut listed = soundcloud_set();
+        listed["entries"][1] = preview();
+        let set =
+            set_from_info(&listed, "https://soundcloud.com/forss/sets/soulhack", 500).unwrap();
+        assert_eq!(set.entries.len(), 3);
+        assert!(set.entries[0].is_available());
+        assert_eq!(
+            set.entries[1].unavailable_reason.as_deref(),
+            Some(PREVIEW_TRACK)
+        );
+        assert!(!set.entries[1].is_available());
+        assert!(set.entries[2].is_available());
+    }
+
+    #[test]
+    fn a_set_whose_tracks_can_none_of_them_be_had_is_refused() {
+        let url = "https://soundcloud.com/gorillaz/sets/the-mountain-442495695";
+        let mut listed = soundcloud_set();
+        listed["entries"] = json!([preview(), preview()]);
+        let error = set_from_info(&listed, url, 500).unwrap_err();
+        assert_eq!(error.message, PREVIEW_SET);
+
+        listed["entries"] = json!([null, null]);
+        let error = set_from_info(&listed, url, 500).unwrap_err();
+        assert_eq!(error.message, UNREADABLE);
+
+        // Of those, a preview is the more helpful thing to say.
+        listed["entries"] = json!([preview(), null]);
+        assert_eq!(
+            set_from_info(&listed, url, 500).unwrap_err().message,
+            PREVIEW_SET
+        );
+
+        // A set with nothing in it is not one that could not be read.
+        listed["entries"] = json!([]);
+        assert!(set_from_info(&listed, url, 500).is_ok());
+    }
+
+    #[test]
+    fn a_set_beyond_what_is_read_says_how_many_tracks_it_has() {
+        let url = "https://soundcloud.com/forss/sets/soulhack";
+        let mut listed = soundcloud_set();
+        listed["playlist_count"] = json!(73);
+        let set = set_from_info(&listed, url, 500).unwrap();
+        assert_eq!(set.count, 73);
+        assert!(set.truncated);
+
+        // Read only in part, the rest are still counted.
+        let part = set_from_info(&soundcloud_set(), url, 2).unwrap();
+        assert_eq!(part.entries.len(), 2);
+        assert_eq!(part.count, 3);
+        assert!(part.truncated);
+
+        // A listing that says nothing of how many tracks the set has is taken
+        // to have the ones it lists.
+        let mut unsaid = soundcloud_set();
+        unsaid.as_object_mut().unwrap().remove("playlist_count");
+        let whole = set_from_info(&unsaid, url, 500).unwrap();
+        assert_eq!(whole.count, 3);
+        assert!(!whole.truncated);
+    }
+
     fn listed(title: &str, channel: Option<&str>) -> PlaylistEntry {
         PlaylistEntry {
             url: "https://youtu.be/x".into(),
@@ -1125,6 +1786,8 @@ mod tests {
             duration_sec: None,
             track: TrackMeta::pending(),
             cover: None,
+            thumbnail: None,
+            unavailable_reason: None,
         }
     }
 

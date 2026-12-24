@@ -17,6 +17,7 @@ import {
 } from '@fluentui/react-components';
 import {
   ArrowDownload20Regular,
+  Info16Regular,
   MusicNote220Regular,
   ReOrderDotsVertical20Regular,
 } from '@fluentui/react-icons';
@@ -29,10 +30,14 @@ import {
   formatDuration,
   hasArtists,
   incompleteTrack,
+  offeredEntries,
   isAlbumPlaylist,
+  SET_BESIDE,
+  setWord,
   normalizeEntry,
   playlistChoice,
   playlistSummary,
+  trackWord,
   withBatch,
   type BatchTags,
   type CoverMark,
@@ -58,7 +63,7 @@ import { isTrackMetaValid, TrackForm } from '../components/TrackForm';
 import type { LibraryTree } from '../lib/types';
 
 const useStyles = makeStyles({
-  video: { display: 'flex', gap: '12px', alignItems: 'center', minWidth: '0' },
+  track: { display: 'flex', gap: '12px', alignItems: 'center', minWidth: '0' },
   thumb: {
     width: '96px',
     height: '54px',
@@ -67,12 +72,13 @@ const useStyles = makeStyles({
     borderRadius: '4px',
     backgroundColor: 'var(--card)',
   },
-  // The album cover a lookup found, square where the video's thumbnail is wide,
-  // with the way back to the thumbnail under it.
-  albumCover: { height: '96px' },
+  // The square pictures: SoundCloud's artwork, and the album cover a lookup
+  // found, where a video's thumbnail is wide. With the way back to the
+  // track's own picture under the latter.
+  artwork: { height: '96px' },
   albumCoverColumn: { display: 'flex', flexDirection: 'column', flexShrink: 0, alignItems: 'flex-start', gap: '2px' },
   videoTitle: { fontWeight: 600, overflowWrap: 'anywhere' },
-  // A playlist the video's link named, offered beside the video.
+  // A playlist the track's link named, offered beside the track.
   playlist: {
     display: 'flex',
     gap: '12px',
@@ -110,13 +116,29 @@ const useStyles = makeStyles({
   // The file the track becomes, under its inputs, and whether the library has it.
   file: { display: 'flex', gridColumn: '3 / -1', columnGap: '8px', minWidth: '0', alignItems: 'baseline' },
   fileName: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  // A track the listing said cannot be had: named, with the app's reason under it, and nothing to type.
+  unavailable: { gridColumn: '3 / -1', display: 'flex', flexDirection: 'column', minWidth: '0' },
   held: { flexShrink: 0, color: tokens.colorStatusWarningForeground1 },
 });
 
+/** The picture that stands for a track: a video's wide thumbnail, or the square artwork of a SoundCloud track. */
+function Picture({ src, url }: { src: string | null; url: string }) {
+  const styles = useStyles();
+  const artwork = trackWord(url) === 'track';
+  const className = artwork ? mergeClasses(styles.thumb, styles.artwork) : styles.thumb;
+  // A video's thumbnail is decoration beside its title; a track's artwork is the only picture of it.
+  return src ? <img src={src} alt={artwork ? 'Track artwork' : ''} className={className} /> : <div className={className} />;
+}
+
 interface AddDialogProps {
-  /** The video or playlist to offer; `null` closes the dialog. */
+  /** The track or playlist to offer; `null` closes the dialog. */
   result: ProbeResult | null;
   onClose: () => void;
+  /**
+   * Asks the app for the SoundCloud set a track's link named; the dialog then
+   * opens on the set's review, as on any link looked up from the paste box.
+   */
+  onOpenSet: (address: string) => Promise<void>;
 }
 
 /** What the review shows before its suggestions have been worked out. */
@@ -133,12 +155,13 @@ const libraryNote = (message: string | null) =>
   message ? { validationState: 'warning' as const, validationMessage: message } : {};
 
 /**
- * Asks for the tags of a looked-up video, or lets a playlist's tracks be
- * checked before they are downloaded. A link to a video inside an album
- * opens on the album, which is what such a link shares; the one video stays
- * a click away.
+ * Asks for the tags of a looked-up track, or lets a playlist's tracks be
+ * checked before they are downloaded. A YouTube link to a track inside an
+ * album opens on the album, which is what such a link shares; the one track
+ * stays a click away. A SoundCloud track opened from a set opens on the
+ * track, with the set a click away: a set is listed only when asked for.
  */
-export function AddDialog({ result, onClose }: AddDialogProps) {
+export function AddDialog({ result, onClose, onOpenSet }: AddDialogProps) {
   const playlist =
     result?.kind === 'playlist' ? result : result?.kind === 'track' ? (result.playlist ?? null) : null;
   const video = result?.kind === 'track' ? result : null;
@@ -149,11 +172,11 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
   const [tracks, setTracks] = useState<PlaylistEntry[]>([]);
   const [batch, setBatch] = useState<BatchTags>(FALLBACK_BATCH);
   const [meta, setMeta] = useState<TrackMeta | null>(null);
-  // What the video is said to be a cover of: what the app worked out from
+  // What the track is said to be a cover of: what the app worked out from
   // the titles, until it is changed.
   const [cover, setCover] = useState<CoverMark>(NOT_A_COVER);
   // The album cover a lookup found, kept the same way: the form shows it in
-  // place of the video's thumbnail, and the download names it for the file.
+  // place of the track's own picture, and the download names it for the file.
   const [albumCover, setAlbumCover] = useState<AlbumCover | null>(null);
   // What the library holds, for the review to say when a name is already there.
   const [library, setLibrary] = useState<LibraryTree | null>(null);
@@ -231,6 +254,7 @@ export function AddDialog({ result, onClose }: AddDialogProps) {
             setBusy={setBusy}
             onClose={onClose}
             onReview={() => setReviewing(true)}
+            onOpenSet={onOpenSet}
           />
         ) : null}
       </DialogSurface>
@@ -244,7 +268,7 @@ interface FormProps {
   onClose: () => void;
 }
 
-/** The tags of one video to check before downloading. */
+/** The tags of one track to check before downloading. */
 function VideoForm({
   video,
   meta,
@@ -258,20 +282,23 @@ function VideoForm({
   setBusy,
   onClose,
   onReview,
+  onOpenSet,
 }: FormProps & {
   video: TrackProbe;
   /** The tags, kept by the dialog so the round trip keeps what was typed. */
   meta: TrackMeta;
   setMeta: Dispatch<SetStateAction<TrackMeta | null>>;
-  /** What the video is said to be a cover of, kept the same way. */
+  /** What the track is said to be a cover of, kept the same way. */
   cover: CoverMark;
   setCover: Dispatch<SetStateAction<CoverMark>>;
-  /** The album cover a lookup found, kept the same way; null while the video's thumbnail is shown. */
+  /** The album cover a lookup found, kept the same way; null while the track's own picture is shown. */
   albumCover: AlbumCover | null;
   setAlbumCover: Dispatch<SetStateAction<AlbumCover | null>>;
-  /** The playlist the link named besides the video, when it named one. */
+  /** The playlist the link named besides the track, when it named one. */
   playlist: PlaylistInfo | null;
   onReview: () => void;
+  /** Asks the app for the SoundCloud set the link named, which opens the dialog on its review. */
+  onOpenSet: (address: string) => Promise<void>;
 }) {
   const styles = useStyles();
   const common = useCommonStyles();
@@ -279,6 +306,20 @@ function VideoForm({
 
   const target = renderLayout(settings.layoutTemplate, meta);
   const choice = playlistChoice(playlist);
+  const word = trackWord(video.url);
+  const set = video.setBeside;
+
+  const openSet = async () => {
+    if (!set) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await onOpenSet(set);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const submit = async () => {
     setBusy(true);
@@ -306,28 +347,26 @@ function VideoForm({
     <DialogBody>
       <DialogTitle>Download MP3</DialogTitle>
       <DialogContent className={common.column}>
-        <div className={styles.video}>
+        <div className={styles.track}>
           {albumCover ? (
             <div className={styles.albumCoverColumn}>
               <img
                 src={albumCover.preview}
                 alt="Album cover"
-                className={mergeClasses(styles.thumb, styles.albumCover)}
+                className={mergeClasses(styles.thumb, styles.artwork)}
               />
               <Button
                 appearance="subtle"
                 size="small"
-                title="Show the video’s thumbnail again, and put that into the file"
+                title={`Show the ${word}’s ${word === 'track' ? 'artwork' : 'thumbnail'} again, and put that into the file`}
                 disabled={busy}
                 onClick={() => setAlbumCover(null)}
               >
-                Video thumbnail
+                {word === 'track' ? 'Track artwork' : 'Video thumbnail'}
               </Button>
             </div>
-          ) : video.thumbnail ? (
-            <img src={video.thumbnail} alt="" className={styles.thumb} />
           ) : (
-            <div className={styles.thumb} />
+            <Picture src={video.thumbnail} url={video.url} />
           )}
           <div className={common.grow}>
             <div className={styles.videoTitle}>{video.title}</div>
@@ -337,7 +376,7 @@ function VideoForm({
           </div>
         </div>
         {playlist && (
-          // The link named a playlist besides the video: both can be had.
+          // The link named a playlist besides the track: both can be had.
           <div className={styles.playlist}>
             <MusicNote220Regular />
             <div className={common.grow}>
@@ -354,6 +393,25 @@ function VideoForm({
               onClick={onReview}
             >
               {choice?.whole}
+            </Button>
+          </div>
+        )}
+        {set && (
+          // The link named a SoundCloud set besides the track. The set is not
+          // read with the track, which would cost three requests of SoundCloud
+          // for each of its tracks; it is listed when asked for.
+          <div className={styles.playlist}>
+            <MusicNote220Regular />
+            <div className={common.grow}>
+              <div>
+                From the set <span className={styles.videoTitle}>{setWord(set)}</span>
+              </div>
+              <div className={common.muted}>
+                The set this track was opened from. Its tracks are listed to check before anything is downloaded.
+              </div>
+            </div>
+            <Button appearance="secondary" icon={<ArrowDownload20Regular />} disabled={busy} onClick={() => void openSet()}>
+              {SET_BESIDE}
             </Button>
           </div>
         )}
@@ -419,7 +477,7 @@ function PlaylistReview({
   activeUrls: Set<string>;
   /** What the library holds, once it has been scanned. */
   library: LibraryTree | null;
-  /** Offered when the link named a video besides the playlist. */
+  /** Offered when the link named a track besides the playlist. */
   onJustThisVideo: (() => void) | null;
 }) {
   const styles = useStyles();
@@ -430,16 +488,20 @@ function PlaylistReview({
   const [over, setOver] = useState<number | null>(null);
 
   const final = useMemo(() => withBatch(tracks, batch), [tracks, batch]);
+  // The tracks that will be downloaded; the others are listed with the reason.
+  const offered = useMemo(() => offeredEntries(final), [final]);
   // What the library holds under the names as they stand.
   const found = useMemo(
-    () => findInLibrary(library, batch.albumArtist, batch.album, final.map((entry) => entry.track.title)),
-    [library, batch.albumArtist, batch.album, final],
+    () => findInLibrary(library, batch.albumArtist, batch.album, offered.map((entry) => entry.track.title)),
+    [library, batch.albumArtist, batch.album, offered],
   );
-  const notes = libraryNotes(found, tracks.length);
+  // What the library holds is said of the tracks that will be downloaded.
+  const notes = libraryNotes(found, offered.length);
   const incomplete = incompleteTrack(tracks);
   // The file each track becomes, by the folder layout.
   const fileOf = (index: number) =>
     renderLayout(settings.layoutTemplate, final[index]!.track).split('/').pop() ?? '';
+  const soundcloud = trackWord(playlist.url) === 'track';
 
   const text = (field: 'album' | 'albumArtist' | 'genre') =>
     (_event: ChangeEvent<HTMLInputElement>, data: { value: string }) =>
@@ -461,7 +523,7 @@ function PlaylistReview({
   const submit = async () => {
     setBusy(true);
     try {
-      const jobs = await api.enqueuePlaylist(playlist.title, final);
+      const jobs = await api.enqueuePlaylist(playlist.title, offered);
       notify(`Added ${jobs.length} tracks from "${playlist.title}"`, 'success');
       onClose();
     } catch (error) {
@@ -480,8 +542,9 @@ function PlaylistReview({
           <div className={common.muted}>{playlistSummary(playlist)}</div>
         </div>
         <div className={common.muted}>
-          The tags are worked out from each video's title, and the tracks are downloaded with what
-          you see here. Change what is wrong, and drag a track by its handle to put them in order.
+          The tags are worked out from {soundcloud ? 'what SoundCloud says of each track' : "each video's title"}, and
+          the tracks are downloaded with what you see here. Change what is wrong, and drag a track by its handle to
+          put them in order.
         </div>
         <div className={styles.batch}>
           <Field size="small" label="Album" {...libraryNote(notes.album)}>
@@ -519,6 +582,24 @@ function PlaylistReview({
         <div className={styles.tracks}>
           {tracks.map((entry, index) => {
             const track = final[index]!.track;
+            if (entry.unavailableReason) {
+              // Said with the app's reason and nothing to type: it is left out of the download.
+              return (
+                <div key={`${entry.url}#${index}`} className={styles.row}>
+                  <span />
+                  <span className={common.muted} title={entry.unavailableReason}>
+                    <Info16Regular />
+                  </span>
+                  <div className={styles.unavailable}>
+                    {/* A track SoundCloud would not name is known by its place in the list. */}
+                    <span className={mergeClasses(common.muted, styles.fileName)} title={entry.title}>
+                      {entry.title || `Track ${index + 1}`}
+                    </span>
+                    <span className={common.muted}>{entry.unavailableReason}</span>
+                  </div>
+                </div>
+              );
+            }
             return (
               <div
                 key={`${entry.url}#${index}`}
@@ -558,9 +639,7 @@ function PlaylistReview({
                 >
                   <ReOrderDotsVertical20Regular />
                 </span>
-                <span className={mergeClasses(common.muted, styles.number)}>
-                  {batch.numbered ? index + 1 : ''}
-                </span>
+                <span className={mergeClasses(common.muted, styles.number)}>{track.trackNumber ?? ''}</span>
                 <Field
                   size="small"
                   validationState={track.title.trim() ? 'none' : 'error'}
@@ -611,10 +690,11 @@ function PlaylistReview({
         <Button
           appearance="primary"
           icon={busy ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
-          disabled={incomplete !== null}
+          // Nothing can be asked for while a track that can be had lacks a title or an artist, nor when none can be.
+          disabled={offered.length === 0 || incomplete !== null}
           onClick={() => void submit()}
         >
-          Download all {tracks.length}
+          Download all {offered.length}
         </Button>
       </DialogActions>
     </DialogBody>

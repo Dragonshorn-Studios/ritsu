@@ -16,7 +16,9 @@ import {
   downloadsOf,
   editOf,
   formItems,
+  historyOf,
   justVideo,
+  menuItems,
   openPage,
   reviewItems,
   reviewOf,
@@ -121,6 +123,17 @@ describe('downloadsOf', () => {
     const running = job({ id: 4, url: 'https://youtu.be/dQw4w9WgXcQ', status: 'queued', progress: 0 });
     expect(downloadsOf(entries, [job({}), running]).get(entries[0]!.url)?.id).toBe(4);
   });
+
+  it('knows a SoundCloud track by the one spelling of its address, whatever else its link says', () => {
+    const entries = [
+      { url: 'https://soundcloud.com/forss/flickermood?in=forss/sets/soulhack', title: 'A', channel: null, durationSec: null, track: untagged },
+      { url: 'https://soundcloud.com/forss/journey-man', title: 'B', channel: null, durationSec: null, track: untagged },
+    ];
+    const saved = job({ id: 5, url: 'https://m.soundcloud.com/forss/flickermood/?utm_source=clipboard', videoId: '293' });
+    expect([...downloadsOf(entries, [saved]).keys()]).toEqual([entries[0]!.url]);
+    // Its number is no id to go by: another track of the same uploader is not it.
+    expect([...downloadsOf(entries, [job({ id: 6, url: 'https://soundcloud.com/forss/some-other-track', videoId: '293' })]).keys()]).toEqual([]);
+  });
 });
 
 describe('videoOf', () => {
@@ -215,6 +228,53 @@ const playlist: PlaylistProbe = {
   ],
 };
 
+/** A SoundCloud track as the app describes one: named by its own address, with its artwork for a picture. */
+const flickermood: TrackProbe = {
+  kind: 'track',
+  url: 'https://soundcloud.com/forss/flickermood',
+  videoId: '293',
+  title: 'Flickermood',
+  track: { title: 'Flickermood', artist: 'Forss', album: 'Soulhack', albumArtist: 'Forss', trackNumber: 1, year: 2003, genre: 'Electronic' },
+  durationSec: 260,
+  thumbnail: 'https://i1.sndcdn.com/artworks-0000-original.jpg',
+  channel: 'Forss',
+};
+/** What Share copies: a short link, which only SoundCloud can spell out. */
+const short = 'https://on.soundcloud.com/qdzBWHKcafdYwHWW7';
+const previewReason =
+  'SoundCloud offers only a 30-second preview of this track: hearing it whole needs SoundCloud Go+.';
+const unreadableReason =
+  'SoundCloud would not say what this track is: it may need Go+, be hidden, or be asked for too often.';
+/** A set as the app lists one: two tracks that can be had, one it offers only a preview of, one it would not speak of. */
+const soulhack: PlaylistProbe = {
+  kind: 'playlist',
+  url: 'https://soundcloud.com/forss/sets/soulhack',
+  title: 'Soulhack',
+  count: 4,
+  truncated: false,
+  albumType: 'album',
+  entries: [
+    { url: flickermood.url, title: 'Flickermood', channel: 'Forss', durationSec: 260, track: flickermood.track, thumbnail: flickermood.thumbnail },
+    {
+      url: 'https://soundcloud.com/forss/second',
+      title: 'Second',
+      channel: 'Forss',
+      durationSec: 200,
+      track: { ...flickermood.track, title: 'Second', trackNumber: 2 },
+      thumbnail: null,
+    },
+    {
+      url: 'https://soundcloud.com/forss/third',
+      title: 'Third',
+      channel: 'Forss',
+      durationSec: 30,
+      track: { ...flickermood.track, title: 'Third', trackNumber: 3 },
+      unavailableReason: previewReason,
+    },
+    { url: '', title: '', channel: null, durationSec: null, track: untagged, unavailableReason: unreadableReason },
+  ],
+};
+
 /** What the popup may ask, with answers set by the test and a record of what it was asked. */
 function fake(answers: { kept?: ProbeResult | null; history?: Job[]; probe?: ProbeResult }) {
   const asked: string[] = [];
@@ -298,6 +358,54 @@ describe('openPage', () => {
   it('leaves a failed lookup to the caller to show', async () => {
     await expect(show(watch, fake({}).source)).rejects.toThrow('looked up afresh');
   });
+
+  it('asks again by a short link’s own address once the app has said which track it is', async () => {
+    // The app could not have known which track the short link named, so what
+    // it has for that address was never asked for.
+    const { source, asked } = fake({ probe: flickermood });
+    expect(await show(short, source)).toEqual([{ step: 'looking' }, { step: 'form', probe: flickermood }]);
+    expect(asked).toEqual([`kept ${short}`, `history ${short}`, `probe ${short}`, `history ${flickermood.url}`]);
+
+    const saved = job({ id: 5, url: flickermood.url, videoId: '293' });
+    expect(await show(short, fake({ probe: flickermood, history: [saved] }).source)).toEqual([
+      { step: 'looking' },
+      { step: 'settled', view: { kind: 'saved', job: saved } },
+    ]);
+  });
+
+  it('asks nothing more for a track whose link already says which track it is', async () => {
+    const link = `${flickermood.url}?in=forss/sets/soulhack&utm_source=clipboard`;
+    // Not even for the set the link names beside the track: reading one costs
+    // three requests of SoundCloud for each of the set's tracks, so it is read
+    // when asked for, by the address the answer names.
+    const { source, asked } = fake({ probe: { ...flickermood, playlist: null, setBeside: soulhack.url } });
+    const steps = await show(link, source);
+    expect(asked).toEqual([`kept ${link}`, `history ${link}`, `probe ${link}`]);
+    // On the track, as a form: the set is only named beside it.
+    expect(steps.at(-1)).toMatchObject({
+      step: 'form',
+      probe: { url: flickermood.url, setBeside: soulhack.url },
+    });
+    // Asked for by that address, the set is read as any set is.
+    const set = fake({ probe: soulhack });
+    await show(soulhack.url, set.source);
+    expect(set.asked).toEqual([`kept ${soulhack.url}`, `history ${soulhack.url}`, `probe ${soulhack.url}`, `history ${flickermood.url}, https://soundcloud.com/forss/second`]);
+  });
+
+  it('asks about the tracks of a set that can be had, and about no other', async () => {
+    const { source, asked } = fake({ probe: soulhack });
+    expect(await show(soulhack.url, source)).toEqual([{ step: 'looking' }, { step: 'playlist', probe: soulhack, known: [] }]);
+    expect(asked).toEqual([
+      `kept ${soulhack.url}`,
+      `history ${soulhack.url}`,
+      `probe ${soulhack.url}`,
+      `history ${flickermood.url}, https://soundcloud.com/forss/second`,
+    ]);
+    // A listing in which nothing can be had is no question at all.
+    const none = fake({});
+    expect(await historyOf(none.source, { ...soulhack, entries: soulhack.entries.filter((entry) => entry.unavailableReason) })).toEqual([]);
+    expect(none.asked).toEqual([]);
+  });
 });
 
 describe('after', () => {
@@ -331,7 +439,7 @@ describe('after', () => {
     const saved = job({});
     expect(after({ step: 'looking' }, { kind: 'paste' })).toEqual({
       kind: 'loading',
-      message: 'Looking up the video…',
+      message: 'Looking up the link…',
     });
     expect(after({ step: 'settled', view: { kind: 'saved', job: saved } }, { kind: 'paste' })).toEqual({
       kind: 'saved',
@@ -427,6 +535,11 @@ describe('justVideo and reviewItems', () => {
     expect(justVideo(reviewOf(album, []))).toBeNull();
   });
 
+  it('opens a form for the one track a set link named, which goes back to the set', () => {
+    const review = reviewOf(soulhack, [], { ...flickermood, playlist: soulhack });
+    expect(justVideo(review)).toMatchObject({ kind: 'form', probe: { url: flickermood.url }, back: review });
+  });
+
   it('sends exactly what was reviewed', () => {
     const review = reviewOf(album, []);
     review.batch.album = 'Virtual Paradise';
@@ -449,6 +562,52 @@ describe('justVideo and reviewItems', () => {
         title: 'Here We Go',
         durationSec: null,
       },
+    ]);
+  });
+
+  it('leaves out the tracks that cannot be had, numbering the rest from one and sending the artwork the listing knew', () => {
+    const items = reviewItems(reviewOf(soulhack, []));
+    expect(items.map((item) => item.url)).toEqual([flickermood.url, 'https://soundcloud.com/forss/second']);
+    // The set is an album: its title is every track's album, and the set's uploader its artist.
+    expect(items.map((item) => item.track)).toEqual([
+      flickermood.track,
+      { ...flickermood.track, title: 'Second', trackNumber: 2 },
+    ]);
+    expect(items[0]?.thumbnail).toBe(flickermood.thumbnail);
+    // Nothing is said about a picture where the listing knew none.
+    expect(items[1] && 'thumbnail' in items[1]).toBe(false);
+  });
+});
+
+describe('menuItems', () => {
+  it('sends a track as it is, as one without tags, and asks nothing', async () => {
+    const { source, asked } = fake({});
+    for (const link of [
+      flickermood.url,
+      `${flickermood.url}?in=forss/sets/soulhack`,
+      'https://on.soundcloud.com/qdzBWHKcafdYwHWW7',
+      'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=OLAK5uy_abc',
+      'https://youtu.be/dQw4w9WgXcQ',
+    ]) {
+      expect(await menuItems(source, link), link).toEqual([{ url: link, track: null }]);
+    }
+    expect(asked).toEqual([]);
+  });
+
+  it('sends a set as its tracks that can be had, tagged as a review would suggest them', async () => {
+    // A list is never sent as one link: one job is one track.
+    const { source, asked } = fake({ probe: soulhack });
+    expect(await menuItems(source, soulhack.url)).toEqual(reviewItems(reviewOf(soulhack, [])));
+    expect(asked).toEqual([`probe ${soulhack.url}`]);
+    const youtubeList = 'https://www.youtube.com/playlist?list=PLrAXtm';
+    expect(await menuItems(source, youtubeList)).toEqual(reviewItems(reviewOf(soulhack, [])));
+    expect(asked.at(-1)).toBe(`probe ${youtubeList}`);
+  });
+
+  it('sends the track a link to a list turned out to lead to, at its own address', async () => {
+    const { source } = fake({ probe: { ...flickermood, playlist: null } });
+    expect(await menuItems(source, 'https://soundcloud.com/discover/sets/charts-top:all-music:de')).toEqual([
+      { url: flickermood.url, track: null },
     ]);
   });
 });

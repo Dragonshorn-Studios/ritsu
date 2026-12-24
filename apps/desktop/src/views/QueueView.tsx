@@ -274,8 +274,8 @@ export function QueueView() {
             className={styles.lookup}
             size="large"
             contentBefore={looking ? <Spinner size="tiny" /> : <Search20Regular />}
-            placeholder="Paste a YouTube link…"
-            aria-label="YouTube link"
+            placeholder="Paste a YouTube or SoundCloud link…"
+            aria-label="Link"
             value={url}
             onChange={(_, data) => setUrl(data.value)}
             onPaste={onPaste}
@@ -311,7 +311,7 @@ export function QueueView() {
           <div className={common.empty}>
             <MusicNote220Regular fontSize="48px" />
             <Body1>
-              Paste a YouTube link above. Ritsu downloads it as MP3 and files it under the artist.
+              Paste a YouTube or SoundCloud link above. Ritsu downloads it as MP3 and files it under the artist.
             </Body1>
             <Button appearance="secondary" onClick={() => setView('library')}>
               Browse the library
@@ -329,7 +329,7 @@ export function QueueView() {
         )}
       </div>
 
-      <AddDialog result={adding} onClose={() => setAdding(null)} />
+      <AddDialog result={adding} onClose={() => setAdding(null)} onOpenSet={lookUp} />
       <RemoveDialog job={removing} onClose={() => setRemoving(null)} />
     </div>
   );

@@ -1,59 +1,102 @@
 /**
  * Small text formatters shared by the desktop app and the extension.
  */
-import type { Job, JobStatus, PlaylistInfo } from './index';
+import type { Job, JobStatus, PlaylistEntry, PlaylistInfo } from './index';
+import { siteOf } from './sites';
 
 /** `true` while a job is queued or being worked on. */
 export function isActive(status: JobStatus): boolean {
   return status === 'queued' || status === 'probing' || status === 'downloading' || status === 'tagging';
 }
 
+/** `true` when a playlist's entry can be downloaded. */
+export function isAvailable(entry: PlaylistEntry): boolean {
+  return !entry.unavailableReason;
+}
+
 /**
- * `true` for the playlists YouTube files as albums. A link to a video with
- * such a list is how an album is shared, so there the whole is the main
- * choice and the one video the other way round; for any other list, such as
- * the "up next" mix YouTube adds to links by itself, the video stays the
- * main choice.
+ * `true` for the playlists that are albums, which the whole is downloaded as.
+ * SoundCloud says of each of its sets what it is. A YouTube playlist says it
+ * through its id: the ones filed under `OLAK5uy_` are albums, and a link to
+ * a video with such a list is how an album is shared, so there the whole is
+ * the main choice and the one video the other way round; for any other list,
+ * such as the "up next" mix YouTube adds to links by itself, the video stays
+ * the main choice.
  */
 export function isAlbumPlaylist(playlist: PlaylistInfo | null | undefined): boolean {
+  // What SoundCloud calls the set, where it says; for anything else, the
+  // address.
+  if (playlist?.albumType != null) {
+    return playlist.albumType === 'album' || playlist.albumType === 'ep';
+  }
   return /[?&]list=OLAK5uy_/.test(playlist?.url ?? '');
 }
 
 /**
- * How many videos a playlist has, and which of them are on offer. A long
- * one is cut at what the app reads, and only those get downloaded.
+ * The text of the button that asks for the SoundCloud set a track was opened
+ * from. The set is listed for review before anything is downloaded, which is
+ * why the button says so with an ellipsis.
  */
-export function playlistSummary(playlist: PlaylistInfo): string {
-  const count = playlist.truncated
-    ? `${playlist.count} videos; only the first ${playlist.entries.length} are on offer`
-    : `${playlist.count} videos`;
-  return `${count}, ready to check before anything is downloaded.`;
+export const SET_BESIDE = 'Download the whole set…';
+
+/** The entries of a playlist that can be downloaded. */
+export function availableEntries(playlist: PlaylistInfo): PlaylistEntry[] {
+  return playlist.entries.filter(isAvailable);
 }
 
-/** How a video offers the playlist its link named beside it. */
+/** What one thing to download is called by its address: a video on YouTube, a track on SoundCloud. */
+export function trackWord(link: string): 'video' | 'track' {
+  return siteOf(link) === 'soundcloud' ? 'track' : 'video';
+}
+
+/** What a playlist holds: videos on YouTube, tracks on SoundCloud. */
+function playlistWord(playlist: PlaylistInfo): 'videos' | 'tracks' {
+  return siteOf(playlist.url) === 'soundcloud' ? 'tracks' : 'videos';
+}
+
+/**
+ * How many tracks a playlist has, and which of them are on offer. A long one
+ * is cut at what the app reads, and only those get downloaded; and the ones
+ * that cannot be had are counted apart.
+ */
+export function playlistSummary(playlist: PlaylistInfo): string {
+  const word = playlistWord(playlist);
+  const count = playlist.truncated
+    ? `${playlist.count} ${word}; only the first ${playlist.entries.length} are on offer`
+    : `${playlist.count} ${word}`;
+  const withheld = playlist.entries.length - availableEntries(playlist).length;
+  const apart =
+    withheld === 0 ? '' : `, ${withheld === 1 ? '1' : withheld} of which cannot be downloaded`;
+  return `${count}${apart}, ready to check before anything is downloaded.`;
+}
+
+/** How a track offers the playlist its link named beside it. */
 export type PlaylistChoice = {
   album: boolean;
   /** The text of the button that downloads the whole playlist. */
   whole: string;
-  /** The text of the button that downloads the video alone. */
+  /** The text of the button that downloads the track alone. */
   video: string;
   /** Which of the two is the main button. */
   primary: 'playlist' | 'video';
 };
 
 /**
- * The choice a link to a video inside a playlist gives: the video, or the
- * whole playlist. For an album, which is what such a link usually shares,
- * the whole is the main button and the one video the other way round. For
- * any other list, such as the "up next" mix YouTube adds to links by
- * itself, the video stays the main button. Nothing for a video alone.
+ * The choice a link to a track inside a playlist gives: the track, or the
+ * whole playlist. Only a YouTube link gives one, since it names its playlist
+ * beside a video and the playlist is read with it; a SoundCloud set beside a
+ * track is only named, by `setBeside`, and looked at when asked for. For an
+ * album, which is what such a link usually shares, the whole is the main
+ * button and the one track the other way round. For any other list, such as
+ * the "up next" mix YouTube adds to links by itself, the track stays the main
+ * button. Nothing for a track alone.
  */
 export function playlistChoice(playlist: PlaylistInfo | null | undefined): PlaylistChoice | null {
   if (!playlist) {
     return null;
   }
   const album = isAlbumPlaylist(playlist);
-  const count = playlist.entries.length;
+  const count = availableEntries(playlist).length;
   return {
     album,
     whole: album ? `Download album (${count})` : `Download playlist (${count})`,
@@ -115,7 +158,7 @@ export function describeJob(job: Job): string {
     case 'queued':
       return 'Waiting in the queue';
     case 'probing':
-      return 'Looking up the video';
+      return `Looking up the ${trackWord(job.url)}`;
     case 'downloading':
       // yt-dlp takes a few seconds to get going; a bar stuck at zero looks
       // like nothing is happening.

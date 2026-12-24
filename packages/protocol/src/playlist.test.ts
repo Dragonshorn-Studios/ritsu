@@ -53,26 +53,6 @@ describe('suggestedAlbumArtist', () => {
   });
 });
 
-describe('batchFor', () => {
-  it('takes the title of an album playlist as the album', () => {
-    const batch = batchFor(
-      playlist('https://www.youtube.com/playlist?list=OLAK5uy_abc', 'Virtual Paradise', [entry('A', 'Alohaii')]),
-    );
-    expect(batch).toEqual({
-      album: 'Virtual Paradise',
-      albumArtist: 'Alohaii',
-      year: null,
-      genre: '',
-      numbered: true,
-    });
-  });
-
-  it('names no album for any other playlist', () => {
-    const batch = batchFor(playlist('https://www.youtube.com/playlist?list=RDabc', 'Mix', [entry('A', 'Alohaii')]));
-    expect(batch.album).toBe('');
-  });
-});
-
 describe('withBatch', () => {
   it('gives every track what the batch shares, numbered in the order shown', () => {
     const entries = [entry('First', 'A', 'First Artist'), entry('Second', 'B', 'Second Artist')];
@@ -96,6 +76,43 @@ describe('withBatch', () => {
     expect(only.track.trackNumber).toBeNull();
     expect(only.track.albumArtist).toBe('A');
   });
+
+  it('leaves each track what it says of a field the batch leaves empty', () => {
+    // A SoundCloud set's tracks each come with their album, its artist, the
+    // year and the genre; a batch that names none of these takes theirs.
+    const own = (title: string, year: number, genre: string): PlaylistEntry => ({
+      ...entry(title, 'Forss'),
+      track: { title, artist: 'Forss', album: 'Soulhack', albumArtist: 'Forss', trackNumber: null, year, genre },
+    });
+    const tracks = withBatch([own('City Ports', 2003, 'Electronic'), own('Later', 2024, 'House')], {
+      album: '',
+      albumArtist: '',
+      year: null,
+      genre: '',
+      numbered: false,
+    }).map((item) => item.track);
+    expect(tracks).toEqual([
+      { title: 'City Ports', artist: 'Forss', album: 'Soulhack', albumArtist: 'Forss', trackNumber: null, year: 2003, genre: 'Electronic' },
+      { title: 'Later', artist: 'Forss', album: 'Soulhack', albumArtist: 'Forss', trackNumber: null, year: 2024, genre: 'House' },
+    ]);
+    // What the batch does name is had by every track over its own.
+    const over = withBatch([own('City Ports', 2003, 'Electronic')], { album: 'Other', albumArtist: 'Someone', year: 1999, genre: 'Jazz', numbered: true });
+    expect(over[0]?.track).toEqual({ title: 'City Ports', artist: 'Forss', album: 'Other', albumArtist: 'Someone', trackNumber: 1, year: 1999, genre: 'Jazz' });
+  });
+
+  it('numbers only the tracks that can be had, wherever in the list they stand', () => {
+    const withheld = (title: string): PlaylistEntry => ({ ...entry(title, 'A'), unavailableReason: 'SoundCloud offers only a 30-second preview of this track' });
+    const tracks = withBatch([entry('First', 'A'), withheld('Second'), entry('Third', 'B')], {
+      album: '',
+      albumArtist: '',
+      year: null,
+      genre: '',
+      numbered: true,
+    });
+    expect(tracks.map((item) => item.track.trackNumber)).toEqual([1, null, 2]);
+    // The rows stay one for each entry, in the order of the list.
+    expect(tracks.map((item) => item.title)).toEqual(['First', 'Second', 'Third']);
+  });
 });
 
 describe('incompleteTrack', () => {
@@ -111,6 +128,57 @@ describe('incompleteTrack', () => {
     expect(incompleteTrack([both])).toBeNull();
     const separators = entry('Third', 'C', ' ; ');
     expect(incompleteTrack([both, separators])).toBe(separators);
+  });
+
+  it('asks nothing of a track that cannot be had', () => {
+    // It says nothing of itself, and is left out of the download.
+    const withheld = { ...entry('Second', 'B', ''), unavailableReason: 'SoundCloud would not say what this track is' };
+    expect(incompleteTrack([entry('First', 'A'), withheld])).toBeNull();
+  });
+});
+
+describe('batchFor', () => {
+  it('takes the title of an album playlist as the album', () => {
+    const batch = batchFor(
+      playlist('https://www.youtube.com/playlist?list=OLAK5uy_abc', 'Virtual Paradise', [entry('A', 'Alohaii')]),
+    );
+    expect(batch).toEqual({
+      album: 'Virtual Paradise',
+      albumArtist: 'Alohaii',
+      year: null,
+      genre: '',
+      numbered: true,
+    });
+  });
+
+  it('names no album for any other playlist', () => {
+    const batch = batchFor(playlist('https://www.youtube.com/playlist?list=RDabc', 'Mix', [entry('A', 'Alohaii')]));
+    expect(batch.album).toBe('');
+  });
+
+  it('takes a SoundCloud set for the album SoundCloud says it is, by whoever uploaded its tracks', () => {
+    const set: PlaylistInfo = {
+      url: 'https://soundcloud.com/forss/sets/soulhack',
+      title: 'Soulhack',
+      count: 2,
+      truncated: false,
+      albumType: 'album',
+      entries: [entry('City Ports', 'Forss'), entry('Flickermood', 'Forss')],
+    };
+    expect(batchFor(set)).toEqual({ album: 'Soulhack', albumArtist: 'Forss', year: null, genre: '', numbered: true });
+    // A playlist someone threw together is no album, though the same tracks are in it.
+    expect(batchFor({ ...set, albumType: 'playlist' }).album).toBe('');
+    // The artist is read from the tracks that can be had: as many again that
+    // SoundCloud would not speak of, and so name no uploader, leave the album its artist.
+    const unsaid: PlaylistEntry = {
+      url: '',
+      title: '',
+      channel: null,
+      durationSec: null,
+      track: null,
+      unavailableReason: 'SoundCloud would not say what this track is',
+    };
+    expect(batchFor({ ...set, count: 4, entries: [...set.entries, unsaid, unsaid] }).albumArtist).toBe('Forss');
   });
 });
 

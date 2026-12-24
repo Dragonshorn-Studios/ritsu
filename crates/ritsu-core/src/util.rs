@@ -89,19 +89,48 @@ pub const YOUTUBE_HOSTS: &[&str] = &[
     "www.youtu.be",
 ];
 
+pub const SOUNDCLOUD_HOSTS: &[&str] = &[
+    "soundcloud.com",
+    "www.soundcloud.com",
+    "m.soundcloud.com",
+    "on.soundcloud.com",
+];
+
 pub fn is_youtube_host(host: &str) -> bool {
     YOUTUBE_HOSTS.contains(&host.to_ascii_lowercase().trim_end_matches('.'))
+}
+
+/// The sites Ritsu knows its way around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Site {
+    YouTube,
+    SoundCloud,
+}
+
+/// The site a link leads to, from its host; `None` for any other.
+pub fn site_of(url: &Url) -> Option<Site> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if is_youtube_host(host) {
+        Some(Site::YouTube)
+    } else if SOUNDCLOUD_HOSTS.contains(&host) {
+        Some(Site::SoundCloud)
+    } else {
+        None
+    }
 }
 
 /// What kind of page a URL points at, decided from the URL alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlKind {
-    /// A single video.
+    /// A single track: a YouTube video, or a SoundCloud track. A SoundCloud
+    /// short link passes for one until it has been looked up.
     Track,
-    /// A playlist page (`/playlist?list=...`).
+    /// A playlist page (`/playlist?list=...`), or a SoundCloud set
+    /// (`/<user>/sets/<title>`), which is where SoundCloud keeps its albums.
     Playlist,
-    /// Anything else: another site yt-dlp may or may not support, or a YouTube
-    /// page that is not a video.
+    /// Anything else: another site yt-dlp may or may not support, or a page of
+    /// YouTube's or SoundCloud's that is neither of the above.
     Other,
 }
 
@@ -109,10 +138,15 @@ pub fn classify_url(url: &Url) -> UrlKind {
     let Some(host) = url.host_str() else {
         return UrlKind::Other;
     };
-    if !is_youtube_host(host) {
-        return UrlKind::Other;
-    }
     let path = url.path().trim_end_matches('/');
+    match site_of(url) {
+        Some(Site::YouTube) => classify_youtube(url, host, path),
+        Some(Site::SoundCloud) => classify_soundcloud(host, path),
+        None => UrlKind::Other,
+    }
+}
+
+fn classify_youtube(url: &Url, host: &str, path: &str) -> UrlKind {
     if host.eq_ignore_ascii_case("youtu.be") || host.eq_ignore_ascii_case("www.youtu.be") {
         return if path.is_empty() {
             UrlKind::Other
@@ -132,11 +166,66 @@ pub fn classify_url(url: &Url) -> UrlKind {
     UrlKind::Other
 }
 
+/// The pages of a SoundCloud user that are lists: what comes after their name
+/// in the address is the list, not a track of theirs.
+const SOUNDCLOUD_LISTS: &[&str] = &[
+    "tracks",
+    "albums",
+    "sets",
+    "reposts",
+    "likes",
+    "spotlight",
+    "comments",
+];
+
+/// The pages of one SoundCloud track that are about it without being it.
+const SOUNDCLOUD_TRACK_PAGES: &[&str] = &["albums", "sets", "recommended"];
+
+/// What a link to SoundCloud's own site points at. A short link can lead to a
+/// track or to a set, and only SoundCloud knows which, so it passes for a
+/// track until it has been looked up. A radio station is neither.
+fn classify_soundcloud(host: &str, path: &str) -> UrlKind {
+    if host.eq_ignore_ascii_case("on.soundcloud.com") {
+        return if path.is_empty() {
+            UrlKind::Other
+        } else {
+            UrlKind::Track
+        };
+    }
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    // After a user's name, a list of theirs is no track of theirs.
+    let is_track = |user: &str, title: &str| {
+        is_slug(user) && is_slug(title) && !SOUNDCLOUD_LISTS.contains(&title)
+    };
+    match parts.as_slice() {
+        // "<user>/sets/<title>", under a user or under SoundCloud's charts.
+        [_, "sets", _, ..] => UrlKind::Playlist,
+        // "<user>/<track>".
+        [user, title] if is_track(user, title) => UrlKind::Track,
+        // "<user>/<track>/<token>" for a private track; a page about the
+        // track is no token of it.
+        [user, title, token]
+            if is_track(user, title) && !SOUNDCLOUD_TRACK_PAGES.contains(token) =>
+        {
+            UrlKind::Track
+        }
+        _ => UrlKind::Other,
+    }
+}
+
+/// What SoundCloud puts in an address: letters, digits, `_` and `-`.
+fn is_slug(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// Accepts only http(s) URLs of a sane length and returns the trimmed string.
 pub fn validate_http_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Error::invalid_url("Enter a video link."));
+        return Err(Error::invalid_url("Enter a YouTube or SoundCloud link."));
     }
     if trimmed.len() > 4000 {
         return Err(Error::invalid_url("That link is too long."));
@@ -196,24 +285,88 @@ pub fn lies_inside(path: &Path, folder: &Path) -> bool {
         })
 }
 
-/// The one address of a video, whichever spelling of its link was pasted, so
-/// that the same video is known from each of them; the link itself when the
-/// video has no id.
+/// The sites Ritsu takes links from, by name, as the app says of itself to
+/// the extension; an app that predates a site says nothing of it.
+pub const SITES: &[&str] = &["youtube", "soundcloud"];
+
+/// The one address of a track, whichever spelling of its link was pasted, so
+/// that the same track is known from each of them. A YouTube video has one
+/// from its id alone. A SoundCloud track's number means nothing outside
+/// SoundCloud, so its address is kept as it was given: in the one spelling
+/// [`soundcloud_address`] gives where it can, or as SoundCloud itself spelled
+/// it when a lookup was made.
 pub fn video_address(video_id: &str, url: &str) -> String {
-    if video_id.is_empty() {
+    let youtube = Url::parse(url).is_ok_and(|parsed| site_of(&parsed) == Some(Site::YouTube));
+    if video_id.is_empty() || !youtube {
         return url.to_string();
     }
     format!("https://www.youtube.com/watch?v={video_id}")
 }
 
-/// The playlist a link to a video names besides the video, at the address
-/// YouTube keeps for playlists. YouTube puts a `list` on most links to videos
-/// opened from a playlist, an album or an "up next" mix, so such a link is
-/// both: the video, and a way into the playlist.
+/// The one spelling of a SoundCloud address: without `www.` or `m.`, and
+/// without what follows the address, as the `?in=<set>` SoundCloud adds to a
+/// track opened from a set and the `utm_` marks of a share. A private track
+/// keeps its token, which is part of the path. A short link cannot be spelled
+/// out without asking SoundCloud, so it has none here: `None` for it, and for
+/// any other address.
+pub fn soundcloud_address(url: &Url) -> Option<String> {
+    if url.host_str()?.eq_ignore_ascii_case("on.soundcloud.com")
+        || site_of(url) != Some(Site::SoundCloud)
+    {
+        return None;
+    }
+    Some(format!(
+        "https://soundcloud.com{}",
+        url.path().trim_end_matches('/')
+    ))
+}
+
+/// Whether an address is where SoundCloud keeps a track's own artwork, rather
+/// than the uploader's avatar or a picture from anywhere else.
+pub fn is_soundcloud_artwork(address: &str) -> bool {
+    let Ok(url) = Url::parse(address) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    (host.eq_ignore_ascii_case("sndcdn.com") || host.to_ascii_lowercase().ends_with(".sndcdn.com"))
+        && url.path().starts_with("/artworks-")
+}
+
+/// Whether a link reaches a SoundCloud track by the secret token at the end
+/// of its address, which is how a private track is reached at all.
+pub fn is_soundcloud_secret_link(url: &Url) -> bool {
+    if soundcloud_address(url).is_none() || classify_url(url) != UrlKind::Track {
+        return false;
+    }
+    url.path()
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .count()
+        == 3
+}
+
+/// Whether an address leads to SoundCloud, as far as it says.
+pub fn is_soundcloud_link(address: &str) -> bool {
+    Url::parse(address).is_ok_and(|parsed| site_of(&parsed) == Some(Site::SoundCloud))
+}
+
+/// The playlist a link to a track names besides the track, at the address the
+/// site keeps for playlists. YouTube puts a `list` on most links to videos
+/// opened from a playlist, an album or an "up next" mix, and SoundCloud an
+/// `in=<user>/sets/<title>` on tracks opened from a set, so such a link is
+/// both: the track, and a way into the playlist.
 pub fn playlist_in_link(url: &Url) -> Option<String> {
     if classify_url(url) != UrlKind::Track {
         return None;
     }
+    match site_of(url)? {
+        Site::YouTube => playlist_beside_youtube(url),
+        Site::SoundCloud => set_beside_soundcloud(url),
+    }
+}
+
+fn playlist_beside_youtube(url: &Url) -> Option<String> {
     let is_list_id = |value: &str| {
         !value.is_empty()
             && value
@@ -225,6 +378,15 @@ pub fn playlist_in_link(url: &Url) -> Option<String> {
         .find(|(key, value)| key == "list" && is_list_id(value))
         .map(|(_, value)| value.into_owned())?;
     Some(format!("https://www.youtube.com/playlist?list={id}"))
+}
+
+fn set_beside_soundcloud(url: &Url) -> Option<String> {
+    let named = url
+        .query_pairs()
+        .find(|(key, _)| key == "in")
+        .map(|(_, value)| value.into_owned())?;
+    let (user, title) = named.split_once("/sets/")?;
+    (is_slug(user) && is_slug(title)).then(|| format!("https://soundcloud.com/{user}/sets/{title}"))
 }
 
 #[cfg(test)]
@@ -304,6 +466,10 @@ mod tests {
             Some("abc123")
         );
         assert_eq!(id("https://www.youtube.com/playlist?list=XYZ"), None);
+        // A SoundCloud track's number is no id of YouTube's, wherever it is said.
+        assert_eq!(id("https://soundcloud.com/watch?v=abc123"), None);
+        assert_eq!(id("https://soundcloud.com/forss/shorts/abc123"), None);
+        assert_eq!(id("https://soundcloud.com/forss/flickermood"), None);
     }
 
     #[test]
@@ -328,6 +494,193 @@ mod tests {
         ] {
             assert_eq!(list(none), None, "{none}");
         }
+    }
+
+    #[test]
+    fn a_soundcloud_track_names_the_set_it_was_opened_from() {
+        let set = |s: &str| playlist_in_link(&Url::parse(s).unwrap());
+        assert_eq!(
+            set("https://soundcloud.com/forss/city-ports?in=forss%2Fsets%2Fsoulhack").as_deref(),
+            Some("https://soundcloud.com/forss/sets/soulhack")
+        );
+        assert_eq!(
+            set("https://m.soundcloud.com/forss/city-ports/?in=forss/sets/soulhack&utm_source=clipboard").as_deref(),
+            Some("https://soundcloud.com/forss/sets/soulhack")
+        );
+        // A track on its own, one opened from a list that is no set, a set
+        // itself, and a short link, which says nothing until it is followed.
+        for none in [
+            "https://soundcloud.com/forss/city-ports",
+            "https://soundcloud.com/forss/city-ports?in=forss%2Flikes",
+            "https://soundcloud.com/forss/city-ports?in=forss%2Fsets%2F",
+            "https://soundcloud.com/forss/city-ports?in=",
+            "https://soundcloud.com/forss/sets/soulhack",
+            "https://on.soundcloud.com/qdzBWHKcafdYwHWW7",
+        ] {
+            assert_eq!(set(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_private_track_is_known_by_the_secret_token_at_the_end_of_its_address() {
+        let secret = |s: &str| is_soundcloud_secret_link(&Url::parse(s).unwrap());
+        for yes in [
+            "https://soundcloud.com/forss/flickermood/s-VnXgH",
+            "https://m.soundcloud.com/forss/flickermood/s-VnXgH/",
+            "https://soundcloud.com/forss/flickermood/s-VnXgH?in=forss/sets/soulhack",
+        ] {
+            assert!(secret(yes), "{yes}");
+        }
+        // A track alone, a page about one, a set, another site, and a short
+        // link, whose token is the whole address.
+        for no in [
+            "https://soundcloud.com/forss/flickermood",
+            "https://soundcloud.com/forss/city-ports/albums",
+            "https://soundcloud.com/forss/sets/soulhack/s-VnXgH",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://on.soundcloud.com/qdzBWHKcafdYwHWW7",
+        ] {
+            assert!(!secret(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_soundcloud_track_has_one_address_whatever_spelling_was_pasted() {
+        let one = |s: &str| soundcloud_address(&Url::parse(s).unwrap());
+        for spelling in [
+            "https://soundcloud.com/forss/city-ports",
+            "https://www.soundcloud.com/forss/city-ports",
+            "https://m.soundcloud.com/forss/city-ports/",
+            "https://soundcloud.com/forss/city-ports/?in=forss/sets/soulhack&utm_source=clipboard#t=0:30",
+        ] {
+            assert_eq!(
+                one(spelling).as_deref(),
+                Some("https://soundcloud.com/forss/city-ports"),
+                "{spelling}"
+            );
+        }
+        // A private track keeps its token, and a set is spelled out the same.
+        assert_eq!(
+            one("https://m.soundcloud.com/forss/flickermood/s-VnXgH").as_deref(),
+            Some("https://soundcloud.com/forss/flickermood/s-VnXgH")
+        );
+        assert_eq!(
+            one("https://www.soundcloud.com/forss/sets/soulhack").as_deref(),
+            Some("https://soundcloud.com/forss/sets/soulhack")
+        );
+        // A short link and another site have none.
+        assert_eq!(one("https://on.soundcloud.com/qdzBWHKcafdYwHWW7"), None);
+        assert_eq!(one("https://youtu.be/abc123"), None);
+    }
+
+    #[test]
+    fn a_youtube_address_is_never_made_for_a_track_that_is_not_one() {
+        // A SoundCloud track's number is not a YouTube id.
+        assert_eq!(
+            video_address("293", "https://soundcloud.com/forss/city-ports"),
+            "https://soundcloud.com/forss/city-ports"
+        );
+        assert_eq!(
+            video_address("293", "https://on.soundcloud.com/qdzBWHKcafdYwHWW7"),
+            "https://on.soundcloud.com/qdzBWHKcafdYwHWW7"
+        );
+        assert_eq!(
+            video_address("", "https://example.com/a"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            video_address("abc123", "https://youtu.be/abc123?t=3"),
+            "https://www.youtube.com/watch?v=abc123"
+        );
+    }
+
+    #[test]
+    fn a_soundcloud_picture_is_known_for_artwork() {
+        assert!(is_soundcloud_artwork(
+            "https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg"
+        ));
+        // The uploader's avatar, which yt-dlp names when a track has no artwork.
+        assert!(!is_soundcloud_artwork(
+            "https://i1.sndcdn.com/avatars-000067273316-smsiqx-original.jpg"
+        ));
+        // The same word from another site, and nothing of the kind.
+        assert!(!is_soundcloud_artwork(
+            "https://sndcdn.com.example.org/artworks-1-original.jpg"
+        ));
+        assert!(!is_soundcloud_artwork(
+            "https://i.ytimg.com/vi/abc/maxresdefault.jpg"
+        ));
+        assert!(!is_soundcloud_artwork("not an address"));
+    }
+
+    #[test]
+    fn classifies_soundcloud_links() {
+        let kind = |s: &str| classify_url(&Url::parse(s).unwrap());
+        for track in [
+            "https://soundcloud.com/forss/flickermood",
+            "https://www.soundcloud.com/forss/flickermood",
+            "https://m.soundcloud.com/forss/flickermood",
+            "https://soundcloud.com/forss/city-ports?in=forss/sets/soulhack",
+            // A private track, by its secret link.
+            "https://soundcloud.com/forss/flickermood/s-VnXgH",
+            // A short link leads to a track or to a set; only a lookup tells.
+            "https://on.soundcloud.com/qdzBWHKcafdYwHWW7",
+        ] {
+            assert_eq!(kind(track), UrlKind::Track, "{track}");
+        }
+        for set in [
+            "https://soundcloud.com/forss/sets/soulhack",
+            "https://m.soundcloud.com/forss/sets/soulhack/",
+            "https://soundcloud.com/forss/sets/soulhack/s-VnXgH",
+            "https://soundcloud.com/discover/sets/charts-top:all-music:de",
+        ] {
+            assert_eq!(kind(set), UrlKind::Playlist, "{set}");
+        }
+        // A profile and its lists, a track's own pages, a station, the site's
+        // own pages, a short link with nothing after it, and another site.
+        for other in [
+            "https://soundcloud.com/",
+            "https://soundcloud.com/forss",
+            "https://soundcloud.com/forss/tracks",
+            "https://soundcloud.com/forss/albums",
+            "https://soundcloud.com/forss/sets",
+            "https://soundcloud.com/forss/reposts",
+            "https://soundcloud.com/forss/likes",
+            "https://soundcloud.com/forss/spotlight",
+            "https://soundcloud.com/forss/comments",
+            "https://soundcloud.com/forss/city-ports/sets",
+            "https://soundcloud.com/forss/city-ports/albums",
+            "https://soundcloud.com/forss/city-ports/recommended",
+            "https://soundcloud.com/forss/tracks/city-ports",
+            "https://soundcloud.com/stations/track/forss/city-ports",
+            "https://soundcloud.com/stream",
+            "https://soundcloud.com/search?q=forss",
+            // Nothing SoundCloud puts in an address.
+            "https://soundcloud.com/f%C3%B6rss/city-ports",
+            "https://soundcloud.com/forss/city%20ports",
+            "https://on.soundcloud.com/",
+            "https://soundcloud.com.example.org/forss/flickermood",
+            "https://notsoundcloud.com/forss/flickermood",
+        ] {
+            assert_eq!(kind(other), UrlKind::Other, "{other}");
+        }
+    }
+
+    #[test]
+    fn knows_the_site_from_the_host() {
+        let site = |s: &str| site_of(&Url::parse(s).unwrap());
+        assert_eq!(site("https://youtu.be/abc123"), Some(Site::YouTube));
+        assert_eq!(site("https://music.youtube.com/"), Some(Site::YouTube));
+        assert_eq!(
+            site("https://on.soundcloud.com/qdzBWHKcafdYwHWW7"),
+            Some(Site::SoundCloud)
+        );
+        assert_eq!(
+            site("https://www.soundcloud.com/forss"),
+            Some(Site::SoundCloud)
+        );
+        assert_eq!(site("https://example.com/"), None);
+        assert_eq!(site("https://notsoundcloud.com/forss"), None);
     }
 
     #[test]

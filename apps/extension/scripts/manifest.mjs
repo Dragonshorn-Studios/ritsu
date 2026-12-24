@@ -77,8 +77,10 @@ export function buildManifest({ target, version, description, publicKey, firefox
     // session storage so that opening the popup again is instant.
     permissions: ['nativeMessaging', 'contextMenus', 'storage'],
     // Enough to read the address of the tab the popup opens on, and of the
-    // links the context menu is offered for.
-    host_permissions: ['*://*.youtube.com/*', '*://youtu.be/*'],
+    // links the context menu is offered for: on YouTube and on SoundCloud.
+    // The extension makes no request of its own to either; it only reads the
+    // address, and the app does the asking.
+    host_permissions: ['*://*.youtube.com/*', '*://youtu.be/*', '*://*.soundcloud.com/*'],
   };
 
   switch (target) {

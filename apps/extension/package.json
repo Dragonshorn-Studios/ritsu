@@ -3,7 +3,7 @@
   "private": true,
   "license": "MIT",
   "version": "0.1.8",
-  "description": "Ritsu browser extension: sends YouTube pages to the Ritsu desktop app",
+  "description": "Ritsu browser extension: sends YouTube and SoundCloud tracks to the Ritsu desktop app",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",

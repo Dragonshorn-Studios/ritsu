@@ -218,7 +218,10 @@ impl Db {
         Ok(stored)
     }
 
-    /// Writes back every mutable field of a job.
+    /// Writes back every mutable field of a job. Its address is one: a
+    /// worker that finds a job's link leads to the track by another way, as a
+    /// SoundCloud short link does, keeps the track's own address from then
+    /// on, and a download tried again after it must stay known by it.
     pub fn update(&self, job: &Job) -> Result<()> {
         let conn = self.conn.lock().expect("db lock");
         conn.execute(
@@ -226,7 +229,8 @@ impl Db {
              album_artist = ?7, track_number = ?8, year = ?9, genre = ?10, status = ?11, \
              progress = ?12, speed_bps = ?13, eta_sec = ?14, error = ?15, file_path = ?16, \
              finished_at = ?17, updated_at = ?18, probe_pending = ?19, cover_mark = ?20, \
-             moved_to = ?21, cover_url = ?22 WHERE id = ?1",
+             moved_to = ?21, cover_url = ?22, url = ?23, thumbnail = ?24, duration_sec = ?25 \
+             WHERE id = ?1",
             params![
                 job.id,
                 job.video_id,
@@ -250,6 +254,9 @@ impl Db {
                 cover_mark_json(job)?,
                 job.moved_to,
                 job.cover_url,
+                job.url,
+                job.thumbnail,
+                to_i64(job.duration_sec),
             ],
         )?;
         Ok(())
@@ -566,6 +573,34 @@ mod tests {
         assert!(!loaded.probe_pending);
         assert_eq!(loaded.source, JobSource::Extension);
         assert!(db.get(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn what_a_download_learned_of_its_track_is_kept_with_it() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("db.sqlite")).unwrap();
+        let mut job = db
+            .insert(&job("https://on.soundcloud.com/qdzBWHKcafdYwHWW7"))
+            .unwrap();
+        // What the worker learned when it looked the link up: the track's
+        // own address, and what it was told of the track there.
+        job.url = "https://soundcloud.com/forss/flickermood".into();
+        job.thumbnail =
+            Some("https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg".into());
+        job.duration_sec = Some(214);
+        db.update(&job).unwrap();
+
+        let loaded = db.get(job.id).unwrap().unwrap();
+        assert_eq!(loaded.url, "https://soundcloud.com/forss/flickermood");
+        assert_eq!(loaded.thumbnail, job.thumbnail);
+        assert_eq!(loaded.duration_sec, Some(214));
+        // So the track is known by that address from then on: it is found
+        // waiting there, and is not queued a second time.
+        let waiting = db
+            .find_active_by_url("https://soundcloud.com/forss/flickermood")
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting.id, job.id);
     }
 
     #[test]
