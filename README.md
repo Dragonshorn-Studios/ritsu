@@ -53,7 +53,7 @@ files it as `Artist/Album/01 - Title.mp3`.
 - **A library that browses by artist and album**, with covers, ready for
   Windows Explorer and players such as MediaMonkey.
 - **Playlists and albums.** Queue a whole playlist or a SoundCloud set; each
-  track is tagged from its own metadata.
+  track is tagged from its own metadata, and the queue lists them together.
 - **Looks like Windows 11.** Fluent UI, the light or dark theme of the
   system, its accent color, and the Mica material behind the window.
 - **Covers from an image file, the clipboard or a link**, for a track or for
@@ -191,6 +191,19 @@ Downloads run one at a time, in order. Each shows its progress, speed and
 time left, and can be cancelled. What finished stays in the list, where it
 can be played, shown in its folder, or removed with or without its file.
 
+The tracks of one album or playlist, queued together from the window or sent
+from the extension as one list, are listed under one name, in the order they
+were queued. The line under the name says how many are downloaded, how many
+are waiting and how many are to try again — for an album, also who made it
+and when it came out — with a bar for how much of it is downloaded. The list
+stays under **Downloading** until its last track is through, its downloaded
+and failed tracks listed with it, and, left alone, folds to its name once all
+are downloaded; the arrow shows and hides its tracks, and your choice is kept
+while the window is open. **Try again (n)** queues every track that failed or
+was cancelled, **Cancel** stops those still in the queue, and once none is,
+the bin takes the whole list off, with its files if you choose so. Each track
+keeps its own buttons.
+
 Finished downloads stay in the list wherever their files go. When MediaMonkey
 files them out of the music folder into its own library, Ritsu asks its
 library where each file went, so the download can still be played and shown
@@ -295,8 +308,8 @@ MusicBrainz holds for the title and the artist; the one picked fills the tags
 from itself and its album, cover included, as
 [in the app](#adding-a-download). On any link to a YouTube video or playlist,
 a SoundCloud track or a set, the context menu has "Download audio with Ritsu":
-a track is sent as it is, and a playlist or set is read and sent track by
-track, with the tags a review would suggest.
+a track is sent as it is, and a playlist or set is read and sent as its
+tracks under the list's name, with the tags a review would suggest.
 
 The extension asks the sites for nothing but the pictures it shows, and reads
 nothing of a page but its address. The browser is told it may do that much

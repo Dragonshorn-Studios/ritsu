@@ -11,7 +11,8 @@ use ritsu_core::engine::{EngineKind, EngineStatus};
 use ritsu_core::error::{Error, Result};
 use ritsu_core::library::{AlbumDetail, AlbumPatch, CoverSweep, LibraryTree, Rewritten};
 use ritsu_core::model::{
-    EnqueueItem, Job, JobSource, OriginalArtistCandidate, PlaylistEntry, ProbeResult, TrackMeta,
+    EnqueueItem, Job, JobSource, OriginalArtistCandidate, PlaylistEntry, ProbeResult, Removed,
+    TrackMeta,
 };
 use ritsu_core::musicbrainz::{ReleaseDetails, TrackMatch};
 use ritsu_core::registration::RegistrationStatus;
@@ -135,10 +136,32 @@ pub async fn retry_job(id: i64, service: Core<'_>) -> Result<Job> {
     blocking(service.inner(), move |service| service.retry(id)).await
 }
 
+/// Queues each of these downloads again, the failed and cancelled ones: the
+/// tracks of an album that were missed, at once. Returns the ones queued again.
 #[tauri::command]
-pub async fn remove_job(id: i64, delete_file: bool, service: Core<'_>) -> Result<()> {
+pub async fn retry_jobs(ids: Vec<i64>, service: Core<'_>) -> Result<Vec<Job>> {
+    blocking(service.inner(), move |service| service.retry_many(&ids)).await
+}
+
+#[tauri::command]
+pub async fn remove_job(id: i64, delete_file: bool, service: Core<'_>) -> Result<Removed> {
     blocking(service.inner(), move |service| {
         service.remove(id, delete_file)
+    })
+    .await
+}
+
+/// Takes each of these downloads off the list at once, the tracks of an
+/// album for instance, deleting the files of those named in `deleteFiles`.
+/// Returns how many were taken off, and the files that could not be deleted.
+#[tauri::command]
+pub async fn remove_jobs(
+    ids: Vec<i64>,
+    delete_files: Vec<i64>,
+    service: Core<'_>,
+) -> Result<Removed> {
+    blocking(service.inner(), move |service| {
+        service.remove_many(&ids, &delete_files)
     })
     .await
 }

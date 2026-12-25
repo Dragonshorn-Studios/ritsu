@@ -72,10 +72,11 @@ import {
   historyOf,
   justVideo,
   openPage,
+  reviewDownload,
   reviewOf,
-  reviewItems,
   singleAlbum,
   withMatch,
+  type Download,
   type Form,
   type PageSource,
   type PageState,
@@ -588,11 +589,11 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const download = async (items: EnqueueItem[]) => {
+  const download = async ({ items, batchTitle }: Download) => {
     generation.current += 1;
     setState({ kind: 'loading', message: 'Adding to the queue…' });
     try {
-      setState({ kind: 'working', jobs: await connection.current!.enqueue(items) });
+      setState({ kind: 'working', jobs: await connection.current!.enqueue(items, batchTitle) });
     } catch (error) {
       fail(error);
     }
@@ -668,7 +669,7 @@ export function App() {
             find={(title) => connection.current!.findOriginal(title)}
             onAgain={() => void open(state.probe.url, { again: true })}
             onBack={() => leave(state.back)}
-            onDownload={(items) => void download(items)}
+            onDownload={(items) => void download({ items })}
             onOpenSet={(address) => void open(address)}
             onReview={async (playlist) => {
               // Going back to a review for this playlist keeps it as it was;
@@ -741,7 +742,7 @@ export function App() {
                 icon={<ArrowDownload20Regular />}
                 // Nothing can be asked for while a track that can be had lacks a title or an artist, nor when none can be.
                 disabled={availableEntries(state.probe).length === 0 || incompleteTrack(state.probe.entries) !== null}
-                onClick={() => void download(reviewItems(state))}
+                onClick={() => void download(reviewDownload(state))}
               >
                 Download all {availableEntries(state.probe).length}
               </Button>
@@ -755,7 +756,7 @@ export function App() {
           <SavedView
             job={state.job}
             onEdit={() => leave(editOf(state.job))}
-            onDownloadAgain={() => void download(againOf(state.job))}
+            onDownloadAgain={() => void download({ items: againOf(state.job) })}
           />
         )}
 

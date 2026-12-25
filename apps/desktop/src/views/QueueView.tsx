@@ -1,11 +1,35 @@
 import { useState } from 'react';
 import type { ClipboardEvent } from 'react';
-import { describeJob, isActive, trackLabel, type Job, type ProbeResult } from '@ritsu/protocol';
 import {
+  batchActions,
+  batchName,
+  batchProgress,
+  countBatch,
+  countInQueue,
+  countTracks,
+  describeAlbum,
+  describeBatch,
+  describeJob,
+  groupJobs,
+  isActive,
+  isDownloading,
+  isRitsusToDelete,
+  removalOf,
+  showsTracks,
+  trackLabel,
+  type Batch,
+  type Job,
+  type ProbeResult,
+  type QueueEntry,
+} from '@ritsu/protocol';
+import {
+  Album20Regular,
   ArrowClockwise20Regular,
   ArrowDownload20Regular,
   ArrowSync16Filled,
   CheckmarkCircle16Filled,
+  ChevronDown20Regular,
+  ChevronRight20Regular,
   Delete20Regular,
   DismissCircle16Filled,
   FolderOpen20Regular,
@@ -30,11 +54,16 @@ import {
   Title2,
   Tooltip,
   makeStyles,
+  mergeClasses,
   shorthands,
+  tokens,
 } from '@fluentui/react-components';
 
 import { api } from '../lib/api';
+import { chooseTracks, tracksChoice } from '../lib/batchChoice';
+import { eachJob } from '../lib/jobs';
 import { useRitsu } from '../lib/ritsu';
+import type { Removed } from '../lib/types';
 import { useCommonStyles } from '../components/styles';
 import { AddDialog } from './AddDialog';
 
@@ -53,6 +82,25 @@ const useStyles = makeStyles({
   },
   progress: { ...shorthands.margin('4px', '0', '0', '0') },
   actions: { display: 'flex', flexShrink: 0, gap: '2px' },
+  // A batch's name, set apart from the tracks listed under it.
+  batchTitle: { fontWeight: 600 },
+  // A tile where a track's row has its mark: the mark of a batch, an album's
+  // or a playlist's.
+  album: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    width: '32px',
+    height: '32px',
+    ...shorthands.borderRadius('4px'),
+    backgroundColor: 'var(--layer)',
+    color: tokens.colorBrandForeground1,
+  },
+  // Where a batch's toggle stands, wider than a track's mark.
+  toggle: { flexShrink: 0 },
+  // A batch's tracks, in under its name: their text starts where its does.
+  tracks: { ...shorthands.padding('0', '0', '0', '48px') },
 });
 
 /** A small mark saying what became of a job. */
@@ -171,22 +219,140 @@ function JobRow({ job, onRemove }: { job: Job; onRemove: (job: Job) => void }) {
   );
 }
 
-function RemoveDialog({ job, onClose }: { job: Job | null; onClose: () => void }) {
+/**
+ * The name line of a batch: what became of its tracks and how much of it is
+ * downloaded, and buttons that do what a track's do, to every track at once.
+ */
+function BatchHeader({
+  batch,
+  open,
+  onToggle,
+  onRemove,
+}: {
+  batch: Batch;
+  open: boolean;
+  onToggle: () => void;
+  onRemove: (batch: Batch) => void;
+}) {
+  const styles = useStyles();
+  const common = useCommonStyles();
+  const { report } = useRitsu();
+  const count = countBatch(batch.jobs);
+  const { again, cancel } = batchActions(batch.jobs);
+  const name = batchName(batch);
+  const tracks = `${count.total} ${count.total === 1 ? 'track' : 'tracks'}`;
+
+  const run = async (action: () => Promise<unknown>) => {
+    try {
+      await action();
+    } catch (error) {
+      report(error);
+    }
+  };
+
+  return (
+    <div className={common.item}>
+      <Button
+        appearance="subtle"
+        size="small"
+        className={styles.toggle}
+        icon={open ? <ChevronDown20Regular /> : <ChevronRight20Regular />}
+        aria-expanded={open}
+        aria-label={(open ? 'Hide ' : 'Show ') + tracks + ' of ' + name}
+        onClick={onToggle}
+      />
+      <span className={styles.album} aria-hidden="true">
+        <Album20Regular />
+      </span>
+      <div className={styles.body}>
+        <div className={mergeClasses(styles.title, styles.batchTitle)} title={name}>
+          {name}
+        </div>
+        <div className={common.muted}>
+          {[describeAlbum(batch.jobs), describeBatch(count)].filter(Boolean).join(' · ')}
+        </div>
+        {/* How much is downloaded, for as long as not every track is. */}
+        {count.done < count.total && (
+          <ProgressBar className={styles.progress} value={batchProgress(batch.jobs)} aria-label={`${name}: ${describeBatch(count)}`} />
+        )}
+      </div>
+      <div className={styles.actions}>
+        {again.length > 0 && (
+          <Button
+            appearance="secondary"
+            size="small"
+            icon={<ArrowClockwise20Regular />}
+            onClick={() => void run(() => api.retryJobs(again.map((job) => job.id)))}
+          >
+            Try again ({again.length})
+          </Button>
+        )}
+        {cancel.length > 0 ? (
+          <Button
+            appearance="secondary"
+            size="small"
+            // Said by name, as the rows under have "Cancel" of their own.
+            aria-label={`Cancel the download of ${name}`}
+            onClick={() => void run(() => eachJob(cancel, (job) => api.cancelJob(job.id)))}
+          >
+            Cancel
+          </Button>
+        ) : (
+          <Tooltip content={`Remove ${name} from the list`} relationship="label">
+            <Button
+              appearance="subtle"
+              size="small"
+              icon={<Delete20Regular />}
+              aria-label={`Remove ${name} from the list`}
+              onClick={() => onRemove(batch)}
+            />
+          </Tooltip>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Asks before taking a download, or the tracks of one batch, off the list,
+ * offering to delete what is Ritsu's to delete. Open while `removal` is set.
+ */
+export function RemoveDialog({ removal, onClose }: { removal: QueueEntry | null; onClose: () => void }) {
   const common = useCommonStyles();
   const { report } = useRitsu();
   const [deleteFile, setDeleteFile] = useState(false);
-  // Only a file in the music folder is Ritsu's to delete: one a player has
-  // taken away is the player's now, and one that is gone needs no deleting.
-  const mayDelete = job?.status === 'done' && job.fileLocation !== 'moved' && job.fileLocation !== 'missing';
+  const jobs: readonly Job[] = removal?.kind === 'batch' ? removal.jobs : removal ? [removal.job] : [];
+  // Only what `isRitsusToDelete` says is offered, and what is offered is deleted.
+  const files = jobs.filter(isRitsusToDelete);
+  const several = jobs.length > 1;
+
+  const close = () => {
+    // What was chosen for one removal is not carried over to the next.
+    setDeleteFile(false);
+    onClose();
+  };
 
   const confirm = async () => {
-    if (!job) {
+    if (!removal) {
       return;
     }
+    const { ids, deleteFiles } = removalOf(jobs, deleteFile);
     try {
-      await api.removeJob(job.id, deleteFile && mayDelete);
-      setDeleteFile(false);
-      onClose();
+      const removed: Removed =
+        removal.kind === 'batch'
+          ? await api.removeJobs(ids, deleteFiles)
+          : await api.removeJob(removal.job.id, deleteFiles.includes(removal.job.id));
+      close();
+      if (removed.undeleted.length > 0) {
+        // The downloads are off the list all the same; the files are still there.
+        report(
+          new Error(
+            removed.undeleted.length === 1
+              ? 'The file could not be deleted. It may be open in another program.'
+              : `${removed.undeleted.length} files could not be deleted. They may be open in another program.`,
+          ),
+        );
+      }
     } catch (error) {
       report(error);
     }
@@ -194,29 +360,41 @@ function RemoveDialog({ job, onClose }: { job: Job | null; onClose: () => void }
 
   return (
     <Dialog
-      open={job !== null}
+      open={removal !== null}
       onOpenChange={(_, data) => {
         if (!data.open) {
-          onClose();
+          close();
         }
       }}
     >
       <DialogSurface>
         <DialogBody>
-          <DialogTitle>Remove this download from the list?</DialogTitle>
+          <DialogTitle>
+            {several ? `Remove these ${jobs.length} downloads from the list?` : 'Remove this download from the list?'}
+          </DialogTitle>
           <DialogContent className={common.column}>
-            <Body1>{job ? trackLabel(job.track.artist, job.track.title) : ''}</Body1>
-            {mayDelete && (
+            <Body1>
+              {removal?.kind === 'batch'
+                ? batchName(removal)
+                : removal
+                  ? trackLabel(removal.job.track.artist, removal.job.track.title)
+                  : ''}
+            </Body1>
+            {files.length > 0 && (
               <Checkbox
                 checked={deleteFile}
                 onChange={(_, data) => setDeleteFile(data.checked === true)}
-                label="Also delete the file from the music folder"
+                label={
+                  files.length === 1
+                    ? 'Also delete the file from the music folder'
+                    : `Also delete the ${files.length} files from the music folder`
+                }
               />
             )}
           </DialogContent>
           <DialogActions>
             <DialogTrigger disableButtonEnhancement>
-              <Button appearance="secondary">Keep it</Button>
+              <Button appearance="secondary">{several ? 'Keep them' : 'Keep it'}</Button>
             </DialogTrigger>
             <Button appearance="primary" onClick={() => void confirm()}>
               Remove
@@ -236,10 +414,15 @@ export function QueueView() {
   const [url, setUrl] = useState('');
   const [looking, setLooking] = useState(false);
   const [adding, setAdding] = useState<ProbeResult | null>(null);
-  const [removing, setRemoving] = useState<Job | null>(null);
+  const [removing, setRemoving] = useState<QueueEntry | null>(null);
+  // Drawn again when a choice is made, as the choices outlive this view.
+  const [, redraw] = useState(0);
 
-  const active = jobs.filter((job) => isActive(job.status));
-  const history = jobs.filter((job) => !isActive(job.status));
+  // A batch stands where its first track does, whole: under Downloading
+  // while any of its tracks is in the queue, its finished ones with it.
+  const entries = groupJobs(jobs);
+  const downloading = entries.filter(isDownloading);
+  const recent = entries.filter((entry) => !isDownloading(entry));
 
   const lookUp = async (link: string) => {
     setLooking(true);
@@ -261,6 +444,34 @@ export function QueueView() {
       setUrl(text);
       void lookUp(text);
     }
+  };
+
+  /** One entry of the list as drawn: a track's row, or a batch's name line with its tracks' rows under it. */
+  const listed = (entry: QueueEntry) => {
+    if (entry.kind === 'track') {
+      return <JobRow key={entry.job.id} job={entry.job} onRemove={(job) => setRemoving({ kind: 'track', job })} />;
+    }
+    const open = showsTracks(tracksChoice(entry.id), countBatch(entry.jobs));
+    return (
+      <div key={`batch ${entry.id}`}>
+        <BatchHeader
+          batch={entry}
+          open={open}
+          onToggle={() => {
+            chooseTracks(entry.id, !open);
+            redraw((seen) => seen + 1);
+          }}
+          onRemove={setRemoving}
+        />
+        {open && (
+          <div className={styles.tracks}>
+            {entry.jobs.map((job) => (
+              <JobRow key={job.id} job={job} onRemove={(job) => setRemoving({ kind: 'track', job })} />
+            ))}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -296,18 +507,15 @@ export function QueueView() {
           </Button>
         </div>
 
-        {active.length > 0 && (
+        {downloading.length > 0 && (
           <>
-            <h3 className={common.sectionTitle}>Downloading ({active.length})</h3>
-            <div>
-              {active.map((job) => (
-                <JobRow key={job.id} job={job} onRemove={setRemoving} />
-              ))}
-            </div>
+            {/* As it always did, "Downloading" counts the tracks in the queue, an album's finished ones listed with it notwithstanding. */}
+            <h3 className={common.sectionTitle}>Downloading ({countInQueue(downloading)})</h3>
+            <div>{downloading.map(listed)}</div>
           </>
         )}
 
-        {active.length === 0 && history.length === 0 ? (
+        {downloading.length === 0 && recent.length === 0 ? (
           <div className={common.empty}>
             <MusicNote220Regular fontSize="48px" />
             <Body1>
@@ -320,17 +528,15 @@ export function QueueView() {
         ) : (
           <>
             <h3 className={common.sectionTitle}>
-              {history.length > 0 ? `Recent (${history.length})` : 'Recent'}
+              {recent.length > 0 ? `Recent (${countTracks(recent)})` : 'Recent'}
             </h3>
-            {history.map((job) => (
-              <JobRow key={job.id} job={job} onRemove={setRemoving} />
-            ))}
+            {recent.map(listed)}
           </>
         )}
       </div>
 
       <AddDialog result={adding} onClose={() => setAdding(null)} onOpenSet={lookUp} />
-      <RemoveDialog job={removing} onClose={() => setRemoving(null)} />
+      <RemoveDialog removal={removing} onClose={() => setRemoving(null)} />
     </div>
   );
 }

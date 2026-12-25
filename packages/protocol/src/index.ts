@@ -130,7 +130,12 @@ export const jobSchema = z.object({
    */
   fileLocation: z.enum(['folder', 'moved', 'missing']).optional(),
   source: jobSourceSchema,
+  /**
+   * The batch a download is one of, when it was queued with others under one
+   * name, as an album's or a playlist's tracks are. What the queue groups by.
+   */
   batchId: z.string().nullable(),
+  /** What that batch is called, as whoever queued it named it. */
   batchTitle: z.string().nullable(),
   thumbnail: z.string().nullable(),
   durationSec: z.number().nonnegative().nullable(),
@@ -329,6 +334,15 @@ export const nativeRequestSchema = z.discriminatedUnion('type', [
     id: z.number().int().nonnegative(),
     type: z.literal('enqueue'),
     items: z.array(enqueueItemSchema).min(1).max(500),
+    /**
+     * What the tracks are together, when they are a playlist's or an album's:
+     * the app queues them as one batch, as the window queues a playlist, so
+     * that the queue lists them under one name. Left out for tracks sent one
+     * by one. An app from before it refuses the field, and is asked again
+     * without it. The app keeps the name as it reads, and makes no batch of
+     * one with nothing in it.
+     */
+    batchTitle: z.string().trim().min(1).max(1000).optional(),
   }),
   z.object({ id: z.number().int().nonnegative(), type: z.literal('jobs'), ids: z.array(z.number().int().positive()).max(500) }),
   /**
@@ -411,6 +425,7 @@ export const nativeEventSchema = z.object({
 });
 export type NativeEvent = z.infer<typeof nativeEventSchema>;
 export * from './artists';
+export * from './batch';
 export * from './cover';
 export * from './format';
 export * from './lookup';

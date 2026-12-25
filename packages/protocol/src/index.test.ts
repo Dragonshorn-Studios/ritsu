@@ -7,6 +7,7 @@ import {
   CHROME_DEV_EXTENSION_ID,
   chromeExtensionIdSchema,
   enqueueItemSchema,
+  groupJobs,
   isAlbumPlaylist,
   isAvailable,
   jobSchema,
@@ -82,6 +83,35 @@ describe('fixtures decode on the TypeScript side', () => {
     const coverUrl = 'https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front';
     expect(enqueueItemSchema.parse({ ...item, coverUrl }).coverUrl).toBe(coverUrl);
     expect(enqueueItemSchema.parse(item)).not.toHaveProperty('coverUrl');
+  });
+
+  it('a download may name the batch its tracks are one of, and the jobs it comes back as say which they are of', () => {
+    const requests = fixture('native-requests.json') as unknown[];
+    const request = (id: number) => requests.find((entry) => (entry as { id: number }).id === id);
+    // An album's tracks as the popup's review sends them: under the album's name.
+    const album = nativeRequestSchema.parse(request(11));
+    expect(album).toMatchObject({ type: 'enqueue', batchTitle: 'Soulhack' });
+    expect(album.type === 'enqueue' && album.items.map((item) => item.track?.trackNumber)).toEqual([1, 2]);
+    // Tracks sent one by one name no batch, as from an extension that predates the name.
+    expect(nativeRequestSchema.parse(request(3))).not.toHaveProperty('batchTitle');
+    // A name is said in 1 to 1000 characters, as it reads: one with nothing
+    // but spaces in it is no name, and one with spaces around it is trimmed.
+    const items = [{ url: 'https://youtu.be/x', track: null }];
+    const named = (batchTitle: string) => nativeRequestSchema.safeParse({ id: 1, type: 'enqueue', items, batchTitle });
+    expect(named('').success).toBe(false);
+    expect(named('   ').success).toBe(false);
+    expect(named('x'.repeat(1001)).success).toBe(false);
+    expect(named('x'.repeat(1000)).success).toBe(true);
+    expect(named('  Padded  ')).toMatchObject({ success: true, data: { batchTitle: 'Padded' } });
+
+    // The jobs of the album come back as one batch: each says which, and its name.
+    const responses = fixture('native-responses.json') as Array<{ id: number; data?: unknown }>;
+    const jobs = (responses.find((response) => response.id === 12)?.data as unknown[]).map((job) => jobSchema.parse(job));
+    expect(jobs.map((job) => [job.batchId, job.batchTitle, job.status])).toEqual([
+      ['6d1b8f3e-2c4a-4b7e-9f0d-1a2b3c4d5e6f', 'Soulhack', 'done'],
+      ['6d1b8f3e-2c4a-4b7e-9f0d-1a2b3c4d5e6f', 'Soulhack', 'failed'],
+    ]);
+    expect(groupJobs(jobs)).toMatchObject([{ kind: 'batch', title: 'Soulhack' }]);
   });
 
   it('asks MusicBrainz for a track, and then for the album of the match chosen', () => {

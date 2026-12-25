@@ -269,6 +269,15 @@ pub enum FileLocation {
     Missing,
 }
 
+/// What taking downloads off the list came to: how many were taken off, and
+/// the files that could not be deleted when their deletion was asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Removed {
+    pub removed: usize,
+    pub undeleted: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
@@ -557,9 +566,16 @@ pub enum NativeRequest {
         id: u64,
         url: String,
     },
+    #[serde(rename_all = "camelCase")]
     Enqueue {
         id: u64,
         items: Vec<EnqueueItem>,
+        /// What the tracks are together, when they are a playlist's or an
+        /// album's: they are queued as one batch, as the window queues a
+        /// playlist, so that the queue lists them under one name. Left out by
+        /// an extension that predates it, and for tracks sent one by one.
+        #[serde(default)]
+        batch_title: Option<String>,
     },
     Jobs {
         id: u64,
@@ -728,7 +744,35 @@ mod tests {
             let request: NativeRequest = serde_json::from_str(&text)
                 .unwrap_or_else(|e| panic!("request {text} should decode: {e}"));
             match &request {
-                NativeRequest::Enqueue { items, .. } => {
+                NativeRequest::Enqueue {
+                    items,
+                    batch_title: Some(title),
+                    ..
+                } => {
+                    // An album's tracks as the popup's review sends them:
+                    // tagged as a review suggests, and under the album's name,
+                    // which makes them one batch.
+                    assert_eq!(title, "Soulhack");
+                    assert_eq!(items.len(), 2);
+                    let numbered: Vec<Option<u32>> = items
+                        .iter()
+                        .map(|item| item.track.as_ref().and_then(|track| track.track_number))
+                        .collect();
+                    assert_eq!(numbered, [Some(1), Some(2)]);
+                    assert!(items.iter().all(|item| {
+                        item.track.as_ref().is_some_and(|track| {
+                            track.album == "Soulhack"
+                                && track.album_artist == "Forss"
+                                && item.title.is_some()
+                        })
+                    }));
+                    assert_eq!(items[1].url, "https://soundcloud.com/forss/soulhack");
+                }
+                NativeRequest::Enqueue {
+                    items, batch_title, ..
+                } => {
+                    // Tracks sent one by one are no batch.
+                    assert!(batch_title.is_none());
                     assert_eq!(items.len(), 2);
                     assert!(items[0].track.is_some());
                     assert!(items[1].track.is_none());
@@ -1000,6 +1044,33 @@ mod tests {
             })
         );
         assert_eq!(serde_json::to_value(&job).unwrap(), raw[7]["data"][0]);
+    }
+
+    #[test]
+    fn the_tracks_of_one_album_come_back_as_one_batch() {
+        let raw = fixture("native-responses.json");
+        let answer = raw
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|response| response["id"] == 12)
+            .expect("the fixture answers request 12");
+        let jobs: Vec<Job> = serde_json::from_value(answer["data"].clone()).unwrap();
+        assert_eq!(jobs.len(), 2);
+        // Every track of the album says which batch it is of, the id the
+        // window groups them by, and the batch's name, which it lists them under.
+        for job in &jobs {
+            assert_eq!(
+                job.batch_id.as_deref(),
+                Some("6d1b8f3e-2c4a-4b7e-9f0d-1a2b3c4d5e6f")
+            );
+            assert_eq!(job.batch_title.as_deref(), Some("Soulhack"));
+        }
+        // One got through, and one did not: an album is not all or nothing.
+        assert!(matches!(jobs[0].status, JobStatus::Done));
+        assert!(matches!(jobs[1].status, JobStatus::Failed));
+        // And they go back as they came.
+        assert_eq!(serde_json::to_value(&jobs).unwrap(), answer["data"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The queue and history of downloads, kept in SQLite.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -300,8 +300,9 @@ impl Db {
             .optional()?)
     }
 
-    pub fn list(&self, filter: JobFilter, limit: usize) -> Result<Vec<Job>> {
-        let (condition, order) = match filter {
+    /// Which jobs belong to a list, and in what order they come in it.
+    fn of_list(filter: JobFilter) -> (&'static str, &'static str) {
+        match filter {
             JobFilter::Active => (
                 "status IN ('queued', 'probing', 'downloading', 'tagging')",
                 "id ASC",
@@ -310,7 +311,11 @@ impl Db {
                 "status IN ('done', 'failed', 'cancelled')",
                 "COALESCE(finished_at, updated_at) DESC, id DESC",
             ),
-        };
+        }
+    }
+
+    pub fn list(&self, filter: JobFilter, limit: usize) -> Result<Vec<Job>> {
+        let (condition, order) = Self::of_list(filter);
         let conn = self.conn.lock().expect("db lock");
         let mut statement = conn.prepare(&format!(
             "SELECT {COLUMNS} FROM jobs WHERE {condition} ORDER BY {order} LIMIT ?1"
@@ -318,6 +323,37 @@ impl Db {
         let jobs = statement
             .query_map(params![limit as i64], row_to_job)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(jobs)
+    }
+
+    /// The rest of every batch these jobs are of, the ones of them that
+    /// belong to the same list: so that a list is never cut inside a batch,
+    /// which the window lists under one name and acts on as a whole. They
+    /// come in the order they were queued.
+    pub fn batch_mates(&self, listed: &[Job], filter: JobFilter) -> Result<Vec<Job>> {
+        let mut batches: Vec<&str> = listed
+            .iter()
+            .filter_map(|job| job.batch_id.as_deref())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if batches.is_empty() {
+            return Ok(Vec::new());
+        }
+        batches.sort_unstable();
+        let listed_ids: HashSet<i64> = listed.iter().map(|job| job.id).collect();
+        let (condition, _) = Self::of_list(filter);
+        let marks = vec!["?"; batches.len()].join(", ");
+        let conn = self.conn.lock().expect("db lock");
+        let mut statement = conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM jobs WHERE batch_id IN ({marks}) AND {condition} ORDER BY id ASC"
+        ))?;
+        let jobs = statement
+            .query_map(rusqlite::params_from_iter(batches.iter()), row_to_job)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|job| !listed_ids.contains(&job.id))
+            .collect();
         Ok(jobs)
     }
 

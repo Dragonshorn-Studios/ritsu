@@ -254,5 +254,69 @@
       "cover": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD",
       "coverUrl": "https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front"
     }
+  },
+  {
+    "id": 12,
+    "ok": true,
+    "data": [
+      {
+        "id": 13,
+        "url": "https://soundcloud.com/forss/city-ports",
+        "videoId": "",
+        "title": "City Ports",
+        "track": {
+          "title": "City Ports",
+          "artist": "Forss",
+          "album": "Soulhack",
+          "albumArtist": "Forss",
+          "trackNumber": 1,
+          "year": 2003,
+          "genre": "Electronic"
+        },
+        "status": "done",
+        "progress": 1.0,
+        "speedBps": null,
+        "etaSec": null,
+        "error": null,
+        "filePath": "Forss/Soulhack/01 - City Ports.mp3",
+        "source": "extension",
+        "batchId": "6d1b8f3e-2c4a-4b7e-9f0d-1a2b3c4d5e6f",
+        "batchTitle": "Soulhack",
+        "thumbnail": "https://i1.sndcdn.com/artworks-000067273298-mjh4vb-original.jpg",
+        "durationSec": 142,
+        "createdAt": 1790000000,
+        "updatedAt": 1790000142,
+        "finishedAt": 1790000142
+      },
+      {
+        "id": 14,
+        "url": "https://soundcloud.com/forss/soulhack",
+        "videoId": "",
+        "title": "Soulhack",
+        "track": {
+          "title": "Soulhack",
+          "artist": "Forss",
+          "album": "Soulhack",
+          "albumArtist": "Forss",
+          "trackNumber": 2,
+          "year": 2003,
+          "genre": "Electronic"
+        },
+        "status": "failed",
+        "progress": 0.0,
+        "speedBps": null,
+        "etaSec": null,
+        "error": "SoundCloud has been asked too often from this machine: it takes about six hundred requests in ten minutes. Give it a few minutes, then try again.",
+        "filePath": null,
+        "source": "extension",
+        "batchId": "6d1b8f3e-2c4a-4b7e-9f0d-1a2b3c4d5e6f",
+        "batchTitle": "Soulhack",
+        "thumbnail": "https://i1.sndcdn.com/artworks-000067273301-we78rq-original.jpg",
+        "durationSec": 274,
+        "createdAt": 1790000000,
+        "updatedAt": 1790000150,
+        "finishedAt": 1790000150
+      }
+    ]
   }
 ]

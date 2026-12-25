@@ -328,20 +328,35 @@ export function reviewItems(review: Playlist): EnqueueItem[] {
 }
 
 /**
+ * What is sent to the app for a download, or for several that are one
+ * list's tracks: the downloads, and the name they go under when they are.
+ */
+export type Download = { items: EnqueueItem[]; batchTitle?: string };
+
+/**
+ * What a review of a list downloads: its tracks that can be had, sent under
+ * the list's own name, so that the app queues them as one batch and its
+ * window lists them together.
+ */
+export function reviewDownload(review: Playlist): Download {
+  return { items: reviewItems(review), batchTitle: review.probe.title };
+}
+
+/**
  * What the browser's menu sends the app for a link, which is one click and
  * asks nothing: the link itself for a track, which the app then looks up, as
  * for a track sent without tags; or, for a playlist or a set, the tracks
- * that can be had, tagged as a review would suggest them. A list is never
- * sent as one link, as one job is one track.
+ * that can be had, tagged as a review would suggest them, under the list's
+ * name. A list is never sent as one link, as one job is one track.
  */
-export async function menuItems(source: Pick<PageSource, 'probe'>, link: string): Promise<EnqueueItem[]> {
+export async function menuDownload(source: Pick<PageSource, 'probe'>, link: string): Promise<Download> {
   if (classifyLink(link) !== 'playlist') {
-    return [{ url: link, track: null }];
+    return { items: [{ url: link, track: null }] };
   }
   const probe = await source.probe(link);
   return probe.kind === 'playlist'
-    ? reviewItems(reviewOf(probe, []))
-    : [{ url: probe.url, track: null }];
+    ? reviewDownload(reviewOf(probe, []))
+    : { items: [{ url: probe.url, track: null }] };
 }
 
 /** The state to show after a step. What the user typed into a form that stays is kept. */

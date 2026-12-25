@@ -350,6 +350,133 @@ describe('RitsuConnection', () => {
     connection.close();
   });
 
+  it('sends the tracks of one album under its name, and no name at all for tracks sent without one', async () => {
+    const { connection } = await connect();
+    const items = [
+      { url: 'https://soundcloud.com/lonealpha/virtual-paradise/one', track: null },
+      { url: 'https://soundcloud.com/lonealpha/virtual-paradise/two', track: null },
+    ];
+    const album = connection.enqueue(items, ' Virtual Paradise ');
+    // What is sent is what the app keeps, so the name goes as it reads.
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({ id: 1, type: 'enqueue', items, batchTitle: 'Virtual Paradise' });
+    reply(1, [job({ id: 10, batchId: 'b1', batchTitle: 'Virtual Paradise' })]);
+    await expect(album).resolves.toMatchObject([{ id: 10, batchId: 'b1' }]);
+
+    // A name of nothing but spaces says nothing: the tracks are not a batch.
+    const blank = connection.enqueue(items, '  ');
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({ id: 2, type: 'enqueue', items });
+    reply(2, [job({ id: 10 })]);
+    await expect(blank).resolves.toHaveLength(1);
+    const plain = connection.enqueue(items);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({ id: 3, type: 'enqueue', items });
+    reply(3, [job({ id: 10 })]);
+    await expect(plain).resolves.toHaveLength(1);
+    connection.close();
+  });
+
+  it('asks again without the name when an app from before it refuses it, keeping the cover and the album cover', async () => {
+    const { connection, disconnects } = await connect();
+    const mark = { isCover: false, originalArtist: '' };
+    const coverUrl = 'https://coverartarchive.org/release/x/front';
+    const request = connection.enqueue([{ url: 'https://youtu.be/x', track: null, cover: mark, coverUrl }], 'Virtual Paradise');
+    const sent = vi.mocked(fakePort.postMessage).mock.lastCall?.[0] as Record<string, unknown>;
+    expect(sent).toMatchObject({ id: 1, batchTitle: 'Virtual Paradise' });
+    // The downloads go before the name: an app names the first field it
+    // does not know, in the order sent.
+    expect(Object.keys(sent)).toEqual(['id', 'type', 'items', 'batchTitle']);
+    // What an app up to 0.1.11 answers: it knows both covers, but not the name.
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown field `batchTitle`, expected `id` or `items`).',
+      },
+    });
+    await Promise.resolve();
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 2,
+      type: 'enqueue',
+      items: [{ url: 'https://youtu.be/x', track: null, cover: mark, coverUrl }],
+    });
+    reply(2, [job({ id: 11 })]);
+    await expect(request).resolves.toMatchObject([{ id: 11 }]);
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
+  it('leaves the name off too when an app from before the album cover refuses that, since it is from before the name as well', async () => {
+    const { connection, disconnects } = await connect();
+    const mark = { isCover: false, originalArtist: '' };
+    const request = connection.enqueue(
+      [{ url: 'https://youtu.be/x', track: null, cover: mark, coverUrl: 'https://coverartarchive.org/release/x/front' }],
+      'Virtual Paradise',
+    );
+    // What an app up to 0.1.10 answers.
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message:
+          'Ritsu did not understand that request (unknown field `coverUrl`, expected one of `url`, `track`, `cover`, `title`, `thumbnail`, `durationSec`).',
+      },
+    });
+    await Promise.resolve();
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 2,
+      type: 'enqueue',
+      items: [{ url: 'https://youtu.be/x', track: null, cover: mark }],
+    });
+    reply(2, [job({ id: 12 })]);
+    await expect(request).resolves.toMatchObject([{ id: 12 }]);
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
+  it('leaves the name off when an app from before the cover mark refuses everything under no id', async () => {
+    const { connection, disconnects } = await connect();
+    const request = connection.enqueue(
+      [{ url: 'https://youtu.be/x', track: null, cover: { isCover: true, originalArtist: 'The Beatles' } }],
+      'Virtual Paradise',
+    );
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message:
+          'Ritsu did not understand that request (unknown field `cover`, expected one of `url`, `track`, `title`, `thumbnail`, `durationSec`).',
+      },
+    });
+    await Promise.resolve();
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({ id: 2, type: 'enqueue', items: [{ url: 'https://youtu.be/x', track: null }] });
+    reply(2, [job({ id: 13 })]);
+    await expect(request).resolves.toMatchObject([{ id: 13 }]);
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
+  it('leaves the name off when an app from before it refuses that under no id, as an album’s tracks alone are sent', async () => {
+    const { connection, disconnects } = await connect();
+    const items = [{ url: 'https://soundcloud.com/forss/city-ports', track: null }];
+    const request = connection.enqueue(items, 'Soulhack');
+    listeners.message[0]?.({
+      id: null,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown field `batchTitle`, expected `id` or `items`).',
+      },
+    });
+    await Promise.resolve();
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({ id: 2, type: 'enqueue', items });
+    reply(2, [job({ id: 14 })]);
+    await expect(request).resolves.toMatchObject([{ id: 14 }]);
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
   it('does not retry enqueue when the album cover is refused for where it is', async () => {
     const { connection } = await connect();
     const request = connection.enqueue([
@@ -364,6 +491,26 @@ describe('RitsuConnection', () => {
       code: 'invalid_request',
       message: 'An album cover can only come from the Cover Art Archive.',
     });
+    expect(vi.mocked(fakePort.postMessage).mock.calls.length).toBe(1);
+    connection.close();
+  });
+
+  it('does not retry enqueue when nothing it sent would be left off, as asking again could only be refused again', async () => {
+    const { connection } = await connect();
+    const request = connection.enqueue([{ url: 'https://youtu.be/x', track: null }]);
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown field `cover`, expected one of `url`, `track`).',
+      },
+    });
+    // Said before the refusal is waited for: asked again, the asking would
+    // never be answered here, and the waiting would be all that showed it.
+    await Promise.resolve();
+    expect(vi.mocked(fakePort.postMessage).mock.calls.length).toBe(1);
+    await expect(request).rejects.toMatchObject({ code: 'invalid_request' });
     expect(vi.mocked(fakePort.postMessage).mock.calls.length).toBe(1);
     connection.close();
   });
