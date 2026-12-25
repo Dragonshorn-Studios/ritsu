@@ -346,6 +346,37 @@ pub fn is_soundcloud_secret_link(url: &Url) -> bool {
         == 3
 }
 
+/// The address of a private track without the secret token at its end, which
+/// is the way in: what a file may say of where it came from, as a file is
+/// shared and the way in is the downloader's to give. `None` for any other
+/// address.
+pub fn soundcloud_address_without_secret(url: &Url) -> Option<String> {
+    if !is_soundcloud_secret_link(url) {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    let (track, _) = path.rsplit_once('/')?;
+    Some(format!("https://soundcloud.com{track}"))
+}
+
+/// An address as a file may say its track came from: the same, but for a
+/// private SoundCloud track, the one without the way in.
+pub fn address_shared(address: &str) -> String {
+    Url::parse(address)
+        .ok()
+        .and_then(|parsed| soundcloud_address_without_secret(&parsed))
+        .unwrap_or_else(|| address.to_string())
+}
+
+/// Whether a link is one of SoundCloud's short links with something after its
+/// name, as **Share** copies: it says nothing of what it leads to until it is
+/// followed.
+pub fn is_soundcloud_short_link(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("on.soundcloud.com"))
+        && !url.path().trim_matches('/').is_empty()
+}
+
 /// Whether an address leads to SoundCloud, as far as it says.
 pub fn is_soundcloud_link(address: &str) -> bool {
     Url::parse(address).is_ok_and(|parsed| site_of(&parsed) == Some(Site::SoundCloud))
@@ -541,6 +572,56 @@ mod tests {
             "https://on.soundcloud.com/qdzBWHKcafdYwHWW7",
         ] {
             assert!(!secret(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_private_track_says_where_it_came_from_without_the_way_in() {
+        let shared = |s: &str| soundcloud_address_without_secret(&Url::parse(s).unwrap());
+        for (spelling, said) in [
+            (
+                "https://soundcloud.com/forss/flickermood/s-VnXgH",
+                "https://soundcloud.com/forss/flickermood",
+            ),
+            (
+                "https://m.soundcloud.com/forss/flickermood/s-VnXgH/?in=forss/sets/soulhack",
+                "https://soundcloud.com/forss/flickermood",
+            ),
+        ] {
+            assert_eq!(shared(spelling).as_deref(), Some(said), "{spelling}");
+            assert_eq!(address_shared(spelling), said, "{spelling}");
+        }
+        // Any other address is said as it is: nothing is taken off it.
+        for other in [
+            "https://soundcloud.com/forss/flickermood",
+            "https://soundcloud.com/forss/sets/soulhack",
+            "https://youtu.be/abc?t=3",
+            "https://example.com/a/b/s-VnXgH",
+        ] {
+            assert_eq!(shared(other), None, "{other}");
+            assert_eq!(address_shared(other), other, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_short_link_is_known_by_its_host_and_nothing_else() {
+        let short = |s: &str| is_soundcloud_short_link(&Url::parse(s).unwrap());
+        for yes in [
+            "https://on.soundcloud.com/qdzBWHKcafdYwHWW7",
+            "https://ON.soundcloud.com/qdzBWHKcafdYwHWW7/",
+            "https://on.soundcloud.com/qdzBWHKcafdYwHWW7?ref=share",
+        ] {
+            assert!(short(yes), "{yes}");
+        }
+        // The host alone is no link to anything, and the same path on another
+        // of SoundCloud's hosts is no short link.
+        for no in [
+            "https://on.soundcloud.com",
+            "https://on.soundcloud.com/",
+            "https://soundcloud.com/qdzBWHKcafdYwHWW7",
+            "https://youtu.be/qdzBWHKcafdYwHWW7",
+        ] {
+            assert!(!short(no), "{no}");
         }
     }
 

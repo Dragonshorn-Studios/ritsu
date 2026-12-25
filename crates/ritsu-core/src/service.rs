@@ -32,11 +32,14 @@ use crate::model::{
 };
 use crate::musicbrainz::{self, Lookup, ReleaseDetails, TrackMatch};
 use crate::paths::{is_dev_build, AppPaths};
-use crate::queue::Queue;
+use crate::queue::{Queue, A_LIST_NOT_A_TRACK};
 use crate::registration::{self, RegistrationStatus};
 use crate::shell;
 use crate::tags::CoverMark;
-use crate::util::{collapse_ws, soundcloud_address, validate_http_url, youtube_video_id, SITES};
+use crate::util::{
+    collapse_ws, is_soundcloud_short_link, soundcloud_address, validate_http_url, youtube_video_id,
+    SITES,
+};
 
 /// Cap on how many tracks one playlist enqueue submits.
 pub const MAX_PLAYLIST_ENTRIES: usize = 500;
@@ -61,6 +64,29 @@ fn address_of(raw_url: &str) -> Result<String> {
         .ok()
         .and_then(|parsed| soundcloud_address(&parsed));
     Ok(one.unwrap_or(url))
+}
+
+/// The address a job is kept under, as [`address_of`] has it; but a SoundCloud
+/// short link says nothing of the track until it is followed, so `follow`
+/// follows it, and the track's own address is the job's from the first
+/// moment. Left to the worker, it would be put there only when the download
+/// begins, and a second asking for the same link in the meantime would find
+/// nothing waiting under that spelling, and download the track again. Any
+/// other link is not followed, as its one spelling is had from the link
+/// itself. A short link that leads to a list is refused, as a link queued as
+/// a track that leads to one is.
+fn address_following(
+    raw_url: &str,
+    follow: impl FnOnce(&str) -> Result<ProbeResult>,
+) -> Result<String> {
+    let url = address_of(raw_url)?;
+    if !Url::parse(&url).is_ok_and(|parsed| is_soundcloud_short_link(&parsed)) {
+        return Ok(url);
+    }
+    match follow(&url)? {
+        ProbeResult::Track { url, .. } => Ok(url),
+        _ => Err(Error::invalid_request(A_LIST_NOT_A_TRACK)),
+    }
 }
 
 /// Where a download's album cover is, when the one queuing it says. The app
@@ -509,7 +535,9 @@ impl Service {
     /// What the caller says about a track being a cover wins over what the
     /// titles say; without a word from it, they decide. An item sent with no
     /// address is left out, as one of a listing's tracks that cannot be had
-    /// comes from a caller that strips the reason.
+    /// comes from a caller that strips the reason. A SoundCloud short link is
+    /// followed first, at the cost of asking the engine, so that the job is
+    /// known by the track's own address from the start.
     pub fn enqueue(&self, items: &[EnqueueItem], source: JobSource) -> Result<Vec<Job>> {
         let drafts = items
             .iter()
@@ -573,7 +601,7 @@ impl Service {
 
     /// A job for one track, with its address and tags checked. Not saved yet.
     fn draft(&self, raw_url: &str, track: Option<&TrackMeta>, source: JobSource) -> Result<Job> {
-        let url = address_of(raw_url)?;
+        let url = self.address(raw_url)?;
         let mut job = Job::new(url.clone(), source);
         job.video_id = video_id_of(&url);
         if let Some(track) = track {
@@ -583,6 +611,12 @@ impl Service {
             job.probe_pending = false;
         }
         Ok(job)
+    }
+
+    /// The address a job is kept under, following a short link by asking the
+    /// engine what it leads to.
+    fn address(&self, raw_url: &str) -> Result<String> {
+        address_following(raw_url, |link| self.engine.resolve()?.lookup(link, 1))
     }
 
     /// Saves new jobs, skipping videos that are already waiting.
@@ -2017,6 +2051,104 @@ mod tests {
             .unwrap();
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].id, job.id);
+    }
+
+    #[test]
+    fn a_short_link_is_followed_before_a_job_is_made_for_it() {
+        // What SoundCloud says of the short link: the track's own address.
+        let track_at = |url: &'static str| ProbeResult::Track {
+            url: url.into(),
+            video_id: String::new(),
+            title: "City Ports".into(),
+            track: Box::new(TrackMeta::pending()),
+            cover: None,
+            duration_sec: None,
+            thumbnail: None,
+            channel: None,
+            playlist: None,
+            set_beside: None,
+        };
+        let mut followed = Vec::new();
+        let follow = |link: &str| {
+            followed.push(link.to_string());
+            Ok(track_at("https://soundcloud.com/forss/city-ports"))
+        };
+        // The job is kept under that address from the first moment, so that
+        // a second asking for the link finds the first one waiting.
+        assert_eq!(
+            address_following("https://on.soundcloud.com/qdzBWHKcafdYwHWW7", follow).unwrap(),
+            "https://soundcloud.com/forss/city-ports"
+        );
+        assert_eq!(followed, ["https://on.soundcloud.com/qdzBWHKcafdYwHWW7"]);
+
+        // Any other link costs no asking: its one spelling is had from the link itself.
+        let never =
+            |_: &str| -> Result<ProbeResult> { panic!("followed a link that says what it is") };
+        for (link, address) in [
+            (
+                "https://soundcloud.com/forss/city-ports/?in=forss/sets/soulhack",
+                "https://soundcloud.com/forss/city-ports",
+            ),
+            ("https://youtu.be/abc?t=3", "https://youtu.be/abc?t=3"),
+            ("https://on.soundcloud.com/", "https://on.soundcloud.com/"),
+        ] {
+            assert_eq!(address_following(link, never).unwrap(), address, "{link}");
+        }
+
+        // A short link that leads to a set is refused in the words of a link
+        // that leads to a list.
+        let error = address_following("https://on.soundcloud.com/qdzBWHKcafdYwHWW7", |_| {
+            Ok(ProbeResult::Playlist {
+                info: crate::model::PlaylistInfo {
+                    url: String::new(),
+                    title: String::new(),
+                    count: 0,
+                    truncated: false,
+                    entries: Vec::new(),
+                    album_type: None,
+                },
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.message, A_LIST_NOT_A_TRACK);
+    }
+
+    /// Asks SoundCloud through the engine a development build keeps under
+    /// `%LOCALAPPDATA%\Ritsu-dev`, which no test may count on. Its data is a
+    /// temporary folder's, and nothing is written under that one.
+    #[test]
+    #[ignore = "asks SoundCloud through the engine of a development build; run by hand with --ignored"]
+    fn a_short_link_sent_twice_while_the_first_is_waiting_queues_one_download() {
+        let dir = TempDir::new().unwrap();
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(|local| PathBuf::from(local).join("Ritsu-dev"))
+            .expect("LOCALAPPDATA");
+        let service = Service::idle(AppPaths {
+            roaming: dir.path().join("roaming"),
+            local,
+        })
+        .unwrap();
+        service
+            .save_settings(Settings {
+                library_dir: Some(dir.path().join("music").to_string_lossy().into_owned()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let short = "https://on.soundcloud.com/qdzBWHKcafdYwHWW7";
+        let first = service.enqueue(&[item(short)], JobSource::App).unwrap();
+        let again = service.enqueue(&[item(short)], JobSource::App).unwrap();
+        // Known by the track's own address from the first moment, and found
+        // waiting under it by the second asking.
+        assert_eq!(first.len(), 1);
+        assert!(
+            first[0].url.starts_with("https://soundcloud.com/"),
+            "{}",
+            first[0].url
+        );
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, first[0].id);
+        assert_eq!(service.db.list(JobFilter::Active, 10).unwrap().len(), 1);
     }
 
     #[test]

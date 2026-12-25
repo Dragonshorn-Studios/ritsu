@@ -388,9 +388,11 @@ impl Job {
     /// The track a file downloaded for this job says it came from: for a
     /// YouTube video, the one address YouTube keeps for its id, whatever
     /// spelling of the link was pasted, so that the same video is recognised
-    /// from any of them; for any other track, its address as the job keeps it.
+    /// from any of them; for any other track, its address as the job keeps
+    /// it, but for a private SoundCloud track without the token that is the
+    /// way in: a file is shared, and that is the downloader's to give.
     pub fn origin_url(&self) -> String {
-        crate::util::video_address(&self.video_id, &self.url)
+        crate::util::address_shared(&crate::util::video_address(&self.video_id, &self.url))
     }
 
     /// Brings the cover hint in line with what was confirmed about the
@@ -1083,6 +1085,21 @@ mod tests {
         assert_eq!(job.origin_url(), "https://youtu.be/abc?t=3");
         job.video_id = "abc".into();
         assert_eq!(job.origin_url(), "https://www.youtube.com/watch?v=abc");
+    }
+
+    #[test]
+    fn a_private_track_s_file_does_not_carry_the_way_in() {
+        // The job keeps the secret link, as it is how the track is reached;
+        // what it says of where its file came from leaves the token out.
+        let job = Job::new(
+            "https://soundcloud.com/forss/flickermood/s-VnXgH",
+            JobSource::App,
+        );
+        assert_eq!(job.url, "https://soundcloud.com/forss/flickermood/s-VnXgH");
+        assert_eq!(job.origin_url(), "https://soundcloud.com/forss/flickermood");
+        // A public track's address is said as it is.
+        let job = Job::new("https://soundcloud.com/forss/city-ports", JobSource::App);
+        assert_eq!(job.origin_url(), "https://soundcloud.com/forss/city-ports");
     }
 
     #[test]

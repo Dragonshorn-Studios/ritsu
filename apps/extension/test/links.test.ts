@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { LINK_MATCH_PATTERNS, classifyLink, looksLikeLink, pageKey, videoId } from '../src/shared/links';
+import { LINK_MATCH_PATTERNS, classifyLink, isShortLink, looksLikeLink, pageKey, videoId } from '../src/shared/links';
 
 describe('classifyLink', () => {
   it('recognises YouTube videos', () => {
@@ -90,6 +90,29 @@ describe('classifyLink', () => {
       'https://notsoundcloud.com/forss/flickermood',
     ]) {
       expect(classifyLink(link), link).toBe('other');
+    }
+  });
+});
+
+describe('isShortLink', () => {
+  it('knows a short link by its host, with something after its name', () => {
+    for (const link of [
+      'https://on.soundcloud.com/qdzBWHKcafdYwHWW7',
+      'https://ON.soundcloud.com/qdzBWHKcafdYwHWW7/',
+      'https://on.soundcloud.com/qdzBWHKcafdYwHWW7?ref=share',
+    ]) {
+      expect(isShortLink(link), link).toBe(true);
+    }
+    // The host alone is no link to anything, and the same path on the main
+    // site and on another one is no short link.
+    for (const link of [
+      'https://on.soundcloud.com',
+      'https://on.soundcloud.com/',
+      'https://soundcloud.com/qdzBWHKcafdYwHWW7',
+      'https://youtu.be/qdzBWHKcafdYwHWW7',
+      'not a link',
+    ]) {
+      expect(isShortLink(link), link).toBe(false);
     }
   });
 });
