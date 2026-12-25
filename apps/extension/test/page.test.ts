@@ -18,8 +18,9 @@ import {
   formItems,
   historyOf,
   justVideo,
-  menuItems,
+  menuDownload,
   openPage,
+  reviewDownload,
   reviewItems,
   reviewOf,
   settledView,
@@ -577,9 +578,14 @@ describe('justVideo and reviewItems', () => {
     // Nothing is said about a picture where the listing knew none.
     expect(items[1] && 'thumbnail' in items[1]).toBe(false);
   });
+
+  it('downloads a review under the name of its list, so that the app keeps the tracks together', () => {
+    const review = reviewOf(soulhack, []);
+    expect(reviewDownload(review)).toEqual({ items: reviewItems(review), batchTitle: 'Soulhack' });
+  });
 });
 
-describe('menuItems', () => {
+describe('menuDownload', () => {
   it('sends a track as it is, as one without tags, and asks nothing', async () => {
     const { source, asked } = fake({});
     for (const link of [
@@ -589,40 +595,42 @@ describe('menuItems', () => {
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=OLAK5uy_abc',
       'https://youtu.be/dQw4w9WgXcQ',
     ]) {
-      expect(await menuItems(source, link), link).toEqual([{ url: link, track: null }]);
+      // A track is no batch, so nothing is said of a name.
+      expect(await menuDownload(source, link), link).toEqual({ items: [{ url: link, track: null }] });
     }
     expect(asked).toEqual([]);
   });
 
-  it('looks a short link up first, as it may lead to a set: a track goes by its own address, and a set as its tracks', async () => {
+  it('looks a short link up first, as it may lead to a set: a track goes by its own address, and a set as its tracks under its name', async () => {
     const short = 'https://on.soundcloud.com/qdzBWHKcafdYwHWW7';
     // Sent as it was, the app would queue it under the short link and know
     // the track's own address only once the download began: asked for again
     // meanwhile, nothing would be found waiting, and it would be downloaded
     // twice.
     const track = fake({ probe: flickermood });
-    expect(await menuItems(track.source, short)).toEqual([{ url: flickermood.url, track: null }]);
+    expect(await menuDownload(track.source, short)).toEqual({ items: [{ url: flickermood.url, track: null }] });
     expect(track.asked).toEqual([`probe ${short}`]);
+    // A set is one batch, as from a review: sent under its own name.
     const set = fake({ probe: soulhack });
-    expect(await menuItems(set.source, short)).toEqual(reviewItems(reviewOf(soulhack, [])));
+    expect(await menuDownload(set.source, short)).toEqual(reviewDownload(reviewOf(soulhack, [])));
     expect(set.asked).toEqual([`probe ${short}`]);
   });
 
-  it('sends a set as its tracks that can be had, tagged as a review would suggest them', async () => {
+  it('sends a set as its tracks that can be had, tagged as a review would suggest them and under the set’s name', async () => {
     // A list is never sent as one link: one job is one track.
     const { source, asked } = fake({ probe: soulhack });
-    expect(await menuItems(source, soulhack.url)).toEqual(reviewItems(reviewOf(soulhack, [])));
+    expect(await menuDownload(source, soulhack.url)).toEqual(reviewDownload(reviewOf(soulhack, [])));
     expect(asked).toEqual([`probe ${soulhack.url}`]);
     const youtubeList = 'https://www.youtube.com/playlist?list=PLrAXtm';
-    expect(await menuItems(source, youtubeList)).toEqual(reviewItems(reviewOf(soulhack, [])));
+    expect(await menuDownload(source, youtubeList)).toEqual(reviewDownload(reviewOf(soulhack, [])));
     expect(asked.at(-1)).toBe(`probe ${youtubeList}`);
   });
 
   it('sends the track a link to a list turned out to lead to, at its own address', async () => {
     const { source } = fake({ probe: { ...flickermood, playlist: null } });
-    expect(await menuItems(source, 'https://soundcloud.com/discover/sets/charts-top:all-music:de')).toEqual([
-      { url: flickermood.url, track: null },
-    ]);
+    expect(await menuDownload(source, 'https://soundcloud.com/discover/sets/charts-top:all-music:de')).toEqual({
+      items: [{ url: flickermood.url, track: null }],
+    });
   });
 });
 

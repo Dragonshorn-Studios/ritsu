@@ -3,15 +3,15 @@
  * right-click on a link to a YouTube video, a SoundCloud track, or a playlist
  * or set of either sends it to Ritsu, and a badge on the toolbar icon says
  * whether that worked. A track is sent as it is; a list is read first and its
- * tracks sent one by one. Anything needing an explanation opens in the popup
- * instead.
+ * tracks sent together under the list's name. Anything needing an
+ * explanation opens in the popup instead.
  */
 import { siteOf, tooOldFor } from '@ritsu/protocol';
 
 import { extension } from '../shared/browser';
 import { LINK_MATCH_PATTERNS, classifyLink } from '../shared/links';
 import { RitsuConnection } from '../shared/native';
-import { menuItems } from '../popup/page';
+import { menuDownload } from '../popup/page';
 
 const MENU_ID = 'ritsu-download-link';
 /** How long the verdict stays on the badge. */
@@ -52,7 +52,8 @@ async function send(url: string) {
       }
     }
     // Without tags, the app works them out from the track's own metadata.
-    await connection.enqueue(await menuItems({ probe: (link) => connection.probe(link) }, url));
+    const { items, batchTitle } = await menuDownload({ probe: (link) => connection.probe(link) }, url);
+    await connection.enqueue(items, batchTitle);
     verdict = '✓';
   } catch (error) {
     console.error('Ritsu could not take the link', error);

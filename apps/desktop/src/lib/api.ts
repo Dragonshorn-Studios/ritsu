@@ -24,6 +24,7 @@ import type {
   LibraryTree,
   PlayerStatus,
   RegistrationStatus,
+  Removed,
   Rewritten,
   Settings,
   Snapshot,
@@ -70,7 +71,11 @@ export const api = {
   listJobs: (filter: JobList, limit = 100) => invoke<Job[]>('list_jobs', { filter, limit }),
   cancelJob: (id: number) => invoke<Job>('cancel_job', { id }),
   retryJob: (id: number) => invoke<Job>('retry_job', { id }),
-  removeJob: (id: number, deleteFile: boolean) => invoke<void>('remove_job', { id, deleteFile }),
+  /** Queues each of these downloads again, the failed and cancelled ones; one that is active or done is left as it is. Returns the ones queued again. */
+  retryJobs: (ids: number[]) => invoke<Job[]>('retry_jobs', { ids }),
+  removeJob: (id: number, deleteFile: boolean) => invoke<Removed>('remove_job', { id, deleteFile }),
+  /** Takes each of these off the list at once, deleting the files of those named in `deleteFiles`. Returns how many went, and the files that could not be deleted. */
+  removeJobs: (ids: number[], deleteFiles: number[]) => invoke<Removed>('remove_jobs', { ids, deleteFiles }),
   clearHistory: () => invoke<number>('clear_history'),
   /** Looks for the files of finished downloads where they are now; returns how many records changed. Each change arrives as a `jobs://updated` event. */
   reconcileHistory: () => invoke<number>('reconcile_history'),

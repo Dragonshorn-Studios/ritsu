@@ -301,4 +301,45 @@ mod tests {
         assert!(!reply.ok);
         assert_eq!(reply.id, None);
     }
+
+    #[test]
+    fn a_field_this_app_does_not_know_is_named_in_the_refusal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let service = Service::idle(crate::paths::AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        })
+        .unwrap();
+
+        // A newer extension may send a field of the download, or of the
+        // request, that this app has never heard of. The refusal names it,
+        // which is how the extension knows what to leave out to ask again.
+        let reply = respond(
+            &service,
+            br#"{"id":9,"type":"enqueue","items":[{"url":"https://youtu.be/x","track":null,"nonsense":true}]}"#,
+        )
+        .unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.id, Some(9));
+        let message = reply.error.expect("a refusal says why").message;
+        assert!(
+            message.starts_with("Ritsu did not understand that request (unknown field `nonsense`, expected one of `url`, `track`"),
+            "{message}"
+        );
+
+        let reply = respond(
+            &service,
+            br#"{"id":9,"type":"enqueue","items":[{"url":"https://youtu.be/x","track":null}],"nonsense":true}"#,
+        )
+        .unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.id, Some(9));
+        assert_eq!(
+            reply.error.map(|error| error.message),
+            Some(
+                "Ritsu did not understand that request (unknown field `nonsense`, expected one of `id`, `items`, `batchTitle`)."
+                    .to_string()
+            )
+        );
+    }
 }

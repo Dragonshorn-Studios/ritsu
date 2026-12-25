@@ -66,11 +66,29 @@ function omitUnsent(items: EnqueueItem[]): EnqueueItem[] {
   });
 }
 
-/** A field of a download that an app from before it was known refuses. */
-type Refused = 'cover' | 'coverUrl';
+/**
+ * The fields an app may be from before, in the order the app learned them,
+ * each with where it is sent: on each download, or on the request itself.
+ * An app that does not know one learned nothing after it either, so a
+ * refusal takes that one and every one after it off.
+ */
+const LEARNED = [
+  { field: 'cover', of: 'item' },
+  { field: 'coverUrl', of: 'item' },
+  { field: 'batchTitle', of: 'request' },
+] as const;
+
+type Learned = (typeof LEARNED)[number];
+/** A field that an app from before it was known refuses. */
+type Refused = Learned['field'];
+/** One of them that is sent on each download. */
+type ItemField = Extract<Learned, { of: 'item' }>['field'];
+
+const ofAnItem = (field: Refused): field is ItemField =>
+  LEARNED.some((learned) => learned.field === field && learned.of === 'item');
 
 /** Takes fields off every item, for an app that refused them. */
-function without(items: EnqueueItem[], fields: readonly Refused[]): EnqueueItem[] {
+function without(items: EnqueueItem[], fields: readonly ItemField[]): EnqueueItem[] {
   return items.map((item) => {
     const kept: EnqueueItem = { ...item };
     for (const field of fields) {
@@ -80,16 +98,24 @@ function without(items: EnqueueItem[], fields: readonly Refused[]): EnqueueItem[
   });
 }
 
+/** What to leave out for an app that refused a field: that one, and every one the app learned after. */
+function since(field: Refused): Refused[] {
+  const fields: readonly Refused[] = LEARNED.map((learned) => learned.field);
+  return fields.slice(fields.indexOf(field));
+}
+
 /** The field an older app refused for being unknown to it, when its error says which; `null` for any other failure. */
 function refusedField(code: string, message: string): Refused | null {
   if (code !== 'invalid_request') {
     return null;
   }
   // Spelled with the backtick that follows the name, so that `cover` is not `coverUrl`.
-  if (message.includes('unknown field `cover`')) {
-    return 'cover';
+  for (const { field } of LEARNED) {
+    if (message.includes(`unknown field \`${field}\``)) {
+      return field;
+    }
   }
-  return message.includes('unknown field `coverUrl`') ? 'coverUrl' : null;
+  return null;
 }
 
 /** What the browser said when the port broke off, in words. */
@@ -157,8 +183,17 @@ export class RitsuConnection {
     return this.request({ type: 'probe', url }, probeResultSchema);
   }
 
-  async enqueue(items: EnqueueItem[]): Promise<Job[]> {
+  /**
+   * Queues downloads. Those sent under a name, a review's tracks for
+   * instance, are queued by the app as one batch, so that its window lists
+   * them together. An app from before a field refuses it before queueing
+   * anything, and is asked once more without it, without the fields it
+   * learned after it and without the name: the downloads still go through.
+   */
+  async enqueue(items: EnqueueItem[], batchTitle?: string): Promise<Job[]> {
     const prepared = omitUnsent(items);
+    // What is sent is what the app keeps: a name with nothing but spaces around it is no name.
+    const title = batchTitle?.trim() || undefined;
     const sends: Refused[] = [];
     if (prepared.some((item) => item.cover !== undefined)) {
       sends.push('cover');
@@ -166,18 +201,28 @@ export class RitsuConnection {
     if (prepared.some((item) => item.coverUrl !== undefined)) {
       sends.push('coverUrl');
     }
+    if (title !== undefined) {
+      sends.push('batchTitle');
+    }
     try {
-      return await this.request({ type: 'enqueue', items: prepared }, jobList, { sends });
+      // The downloads go before the name. An app names the first field it
+      // does not know, in the order sent, so one from before both refuses a
+      // download's field first, and the name goes with it in the asking again.
+      return await this.request({ type: 'enqueue', items: prepared, ...(title ? { batchTitle: title } : {}) }, jobList, { sends });
     } catch (error) {
       // An app from before a field rejects it at deserialization (before
       // queueing anything): ask once more without it, and without whatever
       // came after it, so that downloads still go through.
       const refused = error instanceof RitsuError ? refusedField(error.code, error.message) : null;
-      const gone: Refused[] = refused === 'cover' ? ['cover', 'coverUrl'] : refused === 'coverUrl' ? ['coverUrl'] : [];
+      const gone = refused ? since(refused) : [];
       if (!gone.some((field) => sends.includes(field))) {
         throw error;
       }
-      return this.request({ type: 'enqueue', items: without(prepared, gone) }, jobList);
+      // The name is the newest of these fields, so an app that refused any of
+      // them is from before it as well: it is left off every time. A field
+      // learned after the name would need the name kept when that field alone
+      // is refused.
+      return this.request({ type: 'enqueue', items: without(prepared, gone.filter(ofAnItem)) }, jobList);
     }
   }
 

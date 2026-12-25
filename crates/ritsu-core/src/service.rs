@@ -28,7 +28,7 @@ use crate::mediamonkey::{self, MediaMonkey};
 use crate::metadata;
 use crate::model::{
     EnqueueItem, FileLocation, Job, JobSource, JobStatus, NativeRequest, OriginalArtistCandidate,
-    PlaylistEntry, ProbeResult, TrackMeta,
+    PlaylistEntry, ProbeResult, Removed, TrackMeta,
 };
 use crate::musicbrainz::{self, Lookup, ReleaseDetails, TrackMatch};
 use crate::paths::{is_dev_build, AppPaths};
@@ -43,6 +43,10 @@ use crate::util::{
 
 /// Cap on how many tracks one playlist enqueue submits.
 pub const MAX_PLAYLIST_ENTRIES: usize = 500;
+
+/// The most characters a batch may be named by, as the protocol says of the
+/// name an extension sends.
+pub const MAX_BATCH_TITLE: usize = 1000;
 
 /// How many candidates for the original artist of a song are offered.
 const ORIGINAL_ARTIST_CANDIDATES: usize = 6;
@@ -539,6 +543,19 @@ impl Service {
     /// followed first, at the cost of asking the engine, so that the job is
     /// known by the track's own address from the start.
     pub fn enqueue(&self, items: &[EnqueueItem], source: JobSource) -> Result<Vec<Job>> {
+        self.enqueue_batch(items, source, None)
+    }
+
+    /// As [`enqueue`](Self::enqueue), for tracks that are one batch, as the
+    /// tracks of a playlist or an album are: they are queued under one name,
+    /// so that the queue can list them together. A name with nothing in it
+    /// makes no batch.
+    pub fn enqueue_batch(
+        &self,
+        items: &[EnqueueItem],
+        source: JobSource,
+        title: Option<&str>,
+    ) -> Result<Vec<Job>> {
         let drafts = items
             .iter()
             .take(MAX_PLAYLIST_ENTRIES)
@@ -567,7 +584,7 @@ impl Service {
                 Ok(job)
             })
             .collect::<Result<Vec<_>>>()?;
-        self.enqueue_drafts(drafts, None)
+        self.enqueue_drafts(drafts, title)
     }
 
     /// Queues the tracks of a playlist as individual jobs that share a batch.
@@ -619,17 +636,47 @@ impl Service {
         address_following(raw_url, |link| self.engine.resolve()?.lookup(link, 1))
     }
 
-    /// Saves new jobs, skipping videos that are already waiting.
-    fn enqueue_drafts(&self, drafts: Vec<Job>, batch: Option<&str>) -> Result<Vec<Job>> {
+    /// Saves new jobs, skipping videos that are already waiting. Those sent
+    /// under a name are one batch, which the window lists under it: the name
+    /// is kept as it reads, a name with nothing in it makes no batch, and one
+    /// too long is refused, as a tag too long is. A list sent again while
+    /// some of its tracks are still waiting is the batch they are in: one of
+    /// its own would be listed beside it, under the same name.
+    fn enqueue_drafts(&self, drafts: Vec<Job>, name: Option<&str>) -> Result<Vec<Job>> {
         self.library()?;
         self.engine.resolve()?;
 
-        let batch_id = batch.map(|_| uuid::Uuid::new_v4().to_string());
+        let batch = match name.map(str::trim) {
+            None | Some("") => None,
+            Some(title) if title.chars().count() > MAX_BATCH_TITLE => {
+                return Err(Error::invalid_request(format!(
+                    "The name is too long ({MAX_BATCH_TITLE} characters at most)."
+                )))
+            }
+            Some(title) => Some(title),
+        };
+        // Asked for before anything is saved, as which batch the rest join
+        // depends on it: a track queued before the first one found waiting
+        // would be of another batch.
+        let waiting: Vec<Option<Job>> = drafts
+            .iter()
+            .map(|draft| self.db.find_active_by_url(&draft.url))
+            .collect::<Result<_>>()?;
+        let batch_id = match batch {
+            // The batch of the first of the list's tracks waiting under this name.
+            Some(title) => waiting
+                .iter()
+                .flatten()
+                .find(|job| job.batch_title.as_deref() == Some(title))
+                .and_then(|job| job.batch_id.clone())
+                .or_else(|| Some(uuid::Uuid::new_v4().to_string())),
+            None => None,
+        };
         let mut jobs = Vec::new();
         let mut added = false;
-        for mut draft in drafts {
+        for (mut draft, waiting) in drafts.into_iter().zip(waiting) {
             // A video already waiting is not queued twice.
-            if let Some(existing) = self.db.find_active_by_url(&draft.url)? {
+            if let Some(existing) = waiting {
                 jobs.push(existing);
                 continue;
             }
@@ -653,10 +700,17 @@ impl Service {
     /// file can make it: one whose file has moved or gone since says so,
     /// rather than pointing at a file that is no longer there. A record that
     /// cannot be brought up to date comes as it is: one such must not keep
-    /// the window from starting.
+    /// the window from starting. The list is never cut inside a batch: the
+    /// window lists a batch under one name and acts on all of it, so the rest
+    /// of every batch the list touches comes with it, past the limit; and a
+    /// batch still in the queue brings its downloaded tracks with it, brought
+    /// up to date as they are in the list of finished downloads.
     pub fn jobs(&self, filter: JobFilter, limit: usize) -> Result<Vec<Job>> {
         let mut jobs = self.db.list(filter, limit.clamp(1, 500))?;
-        if filter == JobFilter::Finished {
+        jobs.extend(self.db.batch_mates(&jobs, filter)?);
+        // A downloaded track is brought up to date wherever it comes from.
+        let downloaded = jobs.iter().any(|job| job.status == JobStatus::Done);
+        if filter == JobFilter::Finished || downloaded {
             let library = self.library().ok();
             let mut owners = Owners::of(&self.db.finished_with_files()?, library.as_ref());
             jobs.retain_mut(|job| {
@@ -1160,20 +1214,90 @@ impl Service {
                 "That download is still in the queue.",
             ));
         }
-        job.set_status(JobStatus::Queued);
-        job.finished_at = None;
-        job.progress = 0.0;
-        job.file_path = None;
-        job.moved_to = None;
-        job.file_location = None;
-        self.db.update(&job)?;
+        self.requeue(&mut job)?;
         self.queue.wake();
         self.emit_job(&job)?;
         self.emit(JOBS_CHANGED, "");
         Ok(job)
     }
 
-    pub fn remove(&self, id: i64, delete_file: bool) -> Result<()> {
+    /// Queues each of these downloads again that failed or was cancelled: the
+    /// missed tracks of an album, at once, up to [`MAX_PLAYLIST_ENTRIES`] of
+    /// them. One still in the queue and one already downloaded is left as it
+    /// is, as is one no longer in the list. The queue is woken once; the
+    /// window is told of each download, and once that the list changed. What
+    /// was queued again is returned.
+    pub fn retry_many(&self, ids: &[i64]) -> Result<Vec<Job>> {
+        let mut jobs = Vec::new();
+        let outcome =
+            ids.iter()
+                .copied()
+                .take(MAX_PLAYLIST_ENTRIES)
+                .try_for_each(|id| -> Result<()> {
+                    let Some(mut job) = self.db.get(id)? else {
+                        return Ok(());
+                    };
+                    if !matches!(job.status, JobStatus::Failed | JobStatus::Cancelled) {
+                        return Ok(());
+                    }
+                    self.requeue(&mut job)?;
+                    self.emit_job(&job)?;
+                    jobs.push(job);
+                    Ok(())
+                });
+        if let Err(error) = &outcome {
+            log::warn!(
+                "only {} of {} downloads were queued again: {error}",
+                jobs.len(),
+                ids.len().min(MAX_PLAYLIST_ENTRIES)
+            );
+        }
+        // Whatever was queued again is woken and told of, however the rest went.
+        if jobs.is_empty() {
+            return outcome.map(|()| jobs);
+        }
+        self.queue.wake();
+        self.emit(JOBS_CHANGED, "");
+        outcome.map_err(|error| {
+            Self::stopped_part_way(
+                error,
+                format!(
+                    "{} of {} downloads were queued again",
+                    jobs.len(),
+                    ids.len().min(MAX_PLAYLIST_ENTRIES)
+                ),
+            )
+        })?;
+        Ok(jobs)
+    }
+
+    /// The error that stopped an operation on several downloads part-way,
+    /// with what was done by then said first: the error alone would leave
+    /// that untold, and what was done is not undone.
+    fn stopped_part_way(error: Error, done: String) -> Error {
+        Error::new(
+            error.code,
+            format!("{done}. The rest were left as they are. ({error})"),
+        )
+    }
+
+    /// Puts a download back in the queue with nothing left of where its
+    /// attempt got to: its finish time, progress, file, where a player filed
+    /// it and its error. What the attempt found out about the track stays, its
+    /// own address and its tags included, so it is not looked up again. Saves that.
+    fn requeue(&self, job: &mut Job) -> Result<()> {
+        job.set_status(JobStatus::Queued);
+        job.finished_at = None;
+        job.progress = 0.0;
+        job.file_path = None;
+        job.moved_to = None;
+        self.db.update(job)
+    }
+
+    /// Takes a download off the list, its file too when asked and it is
+    /// Ritsu's to delete. A download still in the queue is left alone: it has
+    /// to be cancelled first. Says the file when it could not be deleted.
+    pub fn remove(&self, id: i64, delete_file: bool) -> Result<Removed> {
         let _guard = self.library_write_lock.lock().expect("library write lock");
         let job = self.job(id)?;
         if job.status.is_active() {
@@ -1181,21 +1305,102 @@ impl Service {
                 "Cancel the download before removing it.",
             ));
         }
-        if delete_file {
-            if let (Some(file), Ok(library)) = (job.file_path.as_deref(), self.library()) {
-                if let Ok(path) = library.resolve(file) {
-                    if fs::remove_file(&path).is_ok() {
-                        crate::library::prune_empty_folders(
-                            &library.root,
-                            path.parent().unwrap_or(&path),
-                        );
-                    }
-                }
-            }
-        }
-        self.db.delete(id)?;
+        let removed = self.take_off(&job, delete_file)?;
         self.emit(JOBS_CHANGED, "");
-        Ok(())
+        Ok(removed)
+    }
+
+    /// Takes each of these downloads off the list at once, the tracks of an
+    /// album for instance, up to [`MAX_PLAYLIST_ENTRIES`] of them, deleting
+    /// the files of those named in `delete_files`: as [`remove`](Self::remove)
+    /// each, but the window is told once, however many went. One still in the
+    /// queue, and one no longer in the list, is left as it is. Should one
+    /// fail, those before it are off the list all the same, and are told of;
+    /// the error says how many went, and how many of their files stayed.
+    pub fn remove_many(&self, ids: &[i64], delete_files: &[i64]) -> Result<Removed> {
+        let _guard = self.library_write_lock.lock().expect("library write lock");
+        let mut removed = Removed::default();
+        let outcome =
+            ids.iter()
+                .copied()
+                .take(MAX_PLAYLIST_ENTRIES)
+                .try_for_each(|id| -> Result<()> {
+                    let Some(job) = self.db.get(id)? else {
+                        return Ok(());
+                    };
+                    if job.status.is_active() {
+                        return Ok(());
+                    }
+                    let one = self.take_off(&job, delete_files.contains(&job.id))?;
+                    removed.removed += one.removed;
+                    removed.undeleted.extend(one.undeleted);
+                    Ok(())
+                });
+        // Whatever was taken off is told of, however the rest went.
+        if removed.removed > 0 {
+            self.emit(JOBS_CHANGED, "");
+        }
+        if let Err(error) = &outcome {
+            log::warn!(
+                "only {} of {} downloads were taken off the list: {error}",
+                removed.removed,
+                ids.len().min(MAX_PLAYLIST_ENTRIES)
+            );
+        }
+        outcome.map_err(|error| {
+            let asked = ids.len().min(MAX_PLAYLIST_ENTRIES);
+            let mut said = format!("{} of {asked} downloads were taken off the list", removed.removed);
+            match removed.undeleted.len() {
+                0 => {}
+                1 => said.push_str(", the file of one of them not deleted, as it may be open in another program"),
+                many => said.push_str(&format!(
+                    ", the files of {many} of them not deleted, as they may be open in another program"
+                )),
+            }
+            Self::stopped_part_way(error, said)
+        })?;
+        Ok(removed)
+    }
+
+    /// Takes one download off the list, its file too when asked. Nothing is
+    /// told to the window: the caller says once for all it takes off.
+    fn take_off(&self, job: &Job, delete_file: bool) -> Result<Removed> {
+        let undeleted = if delete_file {
+            self.delete_file_of(job).into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        self.db.delete(job.id)?;
+        Ok(Removed {
+            removed: 1,
+            undeleted,
+        })
+    }
+
+    /// Deletes a finished download's file, when it is Ritsu's to: only one
+    /// still in the music folder is, as one a player has filed elsewhere is
+    /// the player's now. Says where the file is when it could not be deleted,
+    /// as one open in another program cannot be. A file that is not there
+    /// says nothing, as there is nothing to delete.
+    fn delete_file_of(&self, job: &Job) -> Option<String> {
+        let file = job.file_path.as_deref()?;
+        let library = self.library().ok()?;
+        let Ok(path) = library.resolve(file) else {
+            return None;
+        };
+        if let Err(error) = fs::remove_file(&path) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return None;
+            }
+            // The record goes with the next line, so the file is named here, not only the job.
+            log::warn!(
+                "could not delete the file {file:?} of job {}: {error}",
+                job.id
+            );
+            return Some(path.to_string_lossy().into_owned());
+        }
+        crate::library::prune_empty_folders(&library.root, path.parent().unwrap_or(&path));
+        None
     }
 
     pub fn clear_history(&self) -> Result<usize> {
@@ -1430,9 +1635,13 @@ impl Service {
                 "sites": SITES,
             })),
             NativeRequest::Probe { url, .. } => Ok(serde_json::to_value(self.probe(&url)?)?),
-            NativeRequest::Enqueue { items, .. } => Ok(serde_json::to_value(
-                self.enqueue(&items, JobSource::Extension)?,
-            )?),
+            NativeRequest::Enqueue {
+                items, batch_title, ..
+            } => Ok(serde_json::to_value(self.enqueue_batch(
+                &items,
+                JobSource::Extension,
+                batch_title.as_deref(),
+            )?)?),
             NativeRequest::Jobs { ids, .. } => Ok(serde_json::to_value(self.jobs_by_ids(&ids)?)?),
             NativeRequest::History { urls, .. } => Ok(serde_json::to_value(self.history(&urls)?)?),
             NativeRequest::Cancel { job_id, .. } => Ok(serde_json::to_value(self.cancel(job_id)?)?),
@@ -1918,6 +2127,557 @@ mod tests {
         // A queued job is active, so it cannot be retried again.
         assert!(service.retry(job.id).is_err());
         assert!(service.remove(job.id, false).is_err());
+    }
+
+    #[test]
+    fn the_missed_tracks_of_an_album_are_queued_again_at_once_and_no_other() {
+        let service = service();
+        let of_album = |url: &str, status: JobStatus| {
+            let mut job = Job::new(url, JobSource::App);
+            job.batch_id = Some("one-album".into());
+            job.batch_title = Some("Virtual Paradise".into());
+            job.set_status(status);
+            // A download that failed while it was tagged has its file already,
+            // and one that was cancelled got part of the way.
+            match status {
+                JobStatus::Failed => {
+                    job.error = Some("The download failed".into());
+                    job.file_path = Some("half-tagged.mp3".into());
+                    job.moved_to = Some(r"D:\Elsewhere\half-tagged.mp3".into());
+                }
+                JobStatus::Done => job.file_path = Some("a.mp3".into()),
+                JobStatus::Cancelled => job.progress = 0.4,
+                _ => {}
+            }
+            service.db.insert(&job).unwrap()
+        };
+        let failed = of_album("https://youtu.be/failed", JobStatus::Failed);
+        let cancelled = of_album("https://youtu.be/cancelled", JobStatus::Cancelled);
+        let done = of_album("https://youtu.be/done", JobStatus::Done);
+        let waiting = of_album("https://youtu.be/waiting", JobStatus::Queued);
+        let downloading = of_album("https://youtu.be/downloading", JobStatus::Downloading);
+
+        let mut events = service.subscribe();
+        let retried = service
+            .retry_many(&[
+                failed.id,
+                999_999,
+                done.id,
+                cancelled.id,
+                downloading.id,
+                waiting.id,
+            ])
+            .unwrap();
+        // Only the two that were missed, in the order asked for, each back in
+        // the queue with nothing left of where its attempt got to.
+        assert_eq!(
+            retried.iter().map(|job| job.id).collect::<Vec<_>>(),
+            [failed.id, cancelled.id]
+        );
+        for job in &retried {
+            assert_eq!(job.status, JobStatus::Queued);
+            assert_eq!(job.progress, 0.0);
+            assert!(
+                job.finished_at.is_none()
+                    && job.error.is_none()
+                    && job.file_path.is_none()
+                    && job.moved_to.is_none()
+            );
+            // Still of its album.
+            assert_eq!(job.batch_id.as_deref(), Some("one-album"));
+        }
+        // The same is what is saved.
+        let again = service.job(failed.id).unwrap();
+        assert_eq!(again.status, JobStatus::Queued);
+        assert!(
+            again.finished_at.is_none()
+                && again.error.is_none()
+                && again.file_path.is_none()
+                && again.moved_to.is_none()
+        );
+        assert_eq!(service.job(cancelled.id).unwrap().progress, 0.0);
+        // The others are as they were.
+        assert_eq!(service.job(done.id).unwrap().status, JobStatus::Done);
+        assert_eq!(
+            service.job(done.id).unwrap().file_path.as_deref(),
+            Some("a.mp3")
+        );
+        assert_eq!(service.job(waiting.id).unwrap().status, JobStatus::Queued);
+        assert_eq!(
+            service.job(downloading.id).unwrap().status,
+            JobStatus::Downloading
+        );
+        // The window is told of each, in the order asked for, and once that
+        // the list changed.
+        let mut told = Vec::new();
+        while let Ok((topic, payload)) = events.try_recv() {
+            told.push((topic, payload));
+        }
+        let topics: Vec<&str> = told.iter().map(|(topic, _)| topic.as_str()).collect();
+        assert_eq!(topics, [JOBS_UPDATED, JOBS_UPDATED, JOBS_CHANGED]);
+        let told_of: Vec<(i64, JobStatus)> = told
+            .iter()
+            .take(2)
+            .map(|(_, payload)| serde_json::from_str::<Job>(payload).unwrap())
+            .map(|job| (job.id, job.status))
+            .collect();
+        assert_eq!(
+            told_of,
+            [
+                (failed.id, JobStatus::Queued),
+                (cancelled.id, JobStatus::Queued)
+            ]
+        );
+
+        // Asked for twice over, a download is queued once.
+        let twice = of_album("https://youtu.be/twice", JobStatus::Failed);
+        let mut events = service.subscribe();
+        assert_eq!(service.retry_many(&[twice.id, twice.id]).unwrap().len(), 1);
+        let mut told = Vec::new();
+        while let Ok((topic, _)) = events.try_recv() {
+            told.push(topic);
+        }
+        assert_eq!(told, [JOBS_UPDATED, JOBS_CHANGED]);
+
+        // With nothing to queue again, nothing is done, and that is no error.
+        let mut events = service.subscribe();
+        assert!(service.retry_many(&[done.id, 999_999]).unwrap().is_empty());
+        assert!(service.retry_many(&[]).unwrap().is_empty());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn tracks_the_extension_sends_as_one_album_are_queued_as_one_batch() {
+        let service = ready();
+        let sent = |title: Option<&str>, tag: &str| NativeRequest::Enqueue {
+            id: 1,
+            items: vec![
+                item(&format!("https://soundcloud.com/forss/{tag}-1")),
+                item(&format!("https://soundcloud.com/forss/{tag}-2")),
+            ],
+            batch_title: title.map(str::to_string),
+        };
+        // Each asking is for other tracks: a track already waiting is not
+        // queued twice, so the same two could only ever answer the first time.
+        let queued = |title: Option<&str>, tag: &str| -> Vec<Job> {
+            serde_json::from_value(service.handle_native(sent(title, tag)).unwrap()).unwrap()
+        };
+        let jobs = queued(Some("Soulhack"), "album");
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].batch_title.as_deref(), Some("Soulhack"));
+        assert!(
+            jobs[0].batch_id.is_some() && jobs[0].batch_id == jobs[1].batch_id,
+            "the two are of one batch"
+        );
+        let soulhack = jobs;
+        // Said with nothing in it, and not said: no batch, as tracks sent one
+        // by one have none.
+        for (none, tag) in [(None, "unsaid"), (Some("  "), "blank")] {
+            let jobs = queued(none, tag);
+            assert_eq!(jobs.len(), 2, "{tag}");
+            assert!(
+                jobs.iter()
+                    .all(|job| job.batch_id.is_none() && job.batch_title.is_none()),
+                "{tag}"
+            );
+        }
+        // Kept as it reads. Another batch is its own: the window tells batches
+        // apart by this alone.
+        let jobs = queued(Some("  Padded  "), "padded");
+        assert_eq!(jobs[0].batch_title.as_deref(), Some("Padded"));
+        assert_ne!(jobs[0].batch_id, soulhack[0].batch_id);
+        // Too long is refused, and nothing is queued.
+        let waiting = service.db.list(JobFilter::Active, 100).unwrap().len();
+        let error = service
+            .handle_native(sent(Some(&"x".repeat(1001)), "long"))
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::ErrorCode::InvalidRequest);
+        assert_eq!(
+            error.message,
+            "The name is too long (1000 characters at most)."
+        );
+        assert_eq!(
+            service.db.list(JobFilter::Active, 100).unwrap().len(),
+            waiting
+        );
+
+        // The window's own playlist is under the same rule: a name with
+        // nothing in it makes no batch, and one is kept as it reads.
+        let window = |url: &str| PlaylistEntry {
+            url: url.into(),
+            title: "Forss - City Ports".into(),
+            channel: Some("Forss".into()),
+            duration_sec: Some(142),
+            track: TrackMeta::pending(),
+            cover: None,
+            thumbnail: None,
+            unavailable_reason: None,
+        };
+        let blank = [window("https://soundcloud.com/forss/window-1")];
+        let jobs = service
+            .enqueue_playlist("   ", &blank, JobSource::App)
+            .unwrap();
+        assert!(jobs.iter().all(|job| job.batch_id.is_none()));
+        let named = [
+            window("https://soundcloud.com/forss/window-2"),
+            window("https://soundcloud.com/forss/window-3"),
+        ];
+        let jobs = service
+            .enqueue_playlist(" Soulhack ", &named, JobSource::App)
+            .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs
+            .iter()
+            .all(|job| job.batch_title.as_deref() == Some("Soulhack")));
+        assert!(jobs[0].batch_id.is_some() && jobs[0].batch_id == jobs[1].batch_id);
+
+        // As an extension that predates the name says it.
+        let said: NativeRequest = serde_json::from_str(
+            r#"{"id": 7, "type": "enqueue", "items": [{"url": "https://soundcloud.com/forss/third", "track": null}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            said,
+            NativeRequest::Enqueue {
+                batch_title: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_list_sent_again_while_its_tracks_are_still_waiting_joins_their_batch() {
+        let service = ready();
+        let tracks = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| item(&format!("https://soundcloud.com/forss/{name}")))
+                .collect::<Vec<_>>()
+        };
+        let send = |names: &[&str], title: &str| {
+            service
+                .enqueue_batch(&tracks(names), JobSource::Extension, Some(title))
+                .unwrap()
+        };
+        let batches = |jobs: &[Job]| {
+            jobs.iter()
+                .map(|job| job.batch_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let first = send(&["one", "two", "three"], "Soulhack");
+        let soulhack = first[0].batch_id.clone().unwrap();
+        // The first track's download failed; the other two are still waiting.
+        let mut failed = service.job(first[0].id).unwrap();
+        failed.set_status(JobStatus::Failed);
+        service.db.update(&failed).unwrap();
+
+        // Sent again as a whole: the failed track is queued afresh, and in
+        // the batch the other two never left, rather than in one of the same
+        // name beside it.
+        let again = send(&["one", "two", "three"], "Soulhack");
+        assert_ne!(again[0].id, first[0].id);
+        assert_eq!(again[0].status, JobStatus::Queued);
+        assert_eq!(batches(&again), vec![Some(soulhack.clone()); 3]);
+        assert_eq!(again[0].batch_title.as_deref(), Some("Soulhack"));
+        let waiting = service.db.list(JobFilter::Active, 100).unwrap();
+        assert_eq!(
+            waiting
+                .iter()
+                .filter(|job| job.batch_id.as_deref() == Some(&soulhack))
+                .count(),
+            3
+        );
+
+        // A track that comes before the first one found waiting, so one
+        // queued before the batch could be known: of that batch all the same.
+        let more = send(&["four", "two"], "Soulhack");
+        assert_eq!(batches(&more), vec![Some(soulhack.clone()); 2]);
+
+        // Under another name it is another batch, whatever of it is waiting:
+        // the name is what the window tells batches apart by. The track that
+        // was waiting stays where it was.
+        let other = send(&["five", "two"], "Soulhack (deluxe)");
+        assert_eq!(other[0].batch_title.as_deref(), Some("Soulhack (deluxe)"));
+        assert_ne!(other[0].batch_id.as_deref(), Some(soulhack.as_str()));
+        assert_eq!(other[1].id, first[1].id);
+        assert_eq!(other[1].batch_title.as_deref(), Some("Soulhack"));
+
+        // A track waiting in no batch, as one sent on its own is, makes the
+        // list no joiner.
+        service
+            .enqueue(&tracks(&["loose"]), JobSource::Extension)
+            .unwrap();
+        let beside = send(&["loose", "six"], "Sixes");
+        assert_eq!(beside[0].batch_id, None);
+        assert_eq!(batches(&beside[1..]), [beside[1].batch_id.clone()]);
+        assert_ne!(beside[1].batch_id.as_deref(), Some(soulhack.as_str()));
+        assert_eq!(beside[1].batch_title.as_deref(), Some("Sixes"));
+    }
+
+    #[test]
+    fn the_tracks_of_an_album_are_taken_off_the_list_at_once_and_only_the_files_named_with_them() {
+        let dir = TempDir::new().unwrap();
+        let (service, first) = filed_download(dir.path(), "album");
+        let music = PathBuf::from(service.settings().library_dir.expect("a music folder"));
+        // A second track filed, a third that failed, and a fourth still
+        // waiting: one album. A track on its own is filed too.
+        let mut second = first.clone();
+        second.url = "https://youtu.be/second".into();
+        second.file_path = Some("Artist/Album/02 - Song.mp3".into());
+        second.batch_id = Some("one-album".into());
+        second.batch_title = Some("Album".into());
+        let mut failed = first.clone();
+        failed.url = "https://youtu.be/failed".into();
+        failed.file_path = None;
+        failed.batch_id = second.batch_id.clone();
+        failed.batch_title = Some("Album".into());
+        failed.set_status(JobStatus::Failed);
+        let mut waiting = first.clone();
+        waiting.url = "https://youtu.be/waiting".into();
+        waiting.file_path = None;
+        waiting.batch_id = second.batch_id.clone();
+        waiting.batch_title = Some("Album".into());
+        waiting.set_status(JobStatus::Queued);
+        // A track on its own, filed too.
+        let mut loose = first.clone();
+        loose.url = "https://youtu.be/loose".into();
+        loose.file_path = Some("Artist/Loose/01 - Song.mp3".into());
+        fs::write(music.join("Artist/Album/02 - Song.mp3"), b"ID3").unwrap();
+        fs::create_dir_all(music.join("Artist/Loose")).unwrap();
+        fs::write(music.join("Artist/Loose/01 - Song.mp3"), b"ID3").unwrap();
+        let second = service.db.insert(&second).unwrap();
+        let failed = service.db.insert(&failed).unwrap();
+        let waiting = service.db.insert(&waiting).unwrap();
+        let loose = service.db.insert(&loose).unwrap();
+
+        let first_file = music.join("Artist/Album/01 - Song.mp3");
+        let second_file = music.join("Artist/Album/02 - Song.mp3");
+        let mut events = service.subscribe();
+        // Asked for out of order, with an id of nothing and the waiting track
+        // among them; the first track's file named for deletion, not the
+        // second's.
+        let removed = service
+            .remove_many(
+                &[second.id, 999_999, failed.id, first.id, waiting.id],
+                &[failed.id, first.id],
+            )
+            .unwrap();
+        assert_eq!(
+            removed,
+            Removed {
+                removed: 3,
+                undeleted: Vec::new()
+            }
+        );
+        assert!(!first_file.exists());
+        assert!(second_file.exists(), "its file was not named");
+        assert!(service.job(first.id).is_err() && service.job(second.id).is_err());
+        assert!(service.job(failed.id).is_err());
+        // Left alone: the track still in the queue, and the one not asked for.
+        assert_eq!(service.job(waiting.id).unwrap().status, JobStatus::Queued);
+        assert!(service.job(loose.id).is_ok());
+        // Told once, however many went.
+        let mut told = Vec::new();
+        while let Ok((topic, _)) = events.try_recv() {
+            told.push(topic);
+        }
+        assert_eq!(told, [JOBS_CHANGED]);
+
+        // Again: nothing is left to take off, and nothing is said.
+        let mut events = service.subscribe();
+        assert_eq!(
+            service
+                .remove_many(&[first.id, waiting.id], &[first.id])
+                .unwrap(),
+            Removed::default()
+        );
+        assert!(events.try_recv().is_err());
+        assert!(second_file.exists());
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_nothing_to_say_when_its_deletion_is_asked_for() {
+        let dir = TempDir::new().unwrap();
+        let (service, job) = filed_download(dir.path(), "gone");
+        fs::remove_file(
+            dir.path()
+                .join("music/Ritsu Downloads/Artist/Album/01 - Song.mp3"),
+        )
+        .unwrap();
+        assert_eq!(
+            service.remove(job.id, true).unwrap(),
+            Removed {
+                removed: 1,
+                undeleted: Vec::new()
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_deleted_is_said_rather_than_forgotten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TempDir::new().unwrap();
+        let (service, job) = filed_download(dir.path(), "held");
+        // A second download filed beside it, so that the two can be taken off
+        // at once as the tracks of an album are.
+        let mut second = job.clone();
+        second.url = "https://youtu.be/held-too".into();
+        second.file_path = Some("Artist/Album/02 - Song.mp3".into());
+        let second_file = dir
+            .path()
+            .join("music/Ritsu Downloads/Artist/Album/02 - Song.mp3");
+        fs::write(&second_file, b"ID3").unwrap();
+        let second = service.db.insert(&second).unwrap();
+        let file = dir
+            .path()
+            .join("music/Ritsu Downloads/Artist/Album/01 - Song.mp3");
+        // Held the way a player or the preview pane holds one: no other
+        // program may delete it meanwhile.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let held_too = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&second_file)
+            .unwrap();
+        let removed = service.remove(job.id, true).unwrap();
+        assert_eq!(removed.removed, 1);
+        assert_eq!(removed.undeleted.len(), 1);
+        assert!(removed.undeleted[0].ends_with("Artist\\Album\\01 - Song.mp3"));
+        assert!(file.exists());
+        // Taken off at once with another, as the tracks of an album are, it is
+        // said all the same, and taken off the list all the same.
+        let removed = service
+            .remove_many(&[second.id, 999_999], &[second.id, 999_999])
+            .unwrap();
+        assert_eq!(removed.removed, 1);
+        assert_eq!(removed.undeleted.len(), 1);
+        assert!(removed.undeleted[0].ends_with("Artist\\Album\\02 - Song.mp3"));
+        assert!(second_file.exists());
+        drop((held, held_too));
+        assert!(service.job(job.id).is_err() && service.job(second.id).is_err());
+    }
+
+    #[test]
+    fn a_list_is_never_cut_inside_a_batch() {
+        let service = ready();
+        let mut next = 1;
+        let mut insert = |batch: Option<&str>, status: JobStatus, finished_at: Option<i64>| {
+            let mut job = Job::new(
+                format!("https://youtu.be/{}-{}", batch.unwrap_or("loose"), next),
+                JobSource::App,
+            );
+            job.batch_id = batch.map(str::to_string);
+            job.batch_title = batch.map(str::to_string);
+            job.status = status;
+            job.finished_at = finished_at;
+            next += 1;
+            service.db.insert(&job).unwrap()
+        };
+        let ids = |jobs: Vec<Job>| {
+            let mut ids: Vec<i64> = jobs.into_iter().map(|job| job.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        // Nothing yet, and then three singles, older: nothing more is asked of
+        // the lists, as no track in them is of a batch.
+        assert!(service.jobs(JobFilter::Finished, 10).unwrap().is_empty());
+        assert!(service.jobs(JobFilter::Active, 10).unwrap().is_empty());
+        for id in 1..=3 {
+            insert(None, JobStatus::Done, Some(900 - id));
+        }
+        assert_eq!(
+            ids(service.jobs(JobFilter::Finished, 10).unwrap()),
+            [1, 2, 3]
+        );
+        // An album of six, finished one after another, the first of them most
+        // recently, in front of the singles; and a seventh track of the album
+        // still waiting.
+        for id in 1..=6 {
+            insert(Some("album"), JobStatus::Done, Some(1000 - id));
+        }
+        insert(Some("album"), JobStatus::Queued, None);
+
+        // However few are asked for, the album comes whole, and no single
+        // more than the limit says.
+        assert_eq!(
+            ids(service.jobs(JobFilter::Finished, 3).unwrap()),
+            [4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(
+            ids(service.jobs(JobFilter::Finished, 1).unwrap()),
+            [4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(
+            ids(service.jobs(JobFilter::Finished, 20).unwrap()),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        // A track still in the queue is not pulled into the list of finished
+        // downloads. But a batch still in the queue is listed whole: its
+        // finished tracks come with it, however long ago they finished.
+        assert_eq!(
+            ids(service.jobs(JobFilter::Active, 10).unwrap()),
+            [4, 5, 6, 7, 8, 9, 10]
+        );
+    }
+
+    #[test]
+    fn an_album_asked_for_again_is_listed_with_the_tracks_it_had_already() {
+        let dir = TempDir::new().unwrap();
+        // One track of the album was filed in the music folder long ago;
+        // another failed, and nothing else of it is waiting. A job's batch is
+        // the one it is queued with, so it is said at the queueing.
+        let (service, first) = filed_download(dir.path(), "first");
+        service.set_player_database(None);
+        let mut filed = first.clone();
+        filed.url = "https://youtu.be/filed".into();
+        filed.batch_id = Some("old-album".into());
+        filed.batch_title = Some("Old album".into());
+        let filed = service.db.insert(&filed).unwrap();
+        let mut failed = filed.clone();
+        failed.url = "https://youtu.be/failed".into();
+        failed.file_path = None;
+        failed.set_status(JobStatus::Failed);
+        let failed = service.db.insert(&failed).unwrap();
+        // A hundred other downloads have finished since. The list of finished
+        // downloads holds the latest hundred, so it has no track of the album.
+        for n in 0..100 {
+            let mut single = Job::new(format!("https://youtu.be/single-{n}"), JobSource::App);
+            single.set_status(JobStatus::Done);
+            service.db.insert(&single).unwrap();
+        }
+        let ids = |jobs: Vec<Job>| {
+            let mut ids: Vec<i64> = jobs.into_iter().map(|job| job.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let finished = ids(service.jobs(JobFilter::Finished, 100).unwrap());
+        assert_eq!(finished.len(), 100);
+        assert!(!finished.contains(&filed.id));
+
+        // The missed track asked for again: the album is back in the queue,
+        // and comes whole, the track downloaded long ago with it.
+        service.retry_many(&[failed.id]).unwrap();
+        let listed = service.jobs(JobFilter::Active, 200).unwrap();
+        assert_eq!(ids(listed.clone()), [filed.id, failed.id]);
+        // That track says where its file is, as it would among the finished…
+        let old_file = |jobs: &[Job]| {
+            jobs.iter()
+                .find(|job| job.id == filed.id)
+                .unwrap()
+                .file_location
+        };
+        assert_eq!(old_file(&listed), Some(FileLocation::Folder));
+        // …and says when the file has gone since.
+        let music = PathBuf::from(service.settings().library_dir.expect("a music folder"));
+        fs::remove_file(music.join("Artist/Album/01 - Song.mp3")).unwrap();
+        let listed = service.jobs(JobFilter::Active, 200).unwrap();
+        assert_eq!(old_file(&listed), Some(FileLocation::Missing));
     }
 
     #[test]

@@ -57,5 +57,42 @@
     "type": "lookupRelease",
     "releaseId": "75886e2f-929f-4490-b1b1-bcf6ceec5714",
     "releaseGroupId": "8ef859e3-feb2-4dd1-93da-22b91280d768"
+  },
+  {
+    "id": 11,
+    "type": "enqueue",
+    "items": [
+      {
+        "url": "https://soundcloud.com/forss/city-ports",
+        "track": {
+          "title": "City Ports",
+          "artist": "Forss",
+          "album": "Soulhack",
+          "albumArtist": "Forss",
+          "trackNumber": 1,
+          "year": 2003,
+          "genre": "Electronic"
+        },
+        "title": "City Ports",
+        "durationSec": 142,
+        "thumbnail": "https://i1.sndcdn.com/artworks-000067273298-mjh4vb-original.jpg"
+      },
+      {
+        "url": "https://soundcloud.com/forss/soulhack",
+        "track": {
+          "title": "Soulhack",
+          "artist": "Forss",
+          "album": "Soulhack",
+          "albumArtist": "Forss",
+          "trackNumber": 2,
+          "year": 2003,
+          "genre": "Electronic"
+        },
+        "title": "Soulhack",
+        "durationSec": 274,
+        "thumbnail": "https://i1.sndcdn.com/artworks-000067273301-we78rq-original.jpg"
+      }
+    ],
+    "batchTitle": "Soulhack"
   }
 ]

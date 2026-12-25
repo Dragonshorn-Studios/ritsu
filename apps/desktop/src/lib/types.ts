@@ -25,6 +25,14 @@ export interface Settings {
   checkForUpdates: boolean;
 }
 
+/** What taking downloads off the list came to. */
+export interface Removed {
+  /** How many were taken off. */
+  removed: number;
+  /** The files that could not be deleted when their deletion was asked for, by path. */
+  undeleted: string[];
+}
+
 /** A newer release of the app, as the update manifest describes it. */
 export interface UpdateInfo {
   version: string;
