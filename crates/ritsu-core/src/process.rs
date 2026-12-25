@@ -180,11 +180,13 @@ mod tests {
     #[test]
     fn capture_returns_stdout_and_reports_failures() {
         // `where` is on every Windows machine, prints plain text and uses its
-        // exit code to say whether it found anything.
+        // exit code to say whether it found anything. It is given half a
+        // minute, like PowerShell below: on CI's runner, with the other test
+        // starting PowerShell beside it, ten seconds were not always enough.
         let where_exe = Path::new("C:/Windows/System32/where.exe");
         let out = capture(
             base_command(where_exe).arg("where.exe"),
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             "Test",
         )
         .unwrap();
@@ -192,7 +194,7 @@ mod tests {
 
         let err = capture(
             base_command(where_exe).arg("no-such-file-ritsu"),
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             "Test",
         )
         .unwrap_err();
@@ -234,7 +236,7 @@ mod tests {
         let where_exe = Path::new("C:/Windows/System32/where.exe");
         let err = capture_even_if_failed(
             base_command(where_exe).arg("no-such-file-ritsu"),
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             "Test",
         )
         .unwrap_err();
@@ -243,7 +245,7 @@ mod tests {
         // One that did well has nothing to say of failures.
         let unfinished = capture_even_if_failed(
             base_command(where_exe).arg("where.exe"),
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             "Test",
         )
         .unwrap();

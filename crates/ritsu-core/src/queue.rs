@@ -103,6 +103,18 @@ fn cover_unless_cancelled(
 /// Said of a link queued as one track that leads to a whole list of them.
 pub(crate) const A_LIST_NOT_A_TRACK: &str = "That link leads to a playlist or a set, not to one track. Open it in Ritsu's popup, or paste it into the window, to choose which tracks to download from it.";
 
+/// What the log says when a job turns out to be at another address than it
+/// was queued under. That one is said as a file says where a track came
+/// from, without the way in to a private track: a log travels with a bug
+/// report, and the way in is the downloader's to give.
+fn said_to_move(job: &Job, url: &str) -> String {
+    format!(
+        "job {} is at {url}, not at {}",
+        job.id,
+        crate::util::address_shared(&job.url)
+    )
+}
+
 /// Takes what yt-dlp said of a link into the job queued for it, which was
 /// queued without tags: a link that led to the track by another way, as a
 /// SoundCloud short link does, gives way to the track's own address from now
@@ -125,7 +137,7 @@ fn adopt_probe(job: &mut Job, info: &serde_json::Value) -> Result<()> {
         return Err(Error::invalid_request(A_LIST_NOT_A_TRACK));
     };
     if url != job.url {
-        log::info!("job {} is at {url}, not at {}", job.id, job.url);
+        log::info!("{}", said_to_move(job, &url));
         job.url = url;
     }
     // YouTube's id of a video; a SoundCloud track's number is kept by no
@@ -394,6 +406,33 @@ impl Queue {
 mod tests {
     use super::*;
     use crate::model::JobSource;
+
+    #[test]
+    fn what_the_log_says_of_a_job_s_new_address_leaves_the_way_in_out() {
+        // Queued by the secret link, as that is how a private track is
+        // reached, and found at the track's own address: the log says that
+        // one, and not the secret link a job keeps.
+        let mut job = Job::new(
+            "https://soundcloud.com/forss/flickermood/s-VnXgH",
+            JobSource::App,
+        );
+        job.id = 7;
+        assert_eq!(
+            said_to_move(&job, "https://soundcloud.com/forss/flickermood"),
+            "job 7 is at https://soundcloud.com/forss/flickermood, not at https://soundcloud.com/forss/flickermood"
+        );
+        // The job keeps the link just the same: it is how the track is reached.
+        assert_eq!(job.url, "https://soundcloud.com/forss/flickermood/s-VnXgH");
+        // Any other link is said as it is.
+        let job = Job::new(
+            "https://on.soundcloud.com/qdzBWHKcafdYwHWW7",
+            JobSource::App,
+        );
+        assert_eq!(
+            said_to_move(&job, "https://soundcloud.com/forss/city-ports"),
+            "job 0 is at https://soundcloud.com/forss/city-ports, not at https://on.soundcloud.com/qdzBWHKcafdYwHWW7"
+        );
+    }
 
     #[test]
     fn a_track_is_taken_at_its_own_address_with_what_was_said_of_it() {

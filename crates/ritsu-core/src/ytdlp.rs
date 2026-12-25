@@ -633,6 +633,18 @@ pub fn picture(
     Ok(Some(fs::read(path)?))
 }
 
+/// What the log keeps of a refusal in yt-dlp's own words. The link is said
+/// as a file says where a track came from, without the way in to a private
+/// track: a log travels with a bug report, and the way in is the
+/// downloader's to give.
+fn kept_of(url: &str, message: &str) -> String {
+    format!(
+        "yt-dlp said of {}: {}",
+        crate::util::address_shared(url),
+        message
+    )
+}
+
 /// What yt-dlp said when it could not do as asked, in Ritsu's words where
 /// yt-dlp's would mislead: on SoundCloud it blames the place for a track
 /// that needs Go+, says "Forbidden" for asking too often, and "not
@@ -644,7 +656,7 @@ fn refused(url: &str, error: Error) -> Error {
     }
     match soundcloud_refusal(&error.message) {
         Some(said) => {
-            log::info!("yt-dlp said of {url}: {}", error.message);
+            log::info!("{}", kept_of(url, &error.message));
             Error::probe_failed(said.to_string())
         }
         None => error,
@@ -868,6 +880,28 @@ mod tests {
         // Anything else is left as yt-dlp said it.
         assert_eq!(soundcloud_refusal("Video unavailable"), None);
         assert_eq!(soundcloud_refusal(""), None);
+    }
+
+    #[test]
+    fn what_the_log_keeps_of_a_refusal_leaves_the_way_in_out() {
+        // Asked by the secret link of a private track that needs Go+: the
+        // link is said without it, and what yt-dlp said is kept as it said it.
+        assert_eq!(
+            kept_of(
+                "https://soundcloud.com/forss/flickermood/s-VnXgH",
+                "Looking up the track failed: This video is DRM protected"
+            ),
+            "yt-dlp said of https://soundcloud.com/forss/flickermood: Looking up the track failed: This video is DRM protected"
+        );
+        // A public track's link, and one of YouTube's, are said as they are.
+        assert_eq!(
+            kept_of("https://soundcloud.com/forss/city-ports", "Forbidden"),
+            "yt-dlp said of https://soundcloud.com/forss/city-ports: Forbidden"
+        );
+        assert_eq!(
+            kept_of("https://youtu.be/abc", "Forbidden"),
+            "yt-dlp said of https://youtu.be/abc: Forbidden"
+        );
     }
 
     #[test]
