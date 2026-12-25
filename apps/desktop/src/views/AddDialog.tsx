@@ -48,7 +48,7 @@ import {
   type TrackMatch,
   type TrackMeta,
 } from '@ritsu/protocol';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, Dispatch, SetStateAction } from 'react';
 
 import { api } from '../lib/api';
@@ -133,6 +133,13 @@ function Picture({ src, url }: { src: string | null; url: string }) {
 interface AddDialogProps {
   /** The track or playlist to offer; `null` closes the dialog. */
   result: ProbeResult | null;
+  /**
+   * The app is being asked for something this dialog will show: the set a
+   * track's link named, which is read track by track and takes a while. The
+   * form waits for it, but the dialog can still be closed: what is read after
+   * that shows nothing.
+   */
+  reading: boolean;
   onClose: () => void;
   /**
    * Asks the app for the SoundCloud set a track's link named; the dialog then
@@ -161,7 +168,7 @@ const libraryNote = (message: string | null) =>
  * stays a click away. A SoundCloud track opened from a set opens on the
  * track, with the set a click away: a set is listed only when asked for.
  */
-export function AddDialog({ result, onClose, onOpenSet }: AddDialogProps) {
+export function AddDialog({ result, reading, onClose, onOpenSet }: AddDialogProps) {
   const playlist =
     result?.kind === 'playlist' ? result : result?.kind === 'track' ? (result.playlist ?? null) : null;
   const video = result?.kind === 'track' ? result : null;
@@ -219,6 +226,8 @@ export function AddDialog({ result, onClose, onOpenSet }: AddDialogProps) {
   return (
     <Dialog
       open={result !== null}
+      // Kept open only while a download is on its way. A set being read does
+      // not keep it: closed meanwhile, the reading has nothing to show.
       onOpenChange={(_, data) => {
         if (!data.open && !busy) {
           onClose();
@@ -233,7 +242,7 @@ export function AddDialog({ result, onClose, onOpenSet }: AddDialogProps) {
             batch={batch}
             setTracks={setTracks}
             setBatch={setBatch}
-            busy={busy}
+            busy={busy || reading}
             setBusy={setBusy}
             onClose={onClose}
             onJustThisVideo={video ? () => setReviewing(false) : null}
@@ -251,6 +260,7 @@ export function AddDialog({ result, onClose, onOpenSet }: AddDialogProps) {
             setAlbumCover={setAlbumCover}
             playlist={playlist}
             busy={busy}
+            reading={reading}
             setBusy={setBusy}
             onClose={onClose}
             onReview={() => setReviewing(true)}
@@ -279,12 +289,15 @@ function VideoForm({
   setAlbumCover,
   playlist,
   busy,
+  reading,
   setBusy,
   onClose,
   onReview,
   onOpenSet,
 }: FormProps & {
   video: TrackProbe;
+  /** The set the link named is being read: nothing can be typed meanwhile, but the dialog can be closed. */
+  reading: boolean;
   /** The tags, kept by the dialog so the round trip keeps what was typed. */
   meta: TrackMeta;
   setMeta: Dispatch<SetStateAction<TrackMeta | null>>;
@@ -308,16 +321,23 @@ function VideoForm({
   const choice = playlistChoice(playlist);
   const word = trackWord(video.url);
   const set = video.setBeside;
+  // Nothing can be typed in or asked for while the form waits for a set or
+  // sends a download.
+  const held = busy || reading;
+  const cancel = useRef<HTMLButtonElement>(null);
+
+  // The button that asked for the set is disabled while it is read, which
+  // would leave the dialog with nothing focused and Escape unheard. Cancel is
+  // what is left to do there, so it takes the focus.
+  useEffect(() => {
+    if (reading) {
+      cancel.current?.focus();
+    }
+  }, [reading]);
 
   const openSet = async () => {
-    if (!set) {
-      return;
-    }
-    setBusy(true);
-    try {
+    if (set) {
       await onOpenSet(set);
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -359,7 +379,7 @@ function VideoForm({
                 appearance="subtle"
                 size="small"
                 title={`Show the ${word}’s ${word === 'track' ? 'artwork' : 'thumbnail'} again, and put that into the file`}
-                disabled={busy}
+                disabled={held}
                 onClick={() => setAlbumCover(null)}
               >
                 {word === 'track' ? 'Track artwork' : 'Video thumbnail'}
@@ -389,7 +409,7 @@ function VideoForm({
             <Button
               appearance={choice?.primary === 'playlist' ? 'primary' : 'secondary'}
               icon={<ArrowDownload20Regular />}
-              disabled={busy}
+              disabled={held}
               onClick={onReview}
             >
               {choice?.whole}
@@ -410,7 +430,12 @@ function VideoForm({
                 The set this track was opened from. Its tracks are listed to check before anything is downloaded.
               </div>
             </div>
-            <Button appearance="secondary" icon={<ArrowDownload20Regular />} disabled={busy} onClick={() => void openSet()}>
+            <Button
+              appearance="secondary"
+              icon={reading ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
+              disabled={held}
+              onClick={() => void openSet()}
+            >
               {SET_BESIDE}
             </Button>
           </div>
@@ -420,23 +445,24 @@ function VideoForm({
           track={meta}
           durationSec={video.durationSec}
           onMatch={takeMatch}
-          disabled={busy}
+          disabled={held}
         />
-        <TrackForm value={meta} onChange={setMeta} disabled={busy} />
+        <TrackForm value={meta} onChange={setMeta} disabled={held} />
         <CoverFields
           title={meta.title}
           artist={meta.artist}
           cover={cover}
           onChange={setCover}
-          disabled={busy}
+          disabled={held}
         />
         <div className={common.muted}>
           Saves to <span className={common.monospace}>{target || '(nothing to save yet)'}</span>
         </div>
       </DialogContent>
       <DialogActions>
+        {/* Left enabled while a set is read, which is long: it is the way out of the dialog then. */}
         <DialogTrigger disableButtonEnhancement>
-          <Button appearance="secondary" disabled={busy}>
+          <Button ref={cancel} appearance="secondary" disabled={busy}>
             Cancel
           </Button>
         </DialogTrigger>
@@ -444,7 +470,7 @@ function VideoForm({
           // With an album beside it, the one video is the second choice.
           appearance={choice?.primary === 'playlist' ? 'secondary' : 'primary'}
           icon={busy ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
-          disabled={!isTrackMetaValid(meta)}
+          disabled={held || !isTrackMetaValid(meta)}
           onClick={() => void submit()}
         >
           {choice?.video ?? 'Download'}

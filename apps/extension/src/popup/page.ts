@@ -26,7 +26,7 @@ import {
   type TrackMeta,
 } from '@ritsu/protocol';
 
-import { classifyLink, pageKey } from '../shared/links';
+import { classifyLink, isShortLink, pageKey } from '../shared/links';
 
 export type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
 export type PlaylistProbe = Extract<ProbeResult, { kind: 'playlist' }>;
@@ -347,10 +347,12 @@ export function reviewDownload(review: Playlist): Download {
  * asks nothing: the link itself for a track, which the app then looks up, as
  * for a track sent without tags; or, for a playlist or a set, the tracks
  * that can be had, tagged as a review would suggest them, under the list's
- * name. A list is never sent as one link, as one job is one track.
+ * name. A short link may lead to either, so it is looked up first: a set as
+ * its tracks, and a track by its own address, as the app would know it. A
+ * list is never sent as one link, as one job is one track.
  */
 export async function menuDownload(source: Pick<PageSource, 'probe'>, link: string): Promise<Download> {
-  if (classifyLink(link) !== 'playlist') {
+  if (classifyLink(link) !== 'playlist' && !isShortLink(link)) {
     return { items: [{ url: link, track: null }] };
   }
   const probe = await source.probe(link);

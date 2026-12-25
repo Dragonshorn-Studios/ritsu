@@ -591,7 +591,7 @@ describe('menuDownload', () => {
     for (const link of [
       flickermood.url,
       `${flickermood.url}?in=forss/sets/soulhack`,
-      'https://on.soundcloud.com/qdzBWHKcafdYwHWW7',
+      'https://on.soundcloud.com/',
       'https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=OLAK5uy_abc',
       'https://youtu.be/dQw4w9WgXcQ',
     ]) {
@@ -599,6 +599,21 @@ describe('menuDownload', () => {
       expect(await menuDownload(source, link), link).toEqual({ items: [{ url: link, track: null }] });
     }
     expect(asked).toEqual([]);
+  });
+
+  it('looks a short link up first, as it may lead to a set: a track goes by its own address, and a set as its tracks under its name', async () => {
+    const short = 'https://on.soundcloud.com/qdzBWHKcafdYwHWW7';
+    // Sent as it was, the app would queue it under the short link and know
+    // the track's own address only once the download began: asked for again
+    // meanwhile, nothing would be found waiting, and it would be downloaded
+    // twice.
+    const track = fake({ probe: flickermood });
+    expect(await menuDownload(track.source, short)).toEqual({ items: [{ url: flickermood.url, track: null }] });
+    expect(track.asked).toEqual([`probe ${short}`]);
+    // A set is one batch, as from a review: sent under its own name.
+    const set = fake({ probe: soulhack });
+    expect(await menuDownload(set.source, short)).toEqual(reviewDownload(reviewOf(soulhack, [])));
+    expect(set.asked).toEqual([`probe ${short}`]);
   });
 
   it('sends a set as its tracks that can be had, tagged as a review would suggest them and under the set’s name', async () => {

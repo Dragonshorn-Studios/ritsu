@@ -126,10 +126,23 @@ const set: ProbeResult = {
  * The dialog as the render that opens it shows it: static markup is one
  * render alone, without anything an effect adds afterwards.
  */
-const openedWith = (result: ProbeResult | null) =>
+const openedWith = (result: ProbeResult | null, reading = false) =>
   renderToStaticMarkup(
-    createElement(AddDialog, { result, onClose: () => undefined, onOpenSet: () => Promise.resolve() }),
+    createElement(AddDialog, { result, reading, onClose: () => undefined, onOpenSet: () => Promise.resolve() }),
   );
+
+/** The dialog's buttons by what they say, and whether each can be pressed. */
+const pressable = (html: string) =>
+  Object.fromEntries(
+    [...html.matchAll(/<button([^>]*)>([\s\S]*?)<\/button>/g)].map((button) => [
+      (button[2] ?? '').replace(/<[^>]*>/g, '').trim(),
+      !/\bdisabled=""?/.test(button[1] ?? ''),
+    ]),
+  );
+
+/** The dialog's boxes and checkboxes in order, by whether each is held. */
+const heldInputs = (html: string) =>
+  [...html.matchAll(/<input([^>]*)>/g)].map((input) => /\bdisabled=""?/.test(input[1] ?? ''));
 
 describe('the add dialog', () => {
   it.each([
@@ -237,5 +250,35 @@ describe('the add dialog', () => {
     const beside = openedWith(album);
     expect(beside).toContain('Just this video');
     expect(beside).not.toContain('Download the whole set…');
+  });
+
+  it('waits for the set it was asked to read, holding everything but Cancel', () => {
+    const fromSet: ProbeResult = { ...soundcloud, setBeside: 'https://soundcloud.com/forss/sets/city-ports-ep' };
+    // A set is read track by track, which takes a while. Nothing can be typed
+    // in or asked for meanwhile, and Download cannot send the one track from
+    // under the set on its way. Cancel stays: it is the way out of the dialog.
+    const waiting = openedWith(fromSet, true);
+    expect(pressable(waiting)).toEqual({
+      'Download the whole set…': false,
+      'Look up on MusicBrainz…': false,
+      'Find…': false,
+      Cancel: true,
+      Download: false,
+    });
+    expect(heldInputs(waiting).every((held) => held)).toBe(true);
+    expect(heldInputs(waiting)).toHaveLength(9);
+    // With nothing on its way, the same form takes what it always took. Only
+    // Find… waits, for the track to be called a cover of another.
+    const idle = openedWith(fromSet);
+    expect(pressable(idle)).toEqual({
+      'Download the whole set…': true,
+      'Look up on MusicBrainz…': true,
+      'Find…': false,
+      Cancel: true,
+      Download: true,
+    });
+    // Eight fields to type in, and the one that names the original artist,
+    // which waits for the track to be called a cover as Find… does.
+    expect(heldInputs(idle)).toEqual([false, false, false, false, false, false, false, false, true]);
   });
 });

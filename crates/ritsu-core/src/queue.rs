@@ -101,7 +101,7 @@ fn cover_unless_cancelled(
 }
 
 /// Said of a link queued as one track that leads to a whole list of them.
-const A_LIST_NOT_A_TRACK: &str = "That link leads to a playlist or a set, not to one track. Open it in Ritsu's popup, or paste it into the window, to choose which tracks to download from it.";
+pub(crate) const A_LIST_NOT_A_TRACK: &str = "That link leads to a playlist or a set, not to one track. Open it in Ritsu's popup, or paste it into the window, to choose which tracks to download from it.";
 
 /// Takes what yt-dlp said of a link into the job queued for it, which was
 /// queued without tags: a link that led to the track by another way, as a

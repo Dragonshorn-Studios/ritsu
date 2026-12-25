@@ -111,6 +111,8 @@ names the set after `?in=` when a track is opened from one. There the track
 opens as any track does, with **Download the whole set…** beside it, and the
 set is read when that is clicked: reading a SoundCloud set costs three
 requests a track, and SoundCloud keeps count (see [SoundCloud](#soundcloud)).
+The reading can take a while. The form waits for it, but **Cancel** does not:
+closed meanwhile, the dialog stays closed whatever the reading finds.
 
 The playlist opens as a review before anything is downloaded: every track's
 title and artist, worked out from the video's title or from what SoundCloud
@@ -150,9 +152,12 @@ A SoundCloud track or set goes through the same steps as a YouTube video or
 playlist: pasted into the app, opened in the browser, or sent from the link's
 context menu, which asks nothing and sends a set as its tracks with the tags
 a review would suggest. A short link (`on.soundcloud.com/…`, what **Share**
-copies) leads to the same track as its full one, and a private one keeps its
-secret link. A track is known by the one address SoundCloud gives it,
-however its link was spelled, so the app and the extension agree on whether
+copies) says nothing of what it leads to, so it is followed when a download is
+asked for: it leads to the same track as its full one, or, from the context
+menu, to a set, sent as its tracks. A private track keeps its secret link,
+which is how it is reached; none of its files says it. A track is known by
+the one address SoundCloud gives it, however its link was spelled, from the
+moment it is queued, so the app and the extension agree on whether
 it is in the library.
 
 The picture of a track is its artwork, square where a video's thumbnail is

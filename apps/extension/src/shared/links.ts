@@ -83,6 +83,16 @@ export function classifyLink(raw: string): LinkKind {
   return pages.some((page) => path === page || path.startsWith(`${page}/`)) ? 'track' : 'other';
 }
 
+/**
+ * Whether a link is one of SoundCloud's short links with something after its
+ * name, as Share copies. It says nothing of what it leads to until it is
+ * followed, so it is looked up first wherever a list would be.
+ */
+export function isShortLink(raw: string): boolean {
+  const url = parseLink(raw);
+  return !!url && hostOf(url) === 'on.soundcloud.com' && url.pathname.replace(/\/+$/, '') !== '';
+}
+
 /** YouTube's video id from a link, when it has one. A SoundCloud track's number is no id to the extension. */
 export function videoId(raw: string): string | null {
   const url = parseLink(raw);

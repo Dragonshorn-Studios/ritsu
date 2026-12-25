@@ -94,7 +94,8 @@ export const jobSchema = z.object({
   url: z.string().max(4000),
   /**
    * The id the site gives the track: a YouTube video's id, which spells out
-   * its address on its own, or a SoundCloud track's number there.
+   * its address on its own. A SoundCloud track's number is kept by no job, as
+   * it only tells tracks apart; it is empty for one.
    */
   videoId: z.string().max(200),
   /** The track's own title, kept for display. */
