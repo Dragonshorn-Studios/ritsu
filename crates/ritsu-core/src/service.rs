@@ -702,11 +702,15 @@ impl Service {
     /// cannot be brought up to date comes as it is: one such must not keep
     /// the window from starting. The list is never cut inside a batch: the
     /// window lists a batch under one name and acts on all of it, so the rest
-    /// of every batch the list touches comes with it, past the limit.
+    /// of every batch the list touches comes with it, past the limit; and a
+    /// batch still in the queue brings its downloaded tracks with it, brought
+    /// up to date as they are in the list of finished downloads.
     pub fn jobs(&self, filter: JobFilter, limit: usize) -> Result<Vec<Job>> {
         let mut jobs = self.db.list(filter, limit.clamp(1, 500))?;
         jobs.extend(self.db.batch_mates(&jobs, filter)?);
-        if filter == JobFilter::Finished {
+        // A downloaded track is brought up to date wherever it comes from.
+        let downloaded = jobs.iter().any(|job| job.status == JobStatus::Done);
+        if filter == JobFilter::Finished || downloaded {
             let library = self.library().ok();
             let mut owners = Owners::of(&self.db.finished_with_files()?, library.as_ref());
             jobs.retain_mut(|job| {
@@ -2597,7 +2601,7 @@ mod tests {
         for id in 1..=6 {
             insert(Some("album"), JobStatus::Done, Some(1000 - id));
         }
-        let waiting = insert(Some("album"), JobStatus::Queued, None);
+        insert(Some("album"), JobStatus::Queued, None);
 
         // However few are asked for, the album comes whole, and no single
         // more than the limit says.
@@ -2614,11 +2618,66 @@ mod tests {
             [1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         // A track still in the queue is not pulled into the list of finished
-        // downloads, nor the finished ones into the queue's.
+        // downloads. But a batch still in the queue is listed whole: its
+        // finished tracks come with it, however long ago they finished.
         assert_eq!(
             ids(service.jobs(JobFilter::Active, 10).unwrap()),
-            [waiting.id]
+            [4, 5, 6, 7, 8, 9, 10]
         );
+    }
+
+    #[test]
+    fn an_album_asked_for_again_is_listed_with_the_tracks_it_had_already() {
+        let dir = TempDir::new().unwrap();
+        // One track of the album was filed in the music folder long ago;
+        // another failed, and nothing else of it is waiting. A job's batch is
+        // the one it is queued with, so it is said at the queueing.
+        let (service, first) = filed_download(dir.path(), "first");
+        service.set_player_database(None);
+        let mut filed = first.clone();
+        filed.url = "https://youtu.be/filed".into();
+        filed.batch_id = Some("old-album".into());
+        filed.batch_title = Some("Old album".into());
+        let filed = service.db.insert(&filed).unwrap();
+        let mut failed = filed.clone();
+        failed.url = "https://youtu.be/failed".into();
+        failed.file_path = None;
+        failed.set_status(JobStatus::Failed);
+        let failed = service.db.insert(&failed).unwrap();
+        // A hundred other downloads have finished since. The list of finished
+        // downloads holds the latest hundred, so it has no track of the album.
+        for n in 0..100 {
+            let mut single = Job::new(format!("https://youtu.be/single-{n}"), JobSource::App);
+            single.set_status(JobStatus::Done);
+            service.db.insert(&single).unwrap();
+        }
+        let ids = |jobs: Vec<Job>| {
+            let mut ids: Vec<i64> = jobs.into_iter().map(|job| job.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let finished = ids(service.jobs(JobFilter::Finished, 100).unwrap());
+        assert_eq!(finished.len(), 100);
+        assert!(!finished.contains(&filed.id));
+
+        // The missed track asked for again: the album is back in the queue,
+        // and comes whole, the track downloaded long ago with it.
+        service.retry_many(&[failed.id]).unwrap();
+        let listed = service.jobs(JobFilter::Active, 200).unwrap();
+        assert_eq!(ids(listed.clone()), [filed.id, failed.id]);
+        // That track says where its file is, as it would among the finished…
+        let old_file = |jobs: &[Job]| {
+            jobs.iter()
+                .find(|job| job.id == filed.id)
+                .unwrap()
+                .file_location
+        };
+        assert_eq!(old_file(&listed), Some(FileLocation::Folder));
+        // …and says when the file has gone since.
+        let music = PathBuf::from(service.settings().library_dir.expect("a music folder"));
+        fs::remove_file(music.join("Artist/Album/01 - Song.mp3")).unwrap();
+        let listed = service.jobs(JobFilter::Active, 200).unwrap();
+        assert_eq!(old_file(&listed), Some(FileLocation::Missing));
     }
 
     #[test]

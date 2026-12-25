@@ -326,10 +326,14 @@ impl Db {
         Ok(jobs)
     }
 
-    /// The rest of every batch these jobs are of, the ones of them that
-    /// belong to the same list: so that a list is never cut inside a batch,
-    /// which the window lists under one name and acts on as a whole. They
-    /// come in the order they were queued.
+    /// The rest of every batch these jobs are of, so that a list is never
+    /// cut inside a batch, which the window lists under one name and acts on
+    /// as a whole. Of a list that is finished, the rest of it as finished: a
+    /// track still in the queue is not pulled into it. Of one still in the
+    /// queue, every track of the batch, its finished ones too, however long
+    /// ago they finished: the finished list holds only the latest of them,
+    /// and an album asked for again long after would be listed without the
+    /// tracks it had already. They come in the order they were queued.
     pub fn batch_mates(&self, listed: &[Job], filter: JobFilter) -> Result<Vec<Job>> {
         let mut batches: Vec<&str> = listed
             .iter()
@@ -342,7 +346,11 @@ impl Db {
         }
         batches.sort_unstable();
         let listed_ids: HashSet<i64> = listed.iter().map(|job| job.id).collect();
-        let (condition, _) = Self::of_list(filter);
+        // Which of a batch's tracks belong to the list with it.
+        let condition = match filter {
+            JobFilter::Active => "1 = 1",
+            JobFilter::Finished => Self::of_list(filter).0,
+        };
         let marks = vec!["?"; batches.len()].join(", ");
         let conn = self.conn.lock().expect("db lock");
         let mut statement = conn.prepare(&format!(
