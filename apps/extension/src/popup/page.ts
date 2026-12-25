@@ -4,11 +4,15 @@
  */
 import {
   applied,
+  availableEntries,
   batchFor,
   coverAsked,
   coverFrom,
   isAlbumPlaylist,
   isActive,
+  offeredEntries,
+  siteOf,
+  soundcloudAddress,
   withBatch,
   type BatchTags,
   type CoverMark,
@@ -22,7 +26,7 @@ import {
   type TrackMeta,
 } from '@ritsu/protocol';
 
-import { pageKey } from '../shared/youtube';
+import { classifyLink, isShortLink, pageKey } from '../shared/links';
 
 export type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
 export type PlaylistProbe = Extract<ProbeResult, { kind: 'playlist' }>;
@@ -109,11 +113,17 @@ export function settledView(history: Job[]): SettledView | null {
   return saved ? { kind: 'saved', job: saved } : null;
 }
 
+/** A SoundCloud track as the app keeps it: by the one spelling of its address, whatever else its link says. */
+function soundcloudKey(url: string): string {
+  return `link:${soundcloudAddress(url) ?? url}`;
+}
+
 /** Of a playlist's entries, the ones the app has a download for, by entry address. */
 export function downloadsOf(entries: PlaylistEntry[], history: Job[]): Map<string, Job> {
   const byVideo = new Map<string, Job>();
   for (const job of history) {
-    const key = job.videoId ? `video:${job.videoId}` : `link:${job.url}`;
+    // A YouTube video by its id, however its link was spelled.
+    const key = siteOf(job.url) === 'soundcloud' ? soundcloudKey(job.url) : job.videoId ? `video:${job.videoId}` : `link:${job.url}`;
     // A download still running says more than an earlier finished one.
     if (!byVideo.has(key) || isActive(job.status)) {
       byVideo.set(key, job);
@@ -121,7 +131,7 @@ export function downloadsOf(entries: PlaylistEntry[], history: Job[]): Map<strin
   }
   const downloads = new Map<string, Job>();
   for (const entry of entries) {
-    const job = byVideo.get(pageKey(entry.url));
+    const job = byVideo.get(siteOf(entry.url) === 'soundcloud' ? soundcloudKey(entry.url) : pageKey(entry.url));
     if (job) {
       downloads.set(entry.url, job);
     }
@@ -212,13 +222,19 @@ export interface PageSource {
   probe(link: string): Promise<ProbeResult>;
 }
 
+/** What the app already has for the tracks of a playlist that can be had; nothing is asked of it for none of them. */
+export async function historyOf(source: PageSource, playlist: PlaylistInfo): Promise<Job[]> {
+  const addresses = availableEntries(playlist).map((entry) => entry.url);
+  return addresses.length > 0 ? source.history(addresses) : [];
+}
+
 /** One thing to show, in the order it is decided. */
 export type PageStep =
-  /** The kept answer: shown at once, while the app is asked about the video. */
+  /** The kept answer: shown at once, while the app is asked about the page. */
   | { step: 'kept'; probe: ProbeResult }
   /** A page never seen before: the lookup takes a moment. */
   | { step: 'looking' }
-  /** The video is downloading right now, or is in the library already. */
+  /** The track is downloading right now, or is in the library already. */
   | { step: 'settled'; view: SettledView }
   | { step: 'form'; probe: TrackProbe }
   /** The playlist to review; `video` is the one the link named besides it. */
@@ -241,28 +257,40 @@ export async function* openPage(
     yield { step: 'looking' };
   }
 
-  // A video being downloaded right now, or already in the library, is shown
-  // as that; its tags need no lookup.
+  // A track being downloaded right now, or already in the library, is shown
+  // as that; its tags need no lookup. So is one whose link leads to it by
+  // another way, as a SoundCloud short link does: the app cannot have known
+  // which track it was until it looked, so it is asked again by the track's
+  // own address.
   const view = settledView(await source.history([link]));
   if (view) {
     yield { step: 'settled', view };
     return;
   }
   const probe = kept ?? (await source.probe(link));
-  // A link to a video inside an album opens on the album, which is what the
-  // link shares; the video stays a click away.
+  // Only a SoundCloud short link leaves the app unable to know which track
+  // it was asked about.
+  const own =
+    probe.kind === 'track' && siteOf(link) === 'soundcloud' && soundcloudAddress(link) !== probe.url ? probe.url : null;
+  if (own) {
+    const settled = settledView(await source.history([own]));
+    if (settled) {
+      yield { step: 'settled', view: settled };
+      return;
+    }
+  }
+  // A link to a track inside an album opens on the album, which is what the
+  // link shares; the track stays a click away.
   const beside = probe.kind === 'track' ? (probe.playlist ?? null) : null;
   if (probe.kind === 'track' && beside && isAlbumPlaylist(beside)) {
-    const known = await source.history(beside.entries.map((entry) => entry.url));
-    yield { step: 'playlist', probe: { ...beside, kind: 'playlist' }, known, video: probe };
+    yield { step: 'playlist', probe: { ...beside, kind: 'playlist' }, known: await historyOf(source, beside), video: probe };
     return;
   }
   if (probe.kind === 'track') {
     yield { step: 'form', probe };
     return;
   }
-  const known = await source.history(probe.entries.map((entry) => entry.url));
-  yield { step: 'playlist', probe, known };
+  yield { step: 'playlist', probe, known: await historyOf(source, probe) };
 }
 
 /** A playlist to review, its tags starting out as suggested. */
@@ -287,21 +315,42 @@ export function justVideo(review: Playlist): Form | null {
     : null;
 }
 
-/** What a playlist is downloaded with once its tags were checked. */
+/** What a playlist is downloaded with once its tags were checked. A track that cannot be had is left out. */
 export function reviewItems(review: Playlist): EnqueueItem[] {
-  return withBatch(review.probe.entries, review.batch).map((entry) => ({
+  return offeredEntries(withBatch(review.probe.entries, review.batch)).map((entry) => ({
     url: entry.url,
     track: entry.track,
     title: entry.title,
     durationSec: entry.durationSec,
+      // Where the listing knew the track's artwork, so that its file gets it.
+      ...(entry.thumbnail ? { thumbnail: entry.thumbnail } : {}),
   }));
+}
+
+/**
+ * What the browser's menu sends the app for a link, which is one click and
+ * asks nothing: the link itself for a track, which the app then looks up, as
+ * for a track sent without tags; or, for a playlist or a set, the tracks
+ * that can be had, tagged as a review would suggest them. A short link may
+ * lead to either, so it is looked up first: a set as its tracks, and a track
+ * by its own address, as the app would know it. A list is never sent as one
+ * link, as one job is one track.
+ */
+export async function menuItems(source: Pick<PageSource, 'probe'>, link: string): Promise<EnqueueItem[]> {
+  if (classifyLink(link) !== 'playlist' && !isShortLink(link)) {
+    return [{ url: link, track: null }];
+  }
+  const probe = await source.probe(link);
+  return probe.kind === 'playlist'
+    ? reviewItems(reviewOf(probe, []))
+    : [{ url: probe.url, track: null }];
 }
 
 /** The state to show after a step. What the user typed into a form that stays is kept. */
 export function after(step: PageStep, current: PageState): PageState {
   switch (step.step) {
     case 'looking':
-      return { kind: 'loading', message: 'Looking up the video…' };
+      return { kind: 'loading', message: 'Looking up the link…' };
     case 'settled':
       return step.view;
     case 'kept': {

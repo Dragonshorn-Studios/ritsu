@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { TARGETS, buildManifest, chromeExtensionId, manifestFor } from '../scripts/manifest.mjs';
 import { EXTENSION_MANIFEST_TAG, UPDATES_FILE } from '../../../scripts/extension-updates.mjs';
 import { REPOSITORY } from '../../../scripts/repository.mjs';
+import { LINK_MATCH_PATTERNS } from '../src/shared/links';
 
 const here = (path: string) => fileURLToPath(new URL(`../${path}`, import.meta.url));
 const json = (path: string) => JSON.parse(readFileSync(here(path), 'utf8'));
@@ -38,7 +39,12 @@ describe('buildManifest', () => {
       expect(manifest.version).toBe(pkg.version);
       expect(manifest.action.default_popup).toBe('popup.html');
       expect(manifest.permissions).toEqual(['nativeMessaging', 'contextMenus', 'storage']);
-      expect(manifest.host_permissions).toEqual(['*://*.youtube.com/*', '*://youtu.be/*']);
+      // YouTube's and SoundCloud's addresses, and nothing more: the extension
+      // makes no request of its own. The context menu is offered on exactly
+      // those links.
+      expect(manifest.host_permissions).toEqual(['*://*.youtube.com/*', '*://youtu.be/*', '*://*.soundcloud.com/*']);
+      expect(manifest.host_permissions).toEqual(LINK_MATCH_PATTERNS);
+      expect(pkg.description).toBe('Ritsu browser extension: sends YouTube and SoundCloud tracks to the Ritsu desktop app');
       for (const size of [16, 32, 48, 128]) {
         expect(manifest.icons[size]).toBe(`icons/${size}.png`);
       }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ClipboardEvent } from 'react';
 import { describeJob, isActive, trackLabel, type Job, type ProbeResult } from '@ritsu/protocol';
 import {
@@ -241,16 +241,35 @@ export function QueueView() {
   const active = jobs.filter((job) => isActive(job.status));
   const history = jobs.filter((job) => !isActive(job.status));
 
+  // Each lookup is of its own moment. A later lookup, or the dialog's being
+  // closed while one is on its way (as the one that opens a set may be, which
+  // reads the set track by track), leaves its answer nothing to show: shown,
+  // it would open the dialog again over the queue, or over what was asked
+  // for last.
+  const asked = useRef(0);
   const lookUp = async (link: string) => {
+    const mine = ++asked.current;
     setLooking(true);
     try {
-      setAdding(await api.probe(link));
-      setUrl('');
+      const found = await api.probe(link);
+      if (mine === asked.current) {
+        setAdding(found);
+        setUrl('');
+      }
     } catch (error) {
-      report(error);
+      if (mine === asked.current) {
+        report(error);
+      }
     } finally {
-      setLooking(false);
+      if (mine === asked.current) {
+        setLooking(false);
+      }
     }
+  };
+  const closeDialog = () => {
+    asked.current += 1;
+    setAdding(null);
+    setLooking(false);
   };
 
   // Pasting a link is all it takes: there is no Enter to press.
@@ -274,8 +293,8 @@ export function QueueView() {
             className={styles.lookup}
             size="large"
             contentBefore={looking ? <Spinner size="tiny" /> : <Search20Regular />}
-            placeholder="Paste a YouTube link…"
-            aria-label="YouTube link"
+            placeholder="Paste a YouTube or SoundCloud link…"
+            aria-label="Link"
             value={url}
             onChange={(_, data) => setUrl(data.value)}
             onPaste={onPaste}
@@ -311,7 +330,7 @@ export function QueueView() {
           <div className={common.empty}>
             <MusicNote220Regular fontSize="48px" />
             <Body1>
-              Paste a YouTube link above. Ritsu downloads it as MP3 and files it under the artist.
+              Paste a YouTube or SoundCloud link above. Ritsu downloads it as MP3 and files it under the artist.
             </Body1>
             <Button appearance="secondary" onClick={() => setView('library')}>
               Browse the library
@@ -329,7 +348,7 @@ export function QueueView() {
         )}
       </div>
 
-      <AddDialog result={adding} onClose={() => setAdding(null)} />
+      <AddDialog result={adding} reading={looking} onClose={closeDialog} onOpenSet={lookUp} />
       <RemoveDialog job={removing} onClose={() => setRemoving(null)} />
     </div>
   );

@@ -32,13 +32,16 @@ use crate::model::{
 };
 use crate::musicbrainz::{self, Lookup, ReleaseDetails, TrackMatch};
 use crate::paths::{is_dev_build, AppPaths};
-use crate::queue::Queue;
+use crate::queue::{Queue, A_LIST_NOT_A_TRACK};
 use crate::registration::{self, RegistrationStatus};
 use crate::shell;
 use crate::tags::CoverMark;
-use crate::util::{collapse_ws, validate_http_url, youtube_video_id};
+use crate::util::{
+    collapse_ws, is_soundcloud_short_link, soundcloud_address, validate_http_url, youtube_video_id,
+    SITES,
+};
 
-/// Cap on how many videos one playlist enqueue submits.
+/// Cap on how many tracks one playlist enqueue submits.
 pub const MAX_PLAYLIST_ENTRIES: usize = 500;
 
 /// How many candidates for the original artist of a song are offered.
@@ -50,6 +53,40 @@ fn video_id_of(url: &str) -> String {
         .ok()
         .and_then(|parsed| youtube_video_id(&parsed))
         .unwrap_or_default()
+}
+
+/// The address a track is known by, and a job is kept under: a SoundCloud
+/// one in its one spelling, so that a link with the `?in=` or the `utm_` of a
+/// share finds the same download as a clean one; any other as it was given.
+fn address_of(raw_url: &str) -> Result<String> {
+    let url = validate_http_url(raw_url)?;
+    let one = Url::parse(&url)
+        .ok()
+        .and_then(|parsed| soundcloud_address(&parsed));
+    Ok(one.unwrap_or(url))
+}
+
+/// The address a job is kept under, as [`address_of`] has it; but a SoundCloud
+/// short link says nothing of the track until it is followed, so `follow`
+/// follows it, and the track's own address is the job's from the first
+/// moment. Left to the worker, it would be put there only when the download
+/// begins, and a second asking for the same link in the meantime would find
+/// nothing waiting under that spelling, and download the track again. Any
+/// other link is not followed, as its one spelling is had from the link
+/// itself. A short link that leads to a list is refused, as a link queued as
+/// a track that leads to one is.
+fn address_following(
+    raw_url: &str,
+    follow: impl FnOnce(&str) -> Result<ProbeResult>,
+) -> Result<String> {
+    let url = address_of(raw_url)?;
+    if !Url::parse(&url).is_ok_and(|parsed| is_soundcloud_short_link(&parsed)) {
+        return Ok(url);
+    }
+    match follow(&url)? {
+        ProbeResult::Track { url, .. } => Ok(url),
+        _ => Err(Error::invalid_request(A_LIST_NOT_A_TRACK)),
+    }
 }
 
 /// Where a download's album cover is, when the one queuing it says. The app
@@ -496,11 +533,22 @@ impl Service {
     /// Queues single videos. Tags the caller confirmed are used as they are;
     /// without tags, the worker works them out from the video's metadata.
     /// What the caller says about a track being a cover wins over what the
-    /// titles say; without a word from it, they decide.
+    /// titles say; without a word from it, they decide. An item sent with no
+    /// address is left out, as one of a listing's tracks that cannot be had
+    /// comes from a caller that strips the reason. A SoundCloud short link is
+    /// followed first, at the cost of asking the engine, so that the job is
+    /// known by the track's own address from the start.
     pub fn enqueue(&self, items: &[EnqueueItem], source: JobSource) -> Result<Vec<Job>> {
         let drafts = items
             .iter()
             .take(MAX_PLAYLIST_ENTRIES)
+            .filter(|item| {
+                let addressless = item.url.trim().is_empty();
+                if addressless {
+                    log::info!("an item was sent to be queued with no address; it is left out");
+                }
+                !addressless
+            })
             .map(|item| {
                 let mut job = self.draft(&item.url, item.track.as_ref(), source)?;
                 let cover = item.cover.as_ref().map(CoverMark::normalized);
@@ -522,9 +570,11 @@ impl Service {
         self.enqueue_drafts(drafts, None)
     }
 
-    /// Queues the videos of a playlist as individual jobs that share a batch.
+    /// Queues the tracks of a playlist as individual jobs that share a batch.
     /// Entries that come with tags were seen by the user and are used as they
     /// are; for the others the worker works the tags out before downloading.
+    /// An entry the listing said cannot be had is left out, as is one sent
+    /// with no address to download from.
     pub fn enqueue_playlist(
         &self,
         title: &str,
@@ -534,6 +584,7 @@ impl Service {
         let drafts = entries
             .iter()
             .take(MAX_PLAYLIST_ENTRIES)
+            .filter(|entry| entry.is_available())
             .map(|entry| {
                 let (track, confirmed) = entry_tags(entry);
                 let mut job = self.draft(&entry.url, confirmed.then_some(&track), source)?;
@@ -541,15 +592,16 @@ impl Service {
                     job.track = track;
                 }
                 job.title = entry.title.clone();
+                job.thumbnail = entry.thumbnail.clone();
                 Ok(job)
             })
             .collect::<Result<Vec<_>>>()?;
         self.enqueue_drafts(drafts, Some(title))
     }
 
-    /// A job for one video, with its address and tags checked. Not saved yet.
+    /// A job for one track, with its address and tags checked. Not saved yet.
     fn draft(&self, raw_url: &str, track: Option<&TrackMeta>, source: JobSource) -> Result<Job> {
-        let url = validate_http_url(raw_url)?;
+        let url = self.address(raw_url)?;
         let mut job = Job::new(url.clone(), source);
         job.video_id = video_id_of(&url);
         if let Some(track) = track {
@@ -559,6 +611,12 @@ impl Service {
             job.probe_pending = false;
         }
         Ok(job)
+    }
+
+    /// The address a job is kept under, following a short link by asking the
+    /// engine what it leads to.
+    fn address(&self, raw_url: &str) -> Result<String> {
+        address_following(raw_url, |link| self.engine.resolve()?.lookup(link, 1))
     }
 
     /// Saves new jobs, skipping videos that are already waiting.
@@ -635,7 +693,12 @@ impl Service {
         let mut video_ids = Vec::new();
         let mut addresses = Vec::new();
         for raw in urls.iter().take(MAX_PLAYLIST_ENTRIES) {
-            let url = validate_http_url(raw)?;
+            // An entry that cannot be had comes with no address, as from an
+            // extension that strips the reason: nothing is asked of it.
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let url = address_of(raw)?;
             let id = video_id_of(&url);
             if !id.is_empty() {
                 video_ids.push(id);
@@ -1064,7 +1127,7 @@ impl Service {
             );
         }
         log::info!(
-            "Recorded which video {said} downloads came from ({playing} in use, {given_up} could not be written to)."
+            "Recorded which track {said} downloads came from ({playing} in use, {given_up} could not be written to)."
         );
     }
 
@@ -1364,6 +1427,7 @@ impl Service {
                 "version": *self.version.lock().expect("lock"),
                 "accent": accent::system_accent(),
                 "dev": is_dev_build(),
+                "sites": SITES,
             })),
             NativeRequest::Probe { url, .. } => Ok(serde_json::to_value(self.probe(&url)?)?),
             NativeRequest::Enqueue { items, .. } => Ok(serde_json::to_value(
@@ -1652,6 +1716,8 @@ mod tests {
             duration_sec: Some(189),
             track: TrackMeta::pending(),
             cover: None,
+            thumbnail: None,
+            unavailable_reason: None,
         };
         // A cleared title marks the entry as not seen by anyone.
         entry.track.title.clear();
@@ -1751,6 +1817,8 @@ mod tests {
             duration_sec: Some(189),
             track: TrackMeta::pending(),
             cover: None,
+            thumbnail: None,
+            unavailable_reason: None,
         };
         entry.track = TrackMeta {
             title: "Here We Go (feat. kyOresu)".into(),
@@ -1781,6 +1849,8 @@ mod tests {
             duration_sec: None,
             track: TrackMeta::pending(),
             cover: None,
+            thumbnail: None,
+            unavailable_reason: None,
         };
         // Without tags (or with none worth the name): what the title says, and a lookup before downloading.
         entry.track.title.clear();
@@ -1858,6 +1928,10 @@ mod tests {
             .unwrap();
         assert!(pong["version"].is_string());
         assert_eq!(pong["dev"], is_dev_build());
+        // The sites the app knows, for the extension to ask of it before it
+        // trusts it with a link; an app that predates a site says none here.
+        let said: crate::model::Pong = serde_json::from_value(pong.clone()).unwrap();
+        assert_eq!(said.sites, ["youtube", "soundcloud"]);
 
         let jobs = service
             .handle_native(NativeRequest::Jobs {
@@ -1932,6 +2006,229 @@ mod tests {
             .history(&["file:///C:/Windows/notepad.exe".into()])
             .unwrap_err();
         assert_eq!(error.code, crate::error::ErrorCode::InvalidUrl);
+    }
+
+    #[test]
+    fn a_soundcloud_track_is_known_by_its_one_address() {
+        let service = ready();
+        // Asked for through the link SoundCloud gives a track opened from a
+        // set, with the marks of a share on it.
+        let jobs = service
+            .enqueue(
+                &[item(
+                    "https://m.soundcloud.com/forss/city-ports/?in=forss/sets/soulhack&utm_source=clipboard",
+                )],
+                JobSource::Extension,
+            )
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(job.url, "https://soundcloud.com/forss/city-ports");
+        // A SoundCloud track's number is no id to Ritsu, before a lookup or after.
+        assert_eq!(job.video_id, "");
+        assert_eq!(job.origin_url(), "https://soundcloud.com/forss/city-ports");
+
+        // Found again from the clean link and from another spelling of it,
+        // and not from another track's.
+        let found = service
+            .history(&[
+                "https://soundcloud.com/forss/city-ports".into(),
+                "https://www.soundcloud.com/forss/city-ports?in=forss%2Fsets%2Fsoulhack".into(),
+            ])
+            .unwrap();
+        assert_eq!(found.iter().map(|job| job.id).collect::<Vec<_>>(), [job.id]);
+        assert!(service
+            .history(&["https://soundcloud.com/forss/flickermood".into()])
+            .unwrap()
+            .is_empty());
+
+        // The same track, asked for again by another spelling, is not queued twice.
+        let again = service
+            .enqueue(
+                &[item("https://soundcloud.com/forss/city-ports")],
+                JobSource::Extension,
+            )
+            .unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, job.id);
+    }
+
+    #[test]
+    fn a_short_link_is_followed_before_a_job_is_made_for_it() {
+        // What SoundCloud says of the short link: the track's own address.
+        let track_at = |url: &'static str| ProbeResult::Track {
+            url: url.into(),
+            video_id: String::new(),
+            title: "City Ports".into(),
+            track: Box::new(TrackMeta::pending()),
+            cover: None,
+            duration_sec: None,
+            thumbnail: None,
+            channel: None,
+            playlist: None,
+            set_beside: None,
+        };
+        let mut followed = Vec::new();
+        let follow = |link: &str| {
+            followed.push(link.to_string());
+            Ok(track_at("https://soundcloud.com/forss/city-ports"))
+        };
+        // The job is kept under that address from the first moment, so that
+        // a second asking for the link finds the first one waiting.
+        assert_eq!(
+            address_following("https://on.soundcloud.com/qdzBWHKcafdYwHWW7", follow).unwrap(),
+            "https://soundcloud.com/forss/city-ports"
+        );
+        assert_eq!(followed, ["https://on.soundcloud.com/qdzBWHKcafdYwHWW7"]);
+
+        // Any other link costs no asking: its one spelling is had from the link itself.
+        let never =
+            |_: &str| -> Result<ProbeResult> { panic!("followed a link that says what it is") };
+        for (link, address) in [
+            (
+                "https://soundcloud.com/forss/city-ports/?in=forss/sets/soulhack",
+                "https://soundcloud.com/forss/city-ports",
+            ),
+            ("https://youtu.be/abc?t=3", "https://youtu.be/abc?t=3"),
+            ("https://on.soundcloud.com/", "https://on.soundcloud.com/"),
+        ] {
+            assert_eq!(address_following(link, never).unwrap(), address, "{link}");
+        }
+
+        // A short link that leads to a set is refused in the words of a link
+        // that leads to a list.
+        let error = address_following("https://on.soundcloud.com/qdzBWHKcafdYwHWW7", |_| {
+            Ok(ProbeResult::Playlist {
+                info: crate::model::PlaylistInfo {
+                    url: String::new(),
+                    title: String::new(),
+                    count: 0,
+                    truncated: false,
+                    entries: Vec::new(),
+                    album_type: None,
+                },
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.message, A_LIST_NOT_A_TRACK);
+    }
+
+    /// Asks SoundCloud through the engine a development build keeps under
+    /// `%LOCALAPPDATA%\Ritsu-dev`, which no test may count on. Its data is a
+    /// temporary folder's, and nothing is written under that one.
+    #[test]
+    #[ignore = "asks SoundCloud through the engine of a development build; run by hand with --ignored"]
+    fn a_short_link_sent_twice_while_the_first_is_waiting_queues_one_download() {
+        let dir = TempDir::new().unwrap();
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(|local| PathBuf::from(local).join("Ritsu-dev"))
+            .expect("LOCALAPPDATA");
+        let service = Service::idle(AppPaths {
+            roaming: dir.path().join("roaming"),
+            local,
+        })
+        .unwrap();
+        service
+            .save_settings(Settings {
+                library_dir: Some(dir.path().join("music").to_string_lossy().into_owned()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let short = "https://on.soundcloud.com/qdzBWHKcafdYwHWW7";
+        let first = service.enqueue(&[item(short)], JobSource::App).unwrap();
+        let again = service.enqueue(&[item(short)], JobSource::App).unwrap();
+        // Known by the track's own address from the first moment, and found
+        // waiting under it by the second asking.
+        assert_eq!(first.len(), 1);
+        assert!(
+            first[0].url.starts_with("https://soundcloud.com/"),
+            "{}",
+            first[0].url
+        );
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, first[0].id);
+        assert_eq!(service.db.list(JobFilter::Active, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_track_the_listing_said_cannot_be_had_is_not_queued() {
+        let service = ready();
+        let artwork = "https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg";
+        let entry = |url: &str, cannot: Option<&str>| PlaylistEntry {
+            url: url.into(),
+            title: "A track".into(),
+            channel: None,
+            duration_sec: Some(200),
+            track: TrackMeta::pending(),
+            cover: None,
+            thumbnail: Some(artwork.into()),
+            unavailable_reason: cannot.map(str::to_string),
+        };
+        let jobs = service
+            .enqueue_playlist(
+                "Soulhack",
+                &[
+                    entry("https://soundcloud.com/forss/city-ports", None),
+                    entry("", Some("SoundCloud offers only a 30-second preview")),
+                    entry(
+                        "https://soundcloud.com/forss/soulhack",
+                        Some("SoundCloud offers only a 30-second preview"),
+                    ),
+                ],
+                JobSource::App,
+            )
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].url, "https://soundcloud.com/forss/city-ports");
+        // The listing knew where the track's artwork is, so its file gets it.
+        assert_eq!(jobs[0].thumbnail.as_deref(), Some(artwork));
+        assert_eq!(jobs[0].batch_title.as_deref(), Some("Soulhack"));
+    }
+
+    #[test]
+    fn a_track_sent_with_no_address_is_left_out_rather_than_failing_the_rest() {
+        let service = ready();
+        // As from an extension that strips the reason a track cannot be had,
+        // and sends a listing's entries as it sees them.
+        let entry = |url: &str| PlaylistEntry {
+            url: url.into(),
+            title: "A track".into(),
+            channel: None,
+            duration_sec: Some(200),
+            track: TrackMeta::pending(),
+            cover: None,
+            thumbnail: None,
+            unavailable_reason: None,
+        };
+        let jobs = service
+            .enqueue_playlist(
+                "Soulhack",
+                &[entry(""), entry("https://soundcloud.com/forss/city-ports")],
+                JobSource::App,
+            )
+            .unwrap();
+        assert_eq!(
+            jobs.iter().map(|job| job.url.as_str()).collect::<Vec<_>>(),
+            ["https://soundcloud.com/forss/city-ports"]
+        );
+        // The same of tracks sent one by one.
+        let jobs = service
+            .enqueue(
+                &[item(""), item("https://soundcloud.com/forss/soulhack")],
+                JobSource::Extension,
+            )
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].url, "https://soundcloud.com/forss/soulhack");
+        // And nothing is asked about an address that is not one.
+        let found = service
+            .history(&[
+                String::new(),
+                "https://soundcloud.com/forss/soulhack".into(),
+            ])
+            .unwrap();
+        assert_eq!(found.len(), 1);
     }
 
     #[test]

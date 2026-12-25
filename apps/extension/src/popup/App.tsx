@@ -6,6 +6,7 @@ import {
   ArrowRepeatAll20Regular,
   CheckmarkCircle16Filled,
   DismissCircle16Filled,
+  Info16Regular,
   Open20Regular,
   Search20Regular,
 } from '@fluentui/react-icons';
@@ -28,16 +29,21 @@ import {
 import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 import {
   ARTISTS_HINT,
+  availableEntries,
+  SET_BESIDE,
   countOf,
   describeJob,
   entryTrack,
   trackLabel,
+  trackWord,
   hasArtists,
   incompleteTrack,
   isActive,
   playlistChoice,
   playlistSummary,
+  setWord,
   tailOf,
+  tooOldFor,
   withBatch,
   type BatchTags,
   type CoverHint,
@@ -54,7 +60,7 @@ import {
 
 import { extension } from '../shared/browser';
 import { RitsuConnection, RitsuError, toRitsuError } from '../shared/native';
-import { classifyLink, looksLikeLink, pageKey } from '../shared/youtube';
+import { classifyLink, looksLikeLink, pageKey } from '../shared/links';
 import { CoverFields } from './CoverFields';
 import { LookupFields, type LookupSource } from './LookupFields';
 import {
@@ -63,6 +69,7 @@ import {
   downloadsOf,
   editOf,
   formItems,
+  historyOf,
   justVideo,
   openPage,
   reviewOf,
@@ -100,7 +107,7 @@ const useStyles = makeStyles({
     ...shorthands.padding('28px', '20px'),
     textAlign: 'center',
   },
-  video: { display: 'flex', ...shorthands.gap('12px'), alignItems: 'center', minWidth: 0 },
+  track: { display: 'flex', ...shorthands.gap('12px'), alignItems: 'center', minWidth: 0 },
   thumb: {
     width: '128px',
     aspectRatio: '16 / 9',
@@ -109,12 +116,15 @@ const useStyles = makeStyles({
     borderRadius: '6px',
     backgroundColor: 'rgba(128, 128, 128, 0.2)',
   },
-  // The album cover a lookup found, square where the video's thumbnail is wide,
-  // with the way back to the thumbnail under it.
+  // SoundCloud's picture is the track's artwork, which is square where a
+  // video's thumbnail is wide.
+  artwork: { aspectRatio: '1 / 1' },
+  // The album cover a lookup found, square too, with the way back to the
+  // track's own picture under it.
   albumCover: { aspectRatio: '1 / 1' },
   albumCoverColumn: { display: 'flex', flexDirection: 'column', flexShrink: 0, ...shorthands.gap('4px') },
   videoTitle: { fontSize: '13px', fontWeight: 600, overflowWrap: 'anywhere' },
-  // A playlist the video's link named, offered beside the video.
+  // A playlist the track's link named, offered beside the track.
   playlist: { display: 'flex', ...shorthands.gap('10px'), alignItems: 'center', marginTop: '12px', minWidth: 0 },
   saved: { display: 'flex', alignItems: 'center', flexShrink: 0, ...shorthands.gap('6px'), fontWeight: 600 },
   // Says a track is someone else's song, at a glance.
@@ -190,7 +200,16 @@ function CoverChip({
   );
 }
 
-/** The tags of the video, compact enough for a popup. */
+/** The picture that stands for a track: a video's wide thumbnail, or the square artwork of a SoundCloud track. */
+function Picture({ src, url }: { src: string | null; url: string }) {
+  const styles = useStyles();
+  const artwork = trackWord(url) === 'track';
+  const className = artwork ? mergeClasses(styles.thumb, styles.artwork) : styles.thumb;
+  // A video's thumbnail is decoration beside its title; a track's artwork is the only picture of it.
+  return src ? <img src={src} alt={artwork ? 'Track artwork' : ''} className={className} /> : <div className={className} />;
+}
+
+/** The tags of a track, compact enough for a popup. */
 function TrackFields({
   value,
   single,
@@ -205,9 +224,9 @@ function TrackFields({
 }: {
   value: TrackMeta;
   single: boolean;
-  /** What the video is said to be a cover of. */
+  /** What the track is said to be a cover of. */
   cover: CoverMark;
-  /** How long the video is, for the lookup. */
+  /** How long the track is, for the lookup. */
   durationSec: number | null;
   /** Asks the app what MusicBrainz holds for the track. */
   lookup: LookupSource;
@@ -374,18 +393,14 @@ function Working({ jobs, onCancel }: { jobs: Job[]; onCancel: (job: Job) => void
   );
 }
 
-/** A video the app has in the library already. */
+/** A track the app has in the library already. */
 function SavedView({ job, onEdit, onDownloadAgain }: { job: Job; onEdit: () => void; onDownloadAgain: () => void }) {
   const styles = useStyles();
   return (
     <>
       <div className={styles.body}>
-        <div className={styles.video}>
-          {job.thumbnail ? (
-            <img src={job.thumbnail} alt="" className={styles.thumb} />
-          ) : (
-            <div className={styles.thumb} />
-          )}
+        <div className={styles.track}>
+          <Picture src={job.thumbnail} url={job.url} />
           <div>
             <Caption1 className={mergeClasses(styles.ok, styles.saved)}>
               <CheckmarkCircle16Filled />
@@ -440,6 +455,8 @@ export function App() {
   // Kept in refs: the connection is created once and outlives renders, and
   // `generation` tells which request for a page is the current one.
   const connection = useRef<RitsuConnection | null>(null);
+  /** The sites the app said it knows, once it has answered a ping; nothing before. */
+  const sites = useRef<readonly string[] | undefined>(undefined);
   const generation = useRef(0);
   const cache = useMemo(() => new ProbeCache(extension.storage.session), []);
 
@@ -464,9 +481,12 @@ export function App() {
       history: async (urls) => {
         try {
           return await connection.current!.history(urls);
-        } catch {
+        } catch (error) {
           // An app that does not know the request only costs what it could
-          // have said; one that cannot be reached is reported by the disconnect.
+          // have said; one that cannot be reached is reported by the
+          // disconnect. Anything else is said in the console, as what it costs
+          // reads the same to the user: nothing is known of the tracks.
+          console.warn('Ritsu could not say what became of these tracks', error);
           return [];
         }
       },
@@ -483,6 +503,13 @@ export function App() {
   /** Shows a page. The steps come from `openPage`; none arrives once another page is asked for. */
   const open = async (link: string, { again = false }: { again?: boolean } = {}) => {
     const mine = ++generation.current;
+    // An app from before the link's site would read the link its own way: a
+    // SoundCloud track as any other site's, and 30 seconds of it for the whole.
+    const tooOld = tooOldFor(sites.current, link);
+    if (tooOld) {
+      setState({ kind: 'error', error: new RitsuError('unsupported', tooOld) });
+      return;
+    }
     try {
       for await (const step of openPage(link, source, { again })) {
         if (mine !== generation.current) {
@@ -540,6 +567,7 @@ export function App() {
           return;
         }
         setAccent(pong.accent);
+        sites.current = pong.sites;
         if (link) {
           await open(link);
         } else {
@@ -641,6 +669,7 @@ export function App() {
             onAgain={() => void open(state.probe.url, { again: true })}
             onBack={() => leave(state.back)}
             onDownload={(items) => void download(items)}
+            onOpenSet={(address) => void open(address)}
             onReview={async (playlist) => {
               // Going back to a review for this playlist keeps it as it was;
               // otherwise the review is built afresh, with the downloads the
@@ -649,12 +678,8 @@ export function App() {
                 leave(state.back);
                 return;
               }
-              const known = await connection.current
-                ?.history(playlist.entries.map((entry) => entry.url))
-                .catch(() => []);
-              if (known) {
-                leave(reviewOf(playlist, known, state.probe));
-              }
+              const known = await historyOf(source, playlist);
+              leave(reviewOf(playlist, known, state.probe));
             }}
           />
         )}
@@ -689,8 +714,8 @@ export function App() {
                 appearance="subtle"
                 size="small"
                 icon={<ArrowClockwise20Regular />}
-                title="Ask the app again what this playlist holds"
-                aria-label="Look the playlist up again"
+                title="Ask the app again what this holds"
+                aria-label="Look it up again"
                 onClick={() => void open(state.probe.url, { again: true })}
               />
               <Button appearance="secondary" size="small" onClick={() => leave({ kind: 'paste' })}>
@@ -714,10 +739,11 @@ export function App() {
                 appearance="primary"
                 className={styles.grow}
                 icon={<ArrowDownload20Regular />}
-                disabled={incompleteTrack(state.probe.entries) !== null}
+                // Nothing can be asked for while a track that can be had lacks a title or an artist, nor when none can be.
+                disabled={availableEntries(state.probe).length === 0 || incompleteTrack(state.probe.entries) !== null}
                 onClick={() => void download(reviewItems(state))}
               >
-                Download all {state.probe.entries.length}
+                Download all {availableEntries(state.probe).length}
               </Button>
             </div>
           </>
@@ -750,7 +776,7 @@ export function App() {
   );
 }
 
-/** The playlist a video's link named, offered beside the video. */
+/** The playlist a track's link named, offered beside the track. */
 function BesidePlaylist({
   playlist,
   disabled,
@@ -783,7 +809,31 @@ function BesidePlaylist({
   );
 }
 
-/** The tags of a video to check before downloading, with any playlist its link named. */
+/** The SoundCloud set a track was opened from, offered beside the track. */
+function BesideSet({ address, disabled, onOpen }: { address: string; disabled: boolean; onOpen: () => void }) {
+  const styles = useStyles();
+  return (
+    <div className={styles.playlist}>
+      <div className={styles.grow}>
+        <div className={styles.videoTitle}>Set: {setWord(address)}</div>
+        <Caption1 className={styles.muted}>
+          The set this track was opened from. Its tracks are listed to check before anything is downloaded.
+        </Caption1>
+      </div>
+      <Button
+        appearance="secondary"
+        size="small"
+        icon={<ArrowDownload20Regular />}
+        disabled={disabled}
+        onClick={onOpen}
+      >
+        {SET_BESIDE}
+      </Button>
+    </div>
+  );
+}
+
+/** The tags of a track to check before downloading, with any playlist or set its link named. */
 function FormView({
   state,
   onTrack,
@@ -797,6 +847,7 @@ function FormView({
   onBack,
   onDownload,
   onReview,
+  onOpenSet,
 }: {
   state: Form;
   onTrack: (track: TrackMeta) => void;
@@ -806,7 +857,7 @@ function FormView({
   lookup: LookupSource;
   /** A match was chosen: the track is filled from it and its album, which brings its cover. */
   onMatch: (match: TrackMatch, details: ReleaseDetails) => void;
-  /** Shows the album cover a lookup found in place of the video's thumbnail, or goes back to the thumbnail. */
+  /** Shows the album cover a lookup found in place of the track's own picture, or goes back to that. */
   onAlbumCover: (cover: { preview: string; url: string } | null) => void;
   /** Asks the app whom a song was originally by. */
   find: (title: string) => Promise<OriginalArtistCandidate[]>;
@@ -815,15 +866,19 @@ function FormView({
   onDownload: (items: EnqueueItem[]) => void;
   /** Opens the review of the playlist the link named. */
   onReview: (playlist: PlaylistInfo) => void;
+  /** Asks for the SoundCloud set the link named, which is listed when asked for. */
+  onOpenSet: (address: string) => void;
 }) {
   const styles = useStyles();
   const playlist = state.probe.playlist;
-  // With an album beside it, the one video is the second choice.
+  const set = state.probe.setBeside;
+  // With an album beside it, the one track is the second choice.
   const choice = playlistChoice(playlist);
+  const word = trackWord(state.probe.url);
   return (
     <>
       <div className={styles.body}>
-        <div className={styles.video}>
+        <div className={styles.track}>
           {state.albumCover ? (
             // The album cover a match brought, square, with the way back under it.
             <div className={styles.albumCoverColumn}>
@@ -835,16 +890,14 @@ function FormView({
               <Button
                 appearance="subtle"
                 size="small"
-                title="Show the video’s thumbnail again, and put that into the file"
+                title={`Show the ${word}’s ${word === 'track' ? 'artwork' : 'thumbnail'} again, and put that into the file`}
                 onClick={() => onAlbumCover(null)}
               >
-                Video thumbnail
+                {word === 'track' ? 'Track artwork' : 'Video thumbnail'}
               </Button>
             </div>
-          ) : state.probe.thumbnail ? (
-            <img src={state.probe.thumbnail} alt="" className={styles.thumb} />
           ) : (
-            <div className={styles.thumb} />
+            <Picture src={state.probe.thumbnail} url={state.probe.url} />
           )}
           <div>
             <div className={styles.videoTitle}>{state.probe.title}</div>
@@ -856,12 +909,18 @@ function FormView({
           </div>
         </div>
         {playlist && (
-          // The link named a playlist besides the video: both can be had.
+          // The link named a playlist besides the track: both can be had.
           <BesidePlaylist
             playlist={playlist}
             disabled={state.checking}
             onReview={() => onReview(playlist)}
           />
+        )}
+        {set && (
+          // The link named a set besides the track: the set is not read with
+          // the track, which would cost three requests of SoundCloud for each
+          // of its tracks, but when it is asked for.
+          <BesideSet address={set} disabled={state.checking} onOpen={() => onOpenSet(set)} />
         )}
         <TrackFields
           value={state.track}
@@ -881,8 +940,8 @@ function FormView({
           appearance="subtle"
           size="small"
           icon={<ArrowClockwise20Regular />}
-          title="Ask the app again what this video is"
-          aria-label="Look the video up again"
+          title={`Ask the app again what this ${word} is`}
+          aria-label="Look it up again"
           onClick={onAgain}
         />
         <Button appearance="secondary" size="small" onClick={onBack}>
@@ -930,7 +989,12 @@ function PlaylistReview({ state, onTrack, onBatch }: {
       <Caption1 className={styles.muted}>{playlistSummary(state.probe)}</Caption1>
       {saved > 0 && (
         <Caption1 className={styles.muted}>
-          {saved === 1 ? 'One of them is already' : saved === state.probe.entries.length ? 'All of them are already' : `${saved} of them are already`}{' '}
+          {/* "All" is all that can be had: a track that cannot be is nobody's download. */}
+          {saved === 1
+            ? 'One of them is already'
+            : saved === availableEntries(state.probe).length
+              ? 'All of them are already'
+              : `${saved} of them are already`}{' '}
           in your library.
         </Caption1>
       )}
@@ -964,13 +1028,31 @@ function PlaylistReview({ state, onTrack, onBatch }: {
         {state.probe.entries.map((entry, index) => {
           const download = downloads.get(entry.url);
           const track = final[index]!.track;
+          if (entry.unavailableReason) {
+            // Said with the app's reason and nothing to type: it is left out of the download.
+            return (
+              <div key={`${entry.url}-${index}`} className={styles.entry}>
+                <span className={mergeClasses(styles.muted, styles.entryIndex)} title={entry.unavailableReason}>
+                  <Info16Regular />
+                </span>
+                <div className={styles.grow}>
+                  {/* A track SoundCloud would not name is known by its place in the set. */}
+                  <div className={mergeClasses(styles.entryTitle, styles.muted)} title={entry.title}>
+                    {entry.title || `Track ${index + 1}`}
+                  </div>
+                  <Caption1 className={styles.muted}>{entry.unavailableReason}</Caption1>
+                </div>
+              </div>
+            );
+          }
           return (
             <div key={`${entry.url}-${index}`} className={styles.entry}>
               <span
                 className={mergeClasses(download ? undefined : styles.muted, styles.entryIndex)}
                 title={download ? describeJob(download) : undefined}
               >
-                {download ? <StatusIcon job={download} /> : state.batch.numbered ? index + 1 : ''}
+                {/* Numbered among the tracks that can be had, wherever in the list this one stands. */}
+                {download ? <StatusIcon job={download} /> : (track.trackNumber ?? '')}
               </span>
               <div className={styles.grow}>
                 <Input
@@ -1009,16 +1091,14 @@ function PasteView({ onLookUp }: { onLookUp: (link: string) => void }) {
   const [link, setLink] = useState('');
   return (
     <div className={styles.body}>
-      <Body1>
-        Open a YouTube video or playlist in this tab, or paste a link:
-      </Body1>
+      <Body1>Open a YouTube or SoundCloud track, playlist or album in this tab, or paste a link:</Body1>
       <div className={styles.job} style={{ paddingLeft: 0 }}>
         <Input
           className={styles.grow}
           size="small"
           contentBefore={<Search20Regular />}
           placeholder="https://www.youtube.com/watch?v=…"
-          aria-label="YouTube link"
+          aria-label="Link"
           value={link}
           onChange={(_, data) => setLink(data.value)}
           onKeyDown={(event) => {

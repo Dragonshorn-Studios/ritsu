@@ -8,6 +8,7 @@ import {
   chromeExtensionIdSchema,
   enqueueItemSchema,
   isAlbumPlaylist,
+  isAvailable,
   jobSchema,
   nativeEventSchema,
   nativeRequestSchema,
@@ -15,6 +16,7 @@ import {
   originalArtistCandidateSchema,
   playlistChoice,
   playlistEntrySchema,
+  playlistInfoSchema,
   playlistSummary,
   pongSchema,
   probeResultSchema,
@@ -139,6 +141,140 @@ describe('fixtures decode on the TypeScript side', () => {
     expect(probeResultSchema.safeParse(fixture('probe-track.json')).success).toBe(true);
     expect(probeResultSchema.safeParse(fixture('probe-playlist.json')).success).toBe(true);
     expect(probeResultSchema.safeParse(fixture('probe-cover.json')).success).toBe(true);
+    // From SoundCloud: a track and a set, as the app answered on 2026-12-23.
+    expect(probeResultSchema.safeParse(fixture('probe-soundcloud-track.json')).success).toBe(true);
+    expect(probeResultSchema.safeParse(fixture('probe-soundcloud-set.json')).success).toBe(true);
+  });
+
+  it('a SoundCloud track answers at its own address, with its artwork and the year of its release', () => {
+    const probe = probeResultSchema.parse(fixture('probe-soundcloud-track.json'));
+    expect(probe).toMatchObject({
+      kind: 'track',
+      url: 'https://soundcloud.com/forss/flickermood',
+      videoId: '293',
+      title: 'Flickermood',
+      track: { artist: 'Forss', year: 2003, genre: 'Electronic', album: '' },
+      durationSec: 214,
+      thumbnail: 'https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg',
+      channel: 'Forss',
+    });
+  });
+
+  it('a SoundCloud set comes as an album, each track at its own address with its artwork', () => {
+    const set = probeResultSchema.parse(fixture('probe-soundcloud-set.json'));
+    expect(set.kind).toBe('playlist');
+    if (set.kind !== 'playlist') throw new Error('not a playlist');
+    expect(set).toMatchObject({ url: 'https://soundcloud.com/forss/sets/soulhack', title: 'Soulhack', count: 11, truncated: false, albumType: 'album' });
+    expect(set.entries).toHaveLength(11);
+    expect(set.entries[0]).toMatchObject({
+      url: 'https://soundcloud.com/forss/city-ports',
+      title: 'City Ports',
+      channel: 'Forss',
+      durationSec: 142,
+      thumbnail: 'https://i1.sndcdn.com/artworks-000067273298-mjh4vb-original.jpg',
+      track: { album: 'Soulhack', albumArtist: 'Forss', year: 2003, genre: 'Electronic' },
+    });
+    // Every one of them can be had, and says nothing of not being able to.
+    for (const entry of set.entries) {
+      expect(entry).not.toHaveProperty('unavailableReason');
+      expect(entry.thumbnail).toMatch(/^https:\/\/i1\.sndcdn\.com\/artworks-/);
+    }
+    expect(isAlbumPlaylist(set)).toBe(true);
+    expect(playlistSummary(set)).toBe('11 tracks, ready to check before anything is downloaded.');
+    expect(playlistChoice(set)?.whole).toBe('Download album (11)');
+  });
+
+  it('an entry that cannot be had says why, and is counted apart', () => {
+    const set = fixture('probe-soundcloud-set.json') as PlaylistInfo;
+    const unsaid = { ...set.entries[1]!, url: '', track: undefined, unavailableReason: 'SoundCloud would not say what this track is' };
+    const torn = { ...set, count: 3, entries: [set.entries[0]!, unsaid, set.entries[2]!] };
+    expect(playlistInfoSchema.safeParse(torn).success).toBe(true);
+    expect(playlistInfoSchema.parse(torn).entries[1]?.unavailableReason).toBe('SoundCloud would not say what this track is');
+    // A current app's entry that can be had carries no such word; one that says
+    // outright that nothing is withheld reads as the same.
+    expect(playlistEntrySchema.parse(set.entries[0]).unavailableReason).toBeUndefined();
+    expect(playlistEntrySchema.parse({ ...set.entries[0], unavailableReason: null }).unavailableReason).toBeNull();
+    expect(isAvailable(playlistEntrySchema.parse({ ...set.entries[0], unavailableReason: null }))).toBe(true);
+
+    expect(playlistSummary(torn)).toBe('3 tracks, 1 of which cannot be downloaded, ready to check before anything is downloaded.');
+    expect(playlistSummary({ ...torn, entries: [unsaid, unsaid] })).toBe(
+      '3 tracks, 2 of which cannot be downloaded, ready to check before anything is downloaded.',
+    );
+    // Only the ones that can be had are offered.
+    expect(playlistChoice(torn)?.whole).toBe('Download album (2)');
+    // And a long one, cut at what the app reads.
+    expect(playlistSummary({ ...set, count: 73, truncated: true })).toBe(
+      '73 tracks; only the first 11 are on offer, ready to check before anything is downloaded.',
+    );
+    // Both at once: a long one with tracks that cannot be had among those on offer.
+    const longTorn = { ...torn, count: 73, truncated: true };
+    expect(playlistSummary(longTorn)).toBe(
+      '73 tracks; only the first 3 are on offer, 1 of which cannot be downloaded, ready to check before anything is downloaded.',
+    );
+    expect(playlistChoice(longTorn)?.whole).toBe('Download album (2)');
+  });
+
+  it('tells a SoundCloud set by what SoundCloud calls it, and a YouTube one by its address', () => {
+    const set = { url: 'https://soundcloud.com/forss/sets/soulhack', albumType: 'album' } as PlaylistInfo;
+    expect(isAlbumPlaylist(set)).toBe(true);
+    expect(isAlbumPlaylist({ ...set, albumType: 'ep' })).toBe(true);
+    // A playlist of someone's favourites is no album, whatever its address.
+    expect(isAlbumPlaylist({ ...set, albumType: 'playlist' })).toBe(false);
+    // Nothing said: the address decides, as for a YouTube playlist.
+    expect(isAlbumPlaylist({ url: 'https://soundcloud.com/forss/sets/soulhack' } as PlaylistInfo)).toBe(false);
+    expect(isAlbumPlaylist({ url: 'https://www.youtube.com/playlist?list=OLAK5uy_abc' } as PlaylistInfo)).toBe(true);
+  });
+
+  it('takes an entry with no address only when it says why it cannot be had', () => {
+    const set = fixture('probe-soundcloud-set.json') as PlaylistInfo;
+    const canBeHad = set.entries[0]!;
+    // An address with nothing after it is no address: it cannot be had, and must say so.
+    expect(playlistEntrySchema.safeParse({ ...canBeHad, url: '' }).success).toBe(false);
+    expect(playlistEntrySchema.safeParse({ ...canBeHad, url: '  ' }).success).toBe(false);
+    // A reason with nothing in it is no reason, on a track that has an
+    // address as on one that has none.
+    expect(playlistEntrySchema.safeParse({ ...canBeHad, unavailableReason: '' }).success).toBe(false);
+    expect(
+      playlistEntrySchema.safeParse({ ...canBeHad, url: '', unavailableReason: '' }).success,
+    ).toBe(false);
+    // Said as absent or as null, a track that can be had is one.
+    expect(playlistEntrySchema.parse({ ...canBeHad, unavailableReason: null }).unavailableReason).toBeNull();
+    expect(playlistEntrySchema.safeParse({ ...canBeHad, url: '', unavailableReason: 'SoundCloud would not say what this track is' }).success).toBe(true);
+  });
+
+  it('takes from SoundCloud only the words it calls a set by', () => {
+    const set = fixture('probe-soundcloud-set.json') as PlaylistInfo;
+    for (const albumType of ['album', 'ep', 'playlist']) {
+      expect(playlistInfoSchema.parse({ ...set, albumType }).albumType).toBe(albumType);
+    }
+    // Said as absent or as null, as an older app or another sender may.
+    expect(playlistInfoSchema.parse(set).albumType).toBe('album');
+    expect(playlistInfoSchema.parse({ ...set, albumType: undefined }).albumType).toBeUndefined();
+    expect(playlistInfoSchema.parse({ ...set, albumType: null }).albumType).toBeNull();
+    // A word that is none of them is not passed on as one.
+    expect(playlistInfoSchema.safeParse({ ...set, albumType: 'compilation' }).success).toBe(false);
+  });
+
+  it('names a SoundCloud track’s set beside it without the set being read', () => {
+    const track = probeResultSchema.parse(fixture('probe-soundcloud-track-in-set.json'));
+    expect(track).toMatchObject({
+      kind: 'track',
+      url: 'https://soundcloud.com/forss/city-ports',
+      setBeside: 'https://soundcloud.com/forss/sets/soulhack',
+    });
+    // The set is not read with the track, and no playlist is offered beside it.
+    expect(track.kind === 'track' && track.playlist).toBeNull();
+    // From an app that predates it, nothing is named.
+    const alone = probeResultSchema.parse(fixture('probe-soundcloud-track.json'));
+    expect(alone.kind === 'track' && alone.setBeside).toBeUndefined();
+  });
+
+  it('says which sites the app knows, when it says', () => {
+    const pong = { version: '0.1.11', accent: '#0078d4', dev: false };
+    expect(pongSchema.parse({ ...pong, sites: ['youtube', 'soundcloud'] }).sites).toEqual(['youtube', 'soundcloud']);
+    // An app from before the sites were named says nothing of them, and still answers.
+    expect(pongSchema.parse(pong).sites).toBeUndefined();
+    expect(pongSchema.safeParse({ ...pong, sites: 'soundcloud' }).success).toBe(false);
   });
 
   it('carries what a title says about a cover, and nothing when it says nothing', () => {

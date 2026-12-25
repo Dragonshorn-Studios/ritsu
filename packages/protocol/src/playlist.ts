@@ -4,7 +4,7 @@
  * with. Shared by the app's dialog and the extension's popup.
  */
 import { hasArtists } from './artists';
-import { isAlbumPlaylist } from './format';
+import { isAlbumPlaylist, isAvailable } from './format';
 import type { PlaylistEntry, PlaylistInfo, TrackMeta } from './index';
 
 /** The tags a track starts with when the app said nothing about it. */
@@ -48,7 +48,7 @@ export function channelArtist(channel: string): string {
   return withoutTopic.replace(/\s+/g, ' ').trim();
 }
 
-/** What every track of a batch is given on top of its own title and artist. */
+/** What every track of a batch is given on top of its own title and artist. A field left empty leaves each track what it says of that itself. */
 export interface BatchTags {
   album: string;
   albumArtist: string;
@@ -59,9 +59,9 @@ export interface BatchTags {
 }
 
 /**
- * The artist an album is by, going by who uploaded its videos: the channel
- * behind more than half of them. Nothing when there is no such one, as on a
- * compilation.
+ * The artist an album is by, going by who uploaded its tracks: the channel
+ * behind more than half of the ones that can be had. Nothing when there is
+ * no such one, as on a compilation.
  */
 export function suggestedAlbumArtist(entries: readonly PlaylistEntry[]): string {
   const uploads = new Map<string, number>();
@@ -75,11 +75,11 @@ export function suggestedAlbumArtist(entries: readonly PlaylistEntry[]): string 
   return artist && count > entries.length / 2 ? artist : '';
 }
 
-/** What the batch starts out with: the playlist's title as the album when it is one, and who uploaded the videos as its artist. */
+/** What the batch starts out with: the playlist's title as the album when it is one, and who uploaded the tracks as its artist. */
 export function batchFor(playlist: PlaylistInfo): BatchTags {
   return {
     album: isAlbumPlaylist(playlist) ? playlist.title : '',
-    albumArtist: suggestedAlbumArtist(playlist.entries),
+    albumArtist: suggestedAlbumArtist(playlist.entries.filter(isAvailable)),
     year: null,
     genre: '',
     numbered: true,
@@ -91,24 +91,46 @@ export interface ReviewEntry extends PlaylistEntry {
   track: TrackMeta;
 }
 
-/** The tracks as they are downloaded: their own title and artist, and what the batch shares. */
+/**
+ * The tracks as they are downloaded: their own title and artist, and what
+ * the batch shares over what each says of that itself. A track is numbered
+ * among the ones that can be had, wherever in the list it stands.
+ */
 export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): ReviewEntry[] {
-  return entries.map((entry, index): ReviewEntry => ({
-    ...entry,
-    track: {
-      ...entryTrack(entry),
-      album: batch.album.trim(),
-      albumArtist: batch.albumArtist.trim(),
-      year: batch.year,
-      genre: batch.genre.trim(),
-      trackNumber: batch.numbered ? index + 1 : null,
-    },
-  }));
+  let number = 0;
+  return entries.map((entry): ReviewEntry => {
+    const own = entryTrack(entry);
+    const canBeHad = isAvailable(entry);
+    return {
+      ...entry,
+      track: {
+        ...own,
+        album: batch.album.trim() || own.album,
+        albumArtist: batch.albumArtist.trim() || own.albumArtist,
+        year: batch.year ?? own.year,
+        genre: batch.genre.trim() || own.genre,
+        trackNumber: batch.numbered && canBeHad ? ++number : null,
+      },
+    };
+  });
 }
 
-/** The first track whose title or artist is missing, if any: a track needs both. */
+/**
+ * The tracks a review asks the app to queue, once their tags were checked:
+ * those that can be had. What a review counts, says of the library and
+ * sends is the same list, made here.
+ */
+export function offeredEntries<T extends PlaylistEntry>(entries: readonly T[]): T[] {
+  return entries.filter(isAvailable);
+}
+
+/** The first track that can be had whose title or artist is missing, if any: a track needs both. */
 export function incompleteTrack(entries: readonly PlaylistEntry[]): PlaylistEntry | null {
-  return entries.find((entry) => !entryTrack(entry).title.trim() || !hasArtists(entryTrack(entry).artist)) ?? null;
+  return (
+    offeredEntries(entries).find(
+      (entry) => !entryTrack(entry).title.trim() || !hasArtists(entryTrack(entry).artist),
+    ) ?? null
+  );
 }
 
 /** A track number or a year from what was typed, or `null` for nothing or nonsense. No more than four digits. */

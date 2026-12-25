@@ -107,6 +107,47 @@ pub fn capture(command: &mut Command, timeout: Duration, what: &str) -> Result<S
     Ok(stdout.join().unwrap_or_default())
 }
 
+/// What a tool printed, and whether it failed; see [`capture_even_if_failed`].
+#[derive(Debug)]
+pub struct Unfinished {
+    pub stdout: String,
+    /// What went wrong, as [`failure_detail`] says it, when the tool failed.
+    pub failure: Option<String>,
+}
+
+/// Runs a tool and hands back what it printed whether or not it exited
+/// well, for one that says most of what it was asked before failing on part
+/// of it: a tool that died before saying anything is still an error.
+pub fn capture_even_if_failed(
+    command: &mut Command,
+    timeout: Duration,
+    what: &str,
+) -> Result<Unfinished> {
+    let mut child = command
+        .spawn()
+        .map_err(|e| Error::unavailable(format!("{what}: the tool could not be started ({e}).")))?;
+    let stdout = read_all(child.stdout.take().expect("stdout is piped"));
+    let stderr = read_all(child.stderr.take().expect("stderr is piped"));
+    let code = wait_with_timeout(&mut child, timeout);
+    let stderr = stderr.join().unwrap_or_default();
+    let Some(code) = code else {
+        return Err(Error::unavailable(format!(
+            "{what}: the tool did not answer in time."
+        )));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    if code != 0 && stdout.trim().is_empty() {
+        return Err(Error::probe_failed(format!(
+            "{what}: {}",
+            failure_detail(Some(code), &stderr)
+        )));
+    }
+    Ok(Unfinished {
+        stdout,
+        failure: (code != 0).then(|| failure_detail(Some(code), &stderr)),
+    })
+}
+
 /// Starts a process that outlives the caller and inherits none of its
 /// streams. Used when the native messaging host has to launch the app: the
 /// browser is waiting for the host's own stdout to close.
@@ -139,11 +180,13 @@ mod tests {
     #[test]
     fn capture_returns_stdout_and_reports_failures() {
         // `where` is on every Windows machine, prints plain text and uses its
-        // exit code to say whether it found anything.
+        // exit code to say whether it found anything. It is given half a
+        // minute, like PowerShell below: on CI's runner, with the other test
+        // starting PowerShell beside it, ten seconds were not always enough.
         let where_exe = Path::new("C:/Windows/System32/where.exe");
         let out = capture(
             base_command(where_exe).arg("where.exe"),
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             "Test",
         )
         .unwrap();
@@ -151,7 +194,7 @@ mod tests {
 
         let err = capture(
             base_command(where_exe).arg("no-such-file-ritsu"),
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             "Test",
         )
         .unwrap_err();
@@ -168,5 +211,44 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("did not answer"));
+    }
+
+    #[test]
+    fn what_was_printed_is_had_even_when_the_tool_failed() {
+        // PowerShell says a word, then exits with 1. (`cmd` reads a quoted
+        // program path with `&` in the command in ways of its own.)
+        let shell = Path::new("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+        let unfinished = capture_even_if_failed(
+            base_command(shell).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Write-Output said; exit 1",
+            ]),
+            Duration::from_secs(30),
+            "Test",
+        )
+        .unwrap();
+        assert_eq!(unfinished.stdout.trim(), "said");
+        assert!(unfinished.failure.is_some());
+
+        // A tool that failed before saying anything is only a failure.
+        let where_exe = Path::new("C:/Windows/System32/where.exe");
+        let err = capture_even_if_failed(
+            base_command(where_exe).arg("no-such-file-ritsu"),
+            Duration::from_secs(30),
+            "Test",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("code 1"), "{}", err.message);
+
+        // One that did well has nothing to say of failures.
+        let unfinished = capture_even_if_failed(
+            base_command(where_exe).arg("where.exe"),
+            Duration::from_secs(30),
+            "Test",
+        )
+        .unwrap();
+        assert!(unfinished.failure.is_none());
     }
 }

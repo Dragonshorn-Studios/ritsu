@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { describeJob, jobSchema, tailOf, type Job } from './index';
+import { describeJob, jobSchema, tailOf, trackWord, type Job } from './index';
 
 const done: Job = jobSchema.parse({
   id: 1,
@@ -43,5 +43,23 @@ describe('what became of a finished download', () => {
     expect(tailOf('Song.mp3')).toBe('Song.mp3');
     expect(tailOf(null)).toBe('');
     expect(tailOf(undefined)).toBe('');
+  });
+
+  it('says a SoundCloud track is looked up as a track, and a YouTube one as a video', () => {
+    const probing = (url: string): string => describeJob({ ...done, url, status: 'probing' });
+    expect(probing('https://soundcloud.com/forss/flickermood')).toBe('Looking up the track');
+    expect(probing('https://on.soundcloud.com/qdzBWHKcafdYwHWW7')).toBe('Looking up the track');
+    expect(probing('https://youtu.be/abc')).toBe('Looking up the video');
+  });
+});
+
+describe('trackWord', () => {
+  it('calls one thing to download a track on SoundCloud and a video on YouTube, by its address', () => {
+    for (const link of ['https://soundcloud.com/forss/flickermood', 'https://on.soundcloud.com/qdzBWHKcafdYwHWW7', 'https://m.soundcloud.com/forss/sets/soulhack']) {
+      expect(trackWord(link), link).toBe('track');
+    }
+    for (const link of ['https://youtu.be/abc', 'https://www.youtube.com/watch?v=abc', 'https://example.com/']) {
+      expect(trackWord(link), link).toBe('video');
+    }
   });
 });

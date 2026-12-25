@@ -70,7 +70,7 @@ fn firefox_registry_key() -> String {
 pub fn chrome_manifest(exe: &Path, extension_ids: &[String]) -> Value {
     json!({
         "name": IDS.host_name,
-        "description": "Ritsu: sends YouTube videos from the browser extension to the desktop app",
+        "description": "Ritsu: sends YouTube and SoundCloud tracks from the browser extension to the desktop app",
         "path": display(exe),
         "type": "stdio",
         "allowed_origins": extension_ids.iter().map(|id| ids::chrome_origin(id)).collect::<Vec<_>>(),
@@ -80,7 +80,7 @@ pub fn chrome_manifest(exe: &Path, extension_ids: &[String]) -> Value {
 pub fn firefox_manifest(exe: &Path, extension_ids: &[String]) -> Value {
     json!({
         "name": IDS.host_name,
-        "description": "Ritsu: sends YouTube videos from the browser extension to the desktop app",
+        "description": "Ritsu: sends YouTube and SoundCloud tracks from the browser extension to the desktop app",
         "path": display(exe),
         "type": "stdio",
         "allowed_extensions": extension_ids,
@@ -211,7 +211,7 @@ mod tests {
             manifest,
             json!({
                 "name": "info.dragonshorn.ritsu.host",
-                "description": "Ritsu: sends YouTube videos from the browser extension to the desktop app",
+                "description": "Ritsu: sends YouTube and SoundCloud tracks from the browser extension to the desktop app",
                 "path": "C:\\Apps\\ritsu.exe",
                 "type": "stdio",
                 "allowed_origins": ["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"]

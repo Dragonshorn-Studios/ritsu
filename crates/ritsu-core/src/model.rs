@@ -273,9 +273,16 @@ pub enum FileLocation {
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: i64,
+    /// The address the track is downloaded from and known by: the one the
+    /// site keeps for it once a lookup was made, whichever spelling of its
+    /// link was queued.
     pub url: String,
+    /// A YouTube video's id, which spells out its address on its own, and by
+    /// which the library is searched for it. Empty for a SoundCloud track,
+    /// whose number there tells tracks apart and nothing else: it is known by
+    /// its address.
     pub video_id: String,
-    /// The video's own title, kept for display.
+    /// The track's own title, kept for display.
     pub title: String,
     pub track: TrackMeta,
     /// What the titles say, or what someone confirmed, about the track
@@ -378,11 +385,14 @@ impl Job {
         }
     }
 
-    /// The video a file downloaded for this job says it came from: the one
-    /// address YouTube keeps for its id, whatever spelling of the link was
-    /// pasted, so that the same video is recognised from any of them.
+    /// The track a file downloaded for this job says it came from: for a
+    /// YouTube video, the one address YouTube keeps for its id, whatever
+    /// spelling of the link was pasted, so that the same video is recognised
+    /// from any of them; for any other track, its address as the job keeps
+    /// it, but for a private SoundCloud track without the token that is the
+    /// way in: a file is shared, and that is the downloader's to give.
     pub fn origin_url(&self) -> String {
-        crate::util::video_address(&self.video_id, &self.url)
+        crate::util::address_shared(&crate::util::video_address(&self.video_id, &self.url))
     }
 
     /// Brings the cover hint in line with what was confirmed about the
@@ -416,23 +426,40 @@ pub struct PlaylistEntry {
     pub title: String,
     pub channel: Option<String>,
     pub duration_sec: Option<u64>,
-    /// What Ritsu would tag the track with going by the video's title alone.
-    /// The app fills it in for every entry it lists, so that it can be
-    /// checked before downloading; sent back with a title, the tags are what
-    /// was seen, and the video is not looked up again.
+    /// What Ritsu would tag the track with going by its title alone. The
+    /// app fills it in for every entry it lists, so that it can be checked
+    /// before downloading; sent back with a title, the tags are what was
+    /// seen, and the track is not looked up again.
     #[serde(default = "unset_track")]
     pub track: TrackMeta,
-    /// What the video's title says about the track being a cover. The app
-    /// fills it in for every entry it lists; read as none from an app that
-    /// predates it.
+    /// What a YouTube video's title says about the track being a cover. The
+    /// app fills it in for every entry it lists; read as none from an app
+    /// that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<CoverHint>,
+    /// Where the picture of the track is, when the listing knows: the artwork
+    /// of a SoundCloud track, which is the cover its file is given. Left out
+    /// when it is unknown, and by an app that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    /// Why the track cannot be downloaded, when it cannot: SoundCloud offers
+    /// only a preview of a track that needs Go+, and cannot always say what a
+    /// track of a set is. Such an entry is shown and left out of a download.
+    /// Left out when the track can be had, and by an app that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
 }
 
 impl PlaylistEntry {
     /// `true` when `track` holds tags someone saw and sent back.
     pub fn is_tagged(&self) -> bool {
         !self.track.title.trim().is_empty()
+    }
+
+    /// `true` when the track can be downloaded: nothing is said against it,
+    /// and there is an address to download it from.
+    pub fn is_available(&self) -> bool {
+        self.unavailable_reason.is_none() && !self.url.trim().is_empty()
     }
 }
 
@@ -446,6 +473,11 @@ pub struct PlaylistInfo {
     /// True when `entries` was capped and holds fewer items than `count`.
     pub truncated: bool,
     pub entries: Vec<PlaylistEntry>,
+    /// What SoundCloud calls one of its sets: an album, an EP or a playlist.
+    /// Left out for a YouTube playlist, whose address says what it is, and
+    /// by an app that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -473,6 +505,13 @@ pub enum ProbeResult {
         /// answer for a video alone stays small.
         #[serde(default)]
         playlist: Option<Box<PlaylistInfo>>,
+        /// The address of the SoundCloud set a track was opened from, when
+        /// the link named one. The set is not read with the track: reading
+        /// one costs three requests of SoundCloud for each of its tracks, so
+        /// it is looked up when asked for, by this address. `None` for a
+        /// track alone, and from an app that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set_beside: Option<String>,
     },
     Playlist {
         #[serde(flatten)]
@@ -594,6 +633,10 @@ pub struct Pong {
     /// The Windows accent color as `#rrggbb`, when one can be read.
     pub accent: Option<String>,
     pub dev: bool,
+    /// The sites the app knows, by name. One from before a site was added
+    /// says nothing of it, and would read a link of that site as it reads any
+    /// other site's; the extension asks here before it trusts the app with one.
+    pub sites: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -833,6 +876,75 @@ mod tests {
     }
 
     #[test]
+    fn soundcloud_probe_fixtures_decode_and_come_out_as_they_went_in() {
+        // Two answers of 2026-12-23, as the debug build gave them: a track
+        // and a set. What an entry does not have, a reason it cannot be had,
+        // is left out rather than said to be absent.
+        for name in ["probe-soundcloud-track.json", "probe-soundcloud-set.json"] {
+            let raw = fixture(name);
+            let probe: ProbeResult = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&probe).unwrap(), raw, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_track_opened_from_a_set_names_the_set_without_it_being_read() {
+        // As the app answers a track opened from a set: what it says of the
+        // track, and the set's address beside it. Nothing of the set is read,
+        // so no playlist comes with it.
+        let raw = fixture("probe-soundcloud-track-in-set.json");
+        let probe: ProbeResult = serde_json::from_value(raw.clone()).unwrap();
+        assert!(matches!(
+            &probe,
+            ProbeResult::Track { set_beside, playlist: None, .. }
+                if set_beside.as_deref() == Some("https://soundcloud.com/forss/sets/soulhack")
+        ));
+        assert_eq!(serde_json::to_value(&probe).unwrap(), raw);
+        // From an app that predates it, a track that names no set reads as one.
+        let alone = fixture("probe-soundcloud-track.json");
+        let probe: ProbeResult = serde_json::from_value(alone.clone()).unwrap();
+        assert!(matches!(
+            &probe,
+            ProbeResult::Track {
+                set_beside: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&probe).unwrap(), alone);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_had_says_why_and_is_left_out_of_a_download() {
+        let raw = serde_json::json!({
+            "url": "",
+            "title": "",
+            "channel": null,
+            "durationSec": null,
+            "track": { "title": "", "artist": "", "album": "", "albumArtist": "", "trackNumber": null, "year": null, "genre": "" },
+            "thumbnail": "https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg",
+            "unavailableReason": "SoundCloud offers only a 30-second preview of this track"
+        });
+        let entry: PlaylistEntry = serde_json::from_value(raw.clone()).unwrap();
+        assert!(!entry.is_available());
+        assert_eq!(
+            entry.unavailable_reason.as_deref(),
+            Some("SoundCloud offers only a 30-second preview of this track")
+        );
+        assert_eq!(
+            entry.thumbnail.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg")
+        );
+        assert_eq!(serde_json::to_value(&entry).unwrap(), raw);
+
+        // An entry from before either was said reads as a track that can be had, with no picture.
+        let old = serde_json::json!({ "url": "https://soundcloud.com/forss/flickermood", "title": "Flickermood", "channel": "Forss", "durationSec": 214, "track": { "title": "Flickermood", "artist": "Forss", "album": "", "albumArtist": "", "trackNumber": null, "year": 2003, "genre": "Electronic" } });
+        let entry: PlaylistEntry = serde_json::from_value(old.clone()).unwrap();
+        assert!(entry.is_available());
+        assert_eq!(entry.thumbnail, None);
+        assert_eq!(serde_json::to_value(&entry).unwrap(), old);
+    }
+
+    #[test]
     fn a_video_inside_a_playlist_carries_it() {
         let entries = vec![PlaylistEntry {
             url: "https://www.youtube.com/watch?v=bbb".into(),
@@ -841,6 +953,8 @@ mod tests {
             duration_sec: None,
             track: TrackMeta::pending(),
             cover: None,
+            thumbnail: None,
+            unavailable_reason: None,
         }];
         let playlist = PlaylistInfo {
             url: "https://www.youtube.com/playlist?list=OLAK5uy_abc".into(),
@@ -848,6 +962,7 @@ mod tests {
             count: 1,
             truncated: false,
             entries,
+            album_type: None,
         };
         let mut track: ProbeResult = serde_json::from_value(fixture("probe-track.json")).unwrap();
         let ProbeResult::Track { playlist: slot, .. } = &mut track else {
@@ -970,6 +1085,21 @@ mod tests {
         assert_eq!(job.origin_url(), "https://youtu.be/abc?t=3");
         job.video_id = "abc".into();
         assert_eq!(job.origin_url(), "https://www.youtube.com/watch?v=abc");
+    }
+
+    #[test]
+    fn a_private_track_s_file_does_not_carry_the_way_in() {
+        // The job keeps the secret link, as it is how the track is reached;
+        // what it says of where its file came from leaves the token out.
+        let job = Job::new(
+            "https://soundcloud.com/forss/flickermood/s-VnXgH",
+            JobSource::App,
+        );
+        assert_eq!(job.url, "https://soundcloud.com/forss/flickermood/s-VnXgH");
+        assert_eq!(job.origin_url(), "https://soundcloud.com/forss/flickermood");
+        // A public track's address is said as it is.
+        let job = Job::new("https://soundcloud.com/forss/city-ports", JobSource::App);
+        assert_eq!(job.origin_url(), "https://soundcloud.com/forss/city-ports");
     }
 
     #[test]

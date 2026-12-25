@@ -5,7 +5,7 @@
 <h1 align="center">Ritsu</h1>
 
 <p align="center">
-  YouTube links in, a sorted and tagged MP3 library out.<br>
+  YouTube and SoundCloud links in, a sorted and tagged MP3 library out.<br>
   A Windows app, with a browser extension for Chrome and Firefox.
 </p>
 
@@ -33,16 +33,18 @@
   <img alt="The Ritsu window, with the Library showing Rick Astley's albums and one of them open with its cover and tracks" src="docs/library-dark.webp" width="1180">
 </picture>
 
-Ritsu downloads music from YouTube and keeps it in order. Paste a link in the
-app, or click the Ritsu button in the browser while a video is open: Ritsu
-downloads it with [yt-dlp](https://github.com/yt-dlp/yt-dlp), works out the
-artist, album and title, writes the tags with the cover, and files it as
-`Artist/Album/01 - Title.mp3`.
+Ritsu downloads music from YouTube and SoundCloud and keeps it in order. Paste
+a link in the app, or click the Ritsu button in the browser while a track is
+open: Ritsu downloads it with [yt-dlp](https://github.com/yt-dlp/yt-dlp),
+works out the artist, album and title, writes the tags with the cover, and
+files it as `Artist/Album/01 - Title.mp3`.
 
 ## ✨ Features
 
 - **Tags are checked before anything is downloaded**, and can be changed
   afterwards for a track or for a whole album.
+- **Two sources**, YouTube and SoundCloud: a video, a track, a playlist or an
+  album from either, each tagged from what its source says of it.
 - **Several artists**, as the song was made: `;` between them in any artist
   field, and each is written to the file as an artist of its own.
 - **Tags from MusicBrainz**, the open music database: look the track up by
@@ -50,8 +52,8 @@ artist, album and title, writes the tags with the cover, and files it as
   number and the album cover are filled in.
 - **A library that browses by artist and album**, with covers, ready for
   Windows Explorer and players such as MediaMonkey.
-- **Playlists.** Queue a whole playlist; each video is tagged from its own
-  metadata.
+- **Playlists and albums.** Queue a whole playlist or a SoundCloud set; each
+  track is tagged from its own metadata.
 - **Looks like Windows 11.** Fluent UI, the light or dark theme of the
   system, its accent color, and the Mica material behind the window.
 - **Covers from an image file, the clipboard or a link**, for a track or for
@@ -84,42 +86,43 @@ Uninstalling removes the first, not the second.
 
 Paste a link at the top of the Queue and press Enter, or send the page from
 the browser. Before anything is downloaded, Ritsu shows what it worked out:
-the tags, the cover from the video, and the path the file will get. Change
-whatever is wrong and press Download. A **Cover** checkbox, ticked already
-when the video's title says the song is someone else's, names the original
-artist; **Find** asks YouTube for the song and offers whoever its videos
-name most often.
+the tags, the cover, and the path the file will get. Change whatever is wrong
+and press Download. A **Cover** checkbox, ticked already when the title says
+the song is someone else's, names the original artist; **Find** asks YouTube
+for the song and offers whoever its videos name most often.
 
 **Look up on MusicBrainz…** asks the open music database for the track, by
 its title and artist, and offers what it holds: the song's recordings, each
 with its album, the year and the track's place on it. Pick one, and the tags
 are filled in from it and from its album — the artists, the album, its
 artists, the year, the track number and the genre most agreed on — and its
-album cover takes the place of the video's thumbnail, with **Video
-thumbnail** to go back. The video's length tells one recording of a song
-from another: a live video finds the live album. A channel's name is often
-not whom the song was released by. The video "Alohaii - Here We Go (feat.
-kyOresu)" is released as *Here We Go* by `Lone Alpha; kyOresu`, on *Virtual
-Paradise*.
+album cover takes the place of the track's own picture, with **Video
+thumbnail** (on SoundCloud, **Track artwork**) to go back. The track's length
+tells one recording of a song from another: a live video finds the live
+album. A channel's name is often not whom the song was released by. The video
+"Alohaii - Here We Go (feat. kyOresu)" is released as *Here We Go* by
+`Lone Alpha; kyOresu`, on *Virtual Paradise*.
 
-A link can name a video *and* the playlist it sits in: YouTube puts a `list`
-on most links to videos opened from a playlist, an album or an "up next"
-mix. Ritsu reads both and offers either, the video or the whole playlist. For
-an album the album is the main button; for any other list the video is.
+A link can name a track *and* the list it sits in. YouTube puts a `list` on
+most links to videos opened from a playlist, an album or an "up next" mix:
+Ritsu reads both and offers either, the track or the whole list. For an album
+the album is the main button; for any other list the track is. SoundCloud
+names the set after `?in=` when a track is opened from one. There the track
+opens as any track does, with **Download the whole set…** beside it, and the
+set is read when that is clicked: reading a SoundCloud set costs three
+requests a track, and SoundCloud keeps count (see [SoundCloud](#soundcloud)).
+The reading can take a while. The form waits for it, but **Cancel** does not:
+closed meanwhile, the dialog stays closed whatever the reading finds.
 
 The playlist opens as a review before anything is downloaded: every track's
-title and artist, worked out from the video's title and editable, the file
-each track becomes, and what the batch shares — album, album artist, year,
-genre, and whether the tracks are numbered in order. The tracks are
+title and artist, worked out from the video's title or from what SoundCloud
+says of the track, and editable; the file each track becomes; and what the
+batch shares — album, album artist, year, genre, and whether the tracks are
+numbered in order. On SoundCloud, a track that cannot be had, such as one
+that needs Go+, is listed with the reason and left out. The tracks are
 downloaded with what you see. In the Library, an album's tracks can be put
 into a new order by dragging; the numbers follow, and the files are renamed
 to match.
-
-Finished files land under the album's artist by default
-(`{album_artist}/{album}/{track} - {title}`), with the track's own artist
-when the album has none, so that an album stays in one folder whoever of its
-tracks made which song. A music folder set up before this default keeps its
-layout; the earlier default is carried over to the new one.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/add-light.webp">
@@ -136,9 +139,56 @@ We Go`. In the same way, several artists go into one field separated by `;`,
 as MediaMonkey has them: type `Linkin Park; Jay-Z`, and the file says both.
 
 Finished files land in the music folder according to the layout in Settings,
-by default `{album_artist}/{album}/{track} - {title}`. Tracks without an
-album go straight under the artist, and a field with several artists files
-under the first of them.
+by default `{album_artist}/{album}/{track} - {title}`, with the track's own
+artist when the album has none, so that an album stays in one folder whoever
+of its tracks made which song. Tracks without an album go straight under the
+artist, and a field with several artists files under the first of them. A
+music folder set up before this default keeps its layout; the earlier default
+is carried over to the new one.
+
+### SoundCloud
+
+A SoundCloud track or set goes through the same steps as a YouTube video or
+playlist: pasted into the app, opened in the browser, or sent from the link's
+context menu, which asks nothing and sends a set as its tracks with the tags
+a review would suggest. A short link (`on.soundcloud.com/…`, what **Share**
+copies) says nothing of what it leads to, so it is followed when a download is
+asked for: it leads to the same track as its full one, or, from the context
+menu, to a set, sent as its tracks. A private track keeps its secret link,
+which is how it is reached; none of its files says it. A track is known by
+the one address SoundCloud gives it, however its link was spelled, from the
+moment it is queued, so the app and the extension agree on whether
+it is in the library.
+
+The picture of a track is its artwork, square where a video's thumbnail is
+wide, and it becomes the file's cover; a track without artwork gets none,
+rather than its uploader's picture. The tags come from what SoundCloud holds
+for the track — the artists its publisher names, or the uploader; the genre;
+the year it was released, or uploaded; a title is read for tags only where
+SoundCloud names no artist. A set is read track by track before the review,
+so each is there with its name, artist and length, and the set's title and
+uploader start out as the album and its artist. SoundCloud says of each set
+whether it is an album, an EP or a playlist; the first two are treated as an
+album, and a playlist is not.
+
+- Ritsu signs in to nobody. SoundCloud gives a listener who is not signed in
+  its AAC streams only, which Ritsu converts to MP3 at the quality set in
+  Settings. The file is then no better than the AAC it came from.
+- A set is read up to its first 50 tracks. A longer one offers those, as a
+  long YouTube playlist does.
+- A track that needs SoundCloud Go+ is refused, rather than downloaded as
+  the 30-second preview SoundCloud puts in its place. In a set, such tracks
+  are listed with the reason and the rest are downloaded.
+- SoundCloud keeps count of the requests made from a machine, and refuses
+  them all for some minutes after about six hundred in ten. Ritsu then says
+  so; a pause is all it needs. Reading a set costs three requests a track,
+  which is why a track opened from a set does not read the set until asked.
+  An app too old for SoundCloud is told so by the extension rather than
+  trusted with a SoundCloud link.
+
+Not supported: a profile's own lists (tracks, likes, reposts), stations,
+anything that needs SoundCloud Go+, and a private set. **Find** stays a
+YouTube search, which is what "who first did this song" needs.
 
 ### The queue
 
@@ -149,7 +199,7 @@ can be played, shown in its folder, or removed with or without its file.
 Finished downloads stay in the list wherever their files go. When MediaMonkey
 files them out of the music folder into its own library, Ritsu asks its
 library where each file went, so the download can still be played and shown
-in its folder, and the browser extension still knows the video is in your
+in its folder, and the browser extension still knows the track is in your
 library. A file that was deleted says so instead.
 
 <picture>
@@ -187,11 +237,11 @@ MediaMonkey reads embedded covers on its own; it picks up changed files on
 its next library scan.
 
 The album cover a lookup found is fetched from the Cover Art Archive, in
-full, when the file is tagged, and goes into it in place of the video's
-thumbnail. When it cannot be had, the thumbnail goes in after all: a
-download never fails over a cover.
+full, when the file is tagged, and goes into it in place of the track's own
+picture. When it cannot be had, that picture goes in after all: a download
+never fails over a cover.
 
-Each file also records which video it was downloaded from, in a text frame of
+Each file also records which track it was downloaded from, in a text frame of
 Ritsu's own (`RITSU_URL`). MediaMonkey keeps such frames in its library, and
 that is how Ritsu tells a download again after MediaMonkey has moved it and
 changed its tags. When a file leaves the music folder, Ritsu reads
@@ -231,29 +281,34 @@ in the same place.
 
 ## 🧩 Browser extension
 
-The extension adds a Ritsu button to the toolbar. On a YouTube video, its
-popup shows the tags the app worked out, to change or to download as they
-are. It asks the app first what it already has for the video: one that is
-downloading right now shows its progress, and one that is in the library says
-so, with a "Download again" button. What the app answered about a page is
-kept for an hour, for the twenty pages seen last, so opening the popup again
-on the same page is instant; an app too old for the question costs only
-that. A **Single** checkbox files a track under its own title, as
+The extension adds a Ritsu button to the toolbar. On a YouTube video or a
+SoundCloud track, its popup shows the tags the app worked out, to change or
+to download as they are. It asks the app first what it already has for it:
+one that is downloading right now shows its progress, and one that is in the
+library says so, with a "Download again" button. What the app answered about
+a page is kept for an hour, for the twenty pages seen last, so opening the
+popup again on the same page is instant; an app too old for the question
+costs only that. A **Single** checkbox files a track under its own title, as
 `<Title> (Single)`. A **Cover** checkbox says the song is someone else's; it
-is ticked already when the video's title says so, and **Original artist**
-names whose song it is. Both are written to the file when it downloads (the
-cover genre keyword, and `TOPE`, the original artist), and win over what the
-titles say. **Find** asks YouTube for the song and offers whoever its videos
-name most often, to fill the name in with a click. The album artist and the
-genre have their fields here too, and **Look up on MusicBrainz** offers the
-recordings MusicBrainz holds for the title and the artist; the one picked
-fills the tags from itself and its album, cover included, as
-[in the app](#adding-a-download). On any link to a YouTube video, the
-context menu has "Download audio with Ritsu".
+is ticked already when the title says so, and **Original artist** names whose
+song it is. Both are written to the file when it downloads (the cover genre
+keyword, and `TOPE`, the original artist), and win over what the titles say.
+**Find** asks YouTube for the song and offers whoever its videos name most
+often, to fill the name in with a click. The album artist and the genre have
+their fields here too, and **Look up on MusicBrainz** offers the recordings
+MusicBrainz holds for the title and the artist; the one picked fills the tags
+from itself and its album, cover included, as
+[in the app](#adding-a-download). On any link to a YouTube video or playlist,
+a SoundCloud track or a set, the context menu has "Download audio with Ritsu":
+a track is sent as it is, and a playlist or set is read and sent track by
+track, with the tags a review would suggest.
 
-The extension makes no request of its own. It talks to the app, and the app
-asks MusicBrainz for a lookup's title, artist and video length, and for
-nothing else.
+The extension asks the sites for nothing but the pictures it shows, and reads
+nothing of a page but its address. The browser is told it may do that much
+on YouTube's and SoundCloud's addresses, which is what shows the popup there
+and offers the menu on their links. It talks to the app alone: the app asks
+the source for the track, and MusicBrainz for a lookup's title, artist and
+length.
 
 <table>
   <tr>
@@ -312,6 +367,7 @@ flowchart LR
     host -- "named pipe" --> app[Ritsu app]
     app -- "Tauri commands" --- window[Window]
     app --> worker[Queue worker] --> engine[yt-dlp and ffmpeg] --> folder[(Music folder)]
+    engine -- "downloads from" --> sources[(YouTube and SoundCloud)]
     app -- "a lookup" --> musicbrainz[(MusicBrainz)]
 ```
 
