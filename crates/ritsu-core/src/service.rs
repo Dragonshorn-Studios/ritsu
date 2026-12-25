@@ -639,7 +639,9 @@ impl Service {
     /// Saves new jobs, skipping videos that are already waiting. Those sent
     /// under a name are one batch, which the window lists under it: the name
     /// is kept as it reads, a name with nothing in it makes no batch, and one
-    /// too long is refused, as a tag too long is.
+    /// too long is refused, as a tag too long is. A list sent again while
+    /// some of its tracks are still waiting is the batch they are in: one of
+    /// its own would be listed beside it, under the same name.
     fn enqueue_drafts(&self, drafts: Vec<Job>, name: Option<&str>) -> Result<Vec<Job>> {
         self.library()?;
         self.engine.resolve()?;
@@ -653,12 +655,28 @@ impl Service {
             }
             Some(title) => Some(title),
         };
-        let batch_id = batch.map(|_| uuid::Uuid::new_v4().to_string());
+        // Asked for before anything is saved, as which batch the rest join
+        // depends on it: a track queued before the first one found waiting
+        // would be of another batch.
+        let waiting: Vec<Option<Job>> = drafts
+            .iter()
+            .map(|draft| self.db.find_active_by_url(&draft.url))
+            .collect::<Result<_>>()?;
+        let batch_id = match batch {
+            // The batch of the first of the list's tracks waiting under this name.
+            Some(title) => waiting
+                .iter()
+                .flatten()
+                .find(|job| job.batch_title.as_deref() == Some(title))
+                .and_then(|job| job.batch_id.clone())
+                .or_else(|| Some(uuid::Uuid::new_v4().to_string())),
+            None => None,
+        };
         let mut jobs = Vec::new();
         let mut added = false;
-        for mut draft in drafts {
+        for (mut draft, waiting) in drafts.into_iter().zip(waiting) {
             // A video already waiting is not queued twice.
-            if let Some(existing) = self.db.find_active_by_url(&draft.url)? {
+            if let Some(existing) = waiting {
                 jobs.push(existing);
                 continue;
             }
@@ -2321,6 +2339,76 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_list_sent_again_while_its_tracks_are_still_waiting_joins_their_batch() {
+        let service = ready();
+        let tracks = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| item(&format!("https://soundcloud.com/forss/{name}")))
+                .collect::<Vec<_>>()
+        };
+        let send = |names: &[&str], title: &str| {
+            service
+                .enqueue_batch(&tracks(names), JobSource::Extension, Some(title))
+                .unwrap()
+        };
+        let batches = |jobs: &[Job]| {
+            jobs.iter()
+                .map(|job| job.batch_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let first = send(&["one", "two", "three"], "Soulhack");
+        let soulhack = first[0].batch_id.clone().unwrap();
+        // The first track's download failed; the other two are still waiting.
+        let mut failed = service.job(first[0].id).unwrap();
+        failed.set_status(JobStatus::Failed);
+        service.db.update(&failed).unwrap();
+
+        // Sent again as a whole: the failed track is queued afresh, and in
+        // the batch the other two never left, rather than in one of the same
+        // name beside it.
+        let again = send(&["one", "two", "three"], "Soulhack");
+        assert_ne!(again[0].id, first[0].id);
+        assert_eq!(again[0].status, JobStatus::Queued);
+        assert_eq!(batches(&again), vec![Some(soulhack.clone()); 3]);
+        assert_eq!(again[0].batch_title.as_deref(), Some("Soulhack"));
+        let waiting = service.db.list(JobFilter::Active, 100).unwrap();
+        assert_eq!(
+            waiting
+                .iter()
+                .filter(|job| job.batch_id.as_deref() == Some(&soulhack))
+                .count(),
+            3
+        );
+
+        // A track that comes before the first one found waiting, so one
+        // queued before the batch could be known: of that batch all the same.
+        let more = send(&["four", "two"], "Soulhack");
+        assert_eq!(batches(&more), vec![Some(soulhack.clone()); 2]);
+
+        // Under another name it is another batch, whatever of it is waiting:
+        // the name is what the window tells batches apart by. The track that
+        // was waiting stays where it was.
+        let other = send(&["five", "two"], "Soulhack (deluxe)");
+        assert_eq!(other[0].batch_title.as_deref(), Some("Soulhack (deluxe)"));
+        assert_ne!(other[0].batch_id.as_deref(), Some(soulhack.as_str()));
+        assert_eq!(other[1].id, first[1].id);
+        assert_eq!(other[1].batch_title.as_deref(), Some("Soulhack"));
+
+        // A track waiting in no batch, as one sent on its own is, makes the
+        // list no joiner.
+        service
+            .enqueue(&tracks(&["loose"]), JobSource::Extension)
+            .unwrap();
+        let beside = send(&["loose", "six"], "Sixes");
+        assert_eq!(beside[0].batch_id, None);
+        assert_eq!(batches(&beside[1..]), [beside[1].batch_id.clone()]);
+        assert_ne!(beside[1].batch_id.as_deref(), Some(soulhack.as_str()));
+        assert_eq!(beside[1].batch_title.as_deref(), Some("Sixes"));
     }
 
     #[test]

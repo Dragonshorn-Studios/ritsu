@@ -198,16 +198,17 @@ can be played, shown in its folder, or removed with or without its file.
 
 The tracks of one album or playlist, queued together from the window or sent
 from the extension as one list, are listed under one name, in the order they
-were queued. The line under the name says how many are downloaded, how many
-are waiting and how many are to try again — for an album, also who made it
-and when it came out — with a bar for how much of it is downloaded. The list
-stays under **Downloading** until its last track is through, its downloaded
-and failed tracks listed with it, and, left alone, folds to its name once all
-are downloaded; the arrow shows and hides its tracks, and your choice is kept
-while the window is open. **Try again (n)** queues every track that failed or
-was cancelled, **Cancel** stops those still in the queue, and once none is,
-the bin takes the whole list off, with its files if you choose so. Each track
-keeps its own buttons.
+were queued. Sent again while some of its tracks are still waiting, a list
+joins them rather than making a second one of the same name. The line under
+the name says how many are downloaded, how many are waiting and how many are
+to try again — for an album, also who made it and when it came out — with a
+bar for how much of it is downloaded. The list stays under **Downloading**
+until its last track is through, its downloaded and failed tracks listed with
+it, and, left alone, folds to its name once all are downloaded; the arrow
+shows and hides its tracks, and your choice is kept while the window is open.
+**Try again (n)** queues every track that failed or was cancelled, **Cancel**
+stops those still in the queue, and once none is, the bin takes the whole
+list off, with its files if you choose so. Each track keeps its own buttons.
 
 Finished downloads stay in the list wherever their files go. When MediaMonkey
 files them out of the music folder into its own library, Ritsu asks its
