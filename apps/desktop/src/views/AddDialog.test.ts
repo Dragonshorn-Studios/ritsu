@@ -1,9 +1,10 @@
 import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { ProbeResult, TrackMeta } from '@ritsu/protocol';
+import type { PlaylistEntry, ProbeResult, TrackMeta } from '@ritsu/protocol';
 import { describe, expect, it, vi } from 'vitest';
 
 import { AddDialog, PlaylistReview } from './AddDialog';
+import { AlbumLookup } from '../components/AlbumLookup';
 
 // The forms inside read the settings from the app's shared state, which
 // starts up with the window and cannot be rendered on its own.
@@ -360,5 +361,47 @@ describe('the add dialog', () => {
     expect(keeping).toContain('Download all 2');
     expect(keeping).not.toContain('Not matched by MusicBrainz — will not be downloaded.');
     expect(pressable(keeping)['Download all 2']).toBe(false);
+  });
+
+  it('shows the desktop album lookup skip checkbox only while unmatched entries remain, and disables it while busy', () => {
+    const matched: PlaylistEntry = {
+      url: 'https://www.youtube.com/watch?v=video000000',
+      title: 'Never Gonna Give You Up',
+      channel: 'Rick Astley',
+      durationSec: 213,
+      matched: true,
+      track: { ...meta, trackNumber: 1 },
+    };
+    const unmatched: PlaylistEntry = {
+      url: 'https://www.youtube.com/watch?v=video100000',
+      title: 'Bonus Interview',
+      channel: 'Rick Astley',
+      durationSec: 300,
+      track: meta,
+    };
+    const renderLookup = (entries: PlaylistEntry[], skipUnmatched: boolean, disabled: boolean) =>
+      renderToStaticMarkup(
+        createElement(AlbumLookup, {
+          album: 'Whenever You Need Somebody',
+          entries,
+          placed: { on: entries.filter((entry) => entry.matched).length, of: entries.length },
+          onAlbum: () => ({ on: 1, of: entries.length }),
+          skipUnmatched,
+          onSkipUnmatched: () => undefined,
+          disabled,
+        }),
+      );
+
+    const partial = renderLookup([matched, unmatched], true, false);
+    expect(partial).toContain('1 of 2 tracks is filled from the release; the other will not be downloaded.');
+    expect(partial).toContain('Skip the 1 track not matched by MusicBrainz');
+    expect(heldInputs(partial)).toEqual([false]);
+
+    const busy = renderLookup([matched, unmatched], true, true);
+    expect(heldInputs(busy)).toEqual([true]);
+
+    const allMatched = renderLookup([matched], true, false);
+    expect(allMatched).toContain('Its one track is filled from the release.');
+    expect(allMatched).not.toContain('Skip the');
   });
 });

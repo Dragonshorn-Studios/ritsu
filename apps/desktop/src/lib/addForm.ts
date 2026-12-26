@@ -92,7 +92,7 @@ export function justThisVideoForm(
   if (!release) {
     return null;
   }
-  const row = withBatch(tracks, batch).find((entry) => entry.url === video.url);
+  const row = withBatch(tracks, batch, { matchedOnly: release.matchedOnly }).find((entry) => entry.url === video.url);
   if (!row) {
     return null;
   }

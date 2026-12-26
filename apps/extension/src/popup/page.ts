@@ -228,13 +228,17 @@ export function formItems(form: Form): EnqueueItem[] {
 
 /**
  * A review once a release was chosen for its album: filled from the release,
- * cover and all, and saying how many of its entries the release holds. One
- * that holds none of them leaves the review as it is: it is not the album.
+ * cover and all, and saying how many of its available entries the release
+ * holds. One that holds none of them leaves the review as it is: it is not the
+ * album.
  */
-export function withAlbum(review: Playlist, release: AlbumRelease): { review: Playlist; placed: number } {
+export function withAlbum(
+  review: Playlist,
+  release: AlbumRelease,
+): { review: Playlist; placed: number; of: number } {
   const applied = applyAlbum(review.probe.entries, review.batch, release);
   if (applied.placed === 0) {
-    return { review, placed: 0 };
+    return { review, placed: 0, of: offeredEntries(review.probe.entries).length };
   }
   const of = offeredEntries(applied.entries).length;
   return {
@@ -245,6 +249,7 @@ export function withAlbum(review: Playlist, release: AlbumRelease): { review: Pl
       release: { cover: applied.cover, matchedOnly: review.release?.matchedOnly ?? false, placed: { on: applied.placed, of } },
     },
     placed: applied.placed,
+    of,
   };
 }
 
@@ -361,8 +366,9 @@ export function justVideo(review: Playlist): Form | null {
   if (!video) {
     return null;
   }
+  const matchedOnly = review.release?.matchedOnly === true;
   const row = review.release
-    ? withBatch(review.probe.entries, review.batch)[
+    ? withBatch(review.probe.entries, review.batch, { matchedOnly })[
         review.probe.entries.findIndex((entry) => entry.url === video.url)
       ]
     : undefined;

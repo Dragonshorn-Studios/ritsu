@@ -670,9 +670,9 @@ describe('a release chosen for the album', () => {
     expect(skipping.release?.matchedOnly).toBe(true);
     expect(reviewItems(restored).map((item) => item.url)).toEqual([flickermood.url, 'https://soundcloud.com/forss/second']);
 
-    // A second release that holds neither track leaves both the marks and skipping untouched.
+    // A second release that holds neither track leaves both the marks and skipping untouched, and reports placed: 0 with the available count so the lookup reports NONE_ON_RELEASE rather than reusing the previous release's count.
     const unrelated: AlbumRelease = { ...release, tracks: [{ title: 'Nowhere Near', artists: 'Forss', lengthSec: null }] };
-    expect(withAlbum(skipping, unrelated)).toEqual({ review: skipping, placed: 0 });
+    expect(withAlbum(skipping, unrelated)).toEqual({ review: skipping, placed: 0, of: 2 });
 
     // A second release that places Second instead updates which tracks are skipped while keeping skipping on.
     const second = withAlbum(skipping, { ...release, tracks: [release.tracks[1]!] }).review;
@@ -694,7 +694,7 @@ describe('a release chosen for the album', () => {
     };
     expect(reviewItems(unmatchedFirst).map((item) => item.track?.trackNumber)).toEqual([1]);
 
-    // Opening the one video explicitly still works even when it was unmatched (Second), keeping the release's tags and numbering if turned back on.
+    // Opening the one video explicitly still works even when it was unmatched (Second), keeping the release's tags and matching the review's numbering.
     const secondVideo = { ...flickermood, url: 'https://soundcloud.com/forss/second', videoId: '294', title: 'Second', track: { ...flickermood.track, title: 'Second', trackNumber: 2 } };
     const skippingSecond = withAlbum(reviewOf(soulhack, [], { ...secondVideo, playlist: soulhack }), partial).review;
     const form = justVideo(withMatchedOnly(skippingSecond, true));
@@ -703,11 +703,14 @@ describe('a release chosen for the album', () => {
       probe: { url: secondVideo.url },
       track: { title: 'Second', album: 'Soulhack', albumArtist: 'Forss', year: 2012, genre: 'Downtempo' },
     });
+    // With skipping and sequential numbering both on, a matched track after an unmatched one gets the same trackNumber as the album download (1, not 2).
+    const renumberedUnmatchedFirst = justVideo({ ...unmatchedFirst, video: flickermood });
+    expect(renumberedUnmatchedFirst?.track?.trackNumber).toBe(1);
     const renumberedSecond = justVideo({
       ...withMatchedOnly(skippingSecond, true),
       batch: { ...skippingSecond.batch, numbered: true },
     });
-    expect(renumberedSecond?.track?.trackNumber).toBe(2);
+    expect(renumberedSecond?.track?.trackNumber).toBeNull();
     // A video not present in the review falls back to its own track and no album cover.
     const missingVideo = { ...flickermood, url: 'https://soundcloud.com/forss/elsewhere', videoId: '999' };
     expect(justVideo(withAlbum(reviewOf(soulhack, [], { ...missingVideo, playlist: soulhack }), partial).review)).toMatchObject({
@@ -719,7 +722,7 @@ describe('a release chosen for the album', () => {
     const review = reviewOf(soulhack, []);
     review.batch.album = 'Typed anyway';
     const other: AlbumRelease = { ...release, title: 'Another Album', tracks: [{ title: 'Nowhere Near', artists: 'Forss', lengthSec: null }] };
-    expect(withAlbum(review, other)).toEqual({ review, placed: 0 });
+    expect(withAlbum(review, other)).toEqual({ review, placed: 0, of: 2 });
     expect(review).not.toHaveProperty('release');
     expect(review.batch.numbered).toBe(true);
   });

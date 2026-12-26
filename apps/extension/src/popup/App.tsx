@@ -730,8 +730,10 @@ export function App() {
                     return { on: 0, of: 0 };
                   }
                   const filled = withAlbum(current, release);
-                  setState(filled.review);
-                  return filled.review.release?.placed ?? { on: 0, of: 0 };
+                  if (filled.placed > 0) {
+                    setState(filled.review);
+                  }
+                  return { on: filled.placed, of: filled.of };
                 }}
                 onSkipUnmatched={(skip) =>
                   setState((current) => (current.kind === 'playlist' ? withMatchedOnly(current, skip) : current))

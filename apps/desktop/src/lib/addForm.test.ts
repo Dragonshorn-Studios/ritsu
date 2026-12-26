@@ -204,12 +204,13 @@ describe('a playlist review after an album lookup', () => {
     expect(noCover.tracks[0]).not.toHaveProperty('coverUrl');
     expect(offeredEntries(noCover.tracks, { matchedOnly: noCover.release?.matchedOnly }).map((at) => at.url)).toEqual([first.url]);
 
-    // Choosing a second release that holds neither keeps everything as it was.
+    // Choosing a second release that holds neither keeps everything as it was, reporting placed: 0 with the available count.
     const none = applyReviewAlbum(noCover.tracks, applied.batch, noCover.release, {
       ...release,
       tracks: [{ title: 'Nowhere Near', artists: 'Lorien Testard', lengthSec: 100 }],
     });
     expect(none.placed).toBe(0);
+    expect(offeredEntries(none.tracks)).toHaveLength(2);
     expect(none.release).toEqual(noCover.release);
     expect(none.tracks.map((at) => at.matched)).toEqual([true, undefined, undefined]);
 
@@ -248,9 +249,11 @@ describe('a playlist review after an album lookup', () => {
       },
       albumCover: { preview: release.cover, url: coverUrl },
     });
-    // When "Number the tracks in order" is turned back on, opening the one video still numbers it rather than wiping it.
+    // With skipping and sequential numbering both on, opening a matched track after an unmatched one matches the album download's track number (1, not 2), while an unmatched track has no review number.
     const renumbered = { ...applied.batch, numbered: true };
-    expect(justThisVideoForm(bonusVideo, applied.tracks, renumbered, skipping)?.meta.trackNumber).toBe(2);
+    expect(justThisVideoForm(bonusVideo, applied.tracks, renumbered, skipping)?.meta.trackNumber).toBeNull();
+    const firstVideo: TrackProbe = { ...video, url: first.url, videoId: 'vid10000001', title: first.title };
+    expect(justThisVideoForm(firstVideo, applied.tracks, renumbered, skipping)?.meta.trackNumber).toBe(1);
     // Once thumbnails are back on, no album cover goes to the form, while the tags stay.
     const noCover = reviewThumbnailsAgain(applied.tracks, skipping);
     const afterThumbnails = justThisVideoForm(bonusVideo, noCover.tracks, applied.batch, noCover.release);
