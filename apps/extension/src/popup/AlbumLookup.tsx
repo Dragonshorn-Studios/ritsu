@@ -10,6 +10,7 @@ import { Dismiss16Regular, Search16Regular } from '@fluentui/react-icons';
 import {
   Button,
   Caption1,
+  Checkbox,
   Spinner,
   makeStyles,
   shorthands,
@@ -23,8 +24,12 @@ import {
   albumName,
   describePlaced,
   describeRelease,
+  describeSkipUnmatched,
+  describeSkipUnmatchedHint,
   releasePlaced,
+  unmatchedCount,
   type AlbumMatch,
+  type PlacedCount,
   type PlaylistEntry,
   type AlbumRelease,
 } from '@ritsu/protocol';
@@ -72,9 +77,15 @@ interface AlbumLookupProps {
   album: string;
   /** The list's entries: how many tracks can be had is said with the name, and the releases nearest that number are offered first. */
   entries: readonly PlaylistEntry[];
+  /** What the release chosen placed, kept by the review so it survives unmounting (such as "Just this video" and back). */
+  placed: PlacedCount | null;
   source: AlbumLookupSource;
   /** A release was chosen: the review is filled from it, and says how many of its tracks it holds. */
-  onAlbum: (release: AlbumRelease) => { on: number; of: number };
+  onAlbum: (release: AlbumRelease) => PlacedCount;
+  /** Whether tracks the release did not hold are left out of the download. */
+  skipUnmatched: boolean;
+  /** Called when the user turns skipping of unmatched tracks on or off. */
+  onSkipUnmatched: (skip: boolean) => void;
 }
 
 /** Why a lookup came to nothing, in words for the review. */
@@ -86,10 +97,20 @@ function said(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function AlbumLookup({ album, entries, source, onAlbum }: AlbumLookupProps) {
+export function AlbumLookup({
+  album,
+  entries,
+  placed,
+  source,
+  onAlbum,
+  skipUnmatched,
+  onSkipUnmatched,
+}: AlbumLookupProps) {
   const styles = useStyles();
   const [state, dispatch] = useReducer(albumLookupReducer, ALBUM_UNASKED);
-  const { matches, looking, choosing, placed, failure } = state;
+  const { matches, looking, choosing, placed: localPlaced, failure } = state;
+  const shownPlaced = placed ?? localPlaced;
+  const unmatched = unmatchedCount(entries);
   // Which ask for this review is the current one: an answer to an earlier
   // one is for an album's name that is no longer on screen.
   const ask = useRef(0);
@@ -182,7 +203,16 @@ export function AlbumLookup({ album, entries, source, onAlbum }: AlbumLookupProp
           </Button>
         </div>
       )}
-      {placed && <Caption1>{describePlaced(placed.on, placed.of)}</Caption1>}
+      {shownPlaced && <Caption1>{describePlaced(shownPlaced.on, shownPlaced.of, skipUnmatched)}</Caption1>}
+      {shownPlaced && unmatched > 0 && (
+        <Checkbox
+          checked={skipUnmatched}
+          disabled={choosing !== null}
+          label={describeSkipUnmatched(unmatched)}
+          title={describeSkipUnmatchedHint(unmatched)}
+          onChange={(_, data) => onSkipUnmatched(data.checked === true)}
+        />
+      )}
       {failure && <Caption1 className={styles.failure}>{failure}</Caption1>}
     </div>
   );

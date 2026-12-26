@@ -22,15 +22,16 @@ import {
   ReOrderDotsVertical20Regular,
 } from '@fluentui/react-icons';
 import {
-  applyAlbum,
   ARTISTS_HINT,
   batchFor,
   countOf,
   coverFrom,
+  describeDownload,
   entryTrack,
   formatDuration,
   hasArtists,
   incompleteTrack,
+  isUnmatchedSkipped,
   offeredEntries,
   isAlbumPlaylist,
   SET_BESIDE,
@@ -39,8 +40,8 @@ import {
   playlistChoice,
   playlistSummary,
   trackWord,
+  UNMATCHED_SKIPPED,
   withBatch,
-  withoutAlbumCover,
   type AlbumRelease,
   type BatchTags,
   type CoverMark,
@@ -56,7 +57,18 @@ import type { ChangeEvent, Dispatch, SetStateAction } from 'react';
 
 import { api } from '../lib/api';
 import { AlbumLookup } from '../components/AlbumLookup';
-import { albumCoverOf, videoItem, withMatch, type AlbumCover, type TrackProbe } from '../lib/addForm';
+import {
+  albumCoverOf,
+  applyReviewAlbum,
+  justThisVideoForm,
+  reviewMatchedOnly,
+  reviewThumbnailsAgain,
+  videoItem,
+  withMatch,
+  type AlbumCover,
+  type ReviewRelease,
+  type TrackProbe,
+} from '../lib/addForm';
 import { renderLayout } from '../lib/layout';
 import { findInLibrary, libraryNotes } from '../lib/libraryMatch';
 import { useRitsu } from '../lib/ritsu';
@@ -190,9 +202,10 @@ export function AddDialog({ result, reading, onClose, onOpenSet }: AddDialogProp
   // place of the track's own picture, and the download names it for the file.
   const [albumCover, setAlbumCover] = useState<AlbumCover | null>(null);
   // The release a lookup of the album filled the review with, kept apart from
-  // the form's cover: the review shows its cover beside the list's name, and
-  // "Just this video" opens the one track as the review has it.
-  const [release, setRelease] = useState<{ cover: AlbumCover | null } | null>(null);
+  // the form's cover: the review shows its cover beside the list's name,
+  // "Just this video" opens the one track as the review has it, and
+  // `matchedOnly` says whether unmatched tracks are left out of the download.
+  const [release, setRelease] = useState<ReviewRelease | null>(null);
   // What the library holds, for the review to say when a name is already there.
   const [library, setLibrary] = useState<LibraryTree | null>(null);
   // The tracks the app is already carrying: their rows are locked, since
@@ -234,11 +247,11 @@ export function AddDialog({ result, reading, onClose, onOpenSet }: AddDialogProp
 
   /** The one track of the link, on its own: once a release filled the review, as the review has it, its cover where it took one. */
   const justThisVideo = () => {
-    if (video && release) {
-      const row = withBatch(tracks, batch).find((entry) => entry.url === video.url);
-      if (row) {
-        setMeta(row.track);
-        setAlbumCover(row.coverUrl && release.cover ? release.cover : null);
+    if (video) {
+      const filled = justThisVideoForm(video, tracks, batch, release);
+      if (filled) {
+        setMeta(filled.meta);
+        setAlbumCover(filled.albumCover);
       }
     }
     setReviewing(false);
@@ -504,7 +517,7 @@ function VideoForm({
 }
 
 /** A playlist's tracks and the tags they will be downloaded with, to check and change. */
-function PlaylistReview({
+export function PlaylistReview({
   playlist,
   tracks,
   batch,
@@ -530,25 +543,27 @@ function PlaylistReview({
   library: LibraryTree | null;
   /** Offered when the link named a track besides the playlist. */
   onJustThisVideo: (() => void) | null;
-  /** The release a lookup of the album filled the review with, kept by the dialog; its cover is null while the videos' thumbnails go into the files. */
-  release: { cover: AlbumCover | null } | null;
-  setRelease: Dispatch<SetStateAction<{ cover: AlbumCover | null } | null>>;
+  /** The release a lookup of the album filled the review with, kept by the dialog; its cover is null while the videos' thumbnails go into the files, and `matchedOnly` leaves unmatched tracks out of the download. */
+  release: ReviewRelease | null;
+  setRelease: Dispatch<SetStateAction<ReviewRelease | null>>;
 }) {
   const styles = useStyles();
   const common = useCommonStyles();
   const { settings, notify, report } = useRitsu();
   const album = isAlbumPlaylist(playlist);
+  const matchedOnly = release?.matchedOnly === true;
   // What the review holds as of now, for a release whose tracks are still
-  // being asked for: it is applied over the tracks and tags as they stand
-  // when its answer comes, not as they stood at the click.
-  const latest = useRef({ tracks, batch });
-  latest.current = { tracks, batch };
+  // being asked for: it is applied over the tracks, tags and release as they
+  // stand when its answer comes, not as they stood at the click.
+  const latest = useRef({ tracks, batch, release });
+  latest.current = { tracks, batch, release };
   const [dragging, setDragging] = useState<number | null>(null);
   const [over, setOver] = useState<number | null>(null);
 
-  const final = useMemo(() => withBatch(tracks, batch), [tracks, batch]);
-  // The tracks that will be downloaded; the others are listed with the reason.
-  const offered = useMemo(() => offeredEntries(final), [final]);
+  const available = useMemo(() => offeredEntries(tracks), [tracks]);
+  const final = useMemo(() => withBatch(tracks, batch, { matchedOnly }), [tracks, batch, matchedOnly]);
+  // The tracks that will be downloaded; the others are listed with the reason each is left out: the app's, or that the release did not hold it, once skipping is on.
+  const offered = useMemo(() => offeredEntries(final, { matchedOnly }), [final, matchedOnly]);
   // What the library holds under the names as they stand.
   const found = useMemo(
     () => findInLibrary(library, batch.albumArtist, batch.album, offered.map((entry) => entry.track.title)),
@@ -556,7 +571,7 @@ function PlaylistReview({
   );
   // What the library holds is said of the tracks that will be downloaded.
   const notes = libraryNotes(found, offered.length);
-  const incomplete = incompleteTrack(tracks);
+  const incomplete = incompleteTrack(tracks, { matchedOnly });
   // The file each track becomes, by the folder layout.
   const fileOf = (index: number) =>
     renderLayout(settings.layoutTemplate, final[index]!.track).split('/').pop() ?? '';
@@ -581,20 +596,23 @@ function PlaylistReview({
 
   /** A release was chosen for the album: the review is filled from its tracks, and says how many of them it holds. One that holds none of them changes nothing, and the lookup says so. */
   const takeAlbum = (chosen: AlbumRelease) => {
-    const applied = applyAlbum(latest.current.tracks, latest.current.batch, chosen);
-    if (applied.placed === 0) {
-      return { on: 0, of: offeredEntries(applied.entries).length };
+    const next = applyReviewAlbum(latest.current.tracks, latest.current.batch, latest.current.release, chosen);
+    if (next.placed === 0) {
+      return { on: 0, of: offeredEntries(next.tracks).length };
     }
-    setTracks(applied.entries);
-    setBatch(applied.batch);
-    setRelease({ cover: applied.cover });
-    return { on: applied.placed, of: offeredEntries(applied.entries).length };
+    setTracks(next.tracks);
+    setBatch(next.batch);
+    setRelease(next.release);
+    return next.release!.placed;
   };
   /** The release's cover comes off every track, so that each file gets its video's thumbnail again. */
   const thumbnailsAgain = () => {
-    setTracks((current) => withoutAlbumCover(current));
-    setRelease((current) => (current ? { cover: null } : current));
+    const next = reviewThumbnailsAgain(latest.current.tracks, latest.current.release);
+    setTracks(next.tracks);
+    setRelease(next.release);
   };
+  /** Sets whether tracks the release did not hold are left out of the download. */
+  const setMatchedOnly = (skip: boolean) => setRelease((current) => reviewMatchedOnly(current, skip));
 
   const submit = async () => {
     setBusy(true);
@@ -644,7 +662,15 @@ function PlaylistReview({
           Change what is wrong, and drag a track by its handle to put them in order.
         </div>
         {/* What MusicBrainz holds for the album; the release chosen fills the list from its tracks. */}
-        <AlbumLookup album={batch.album} entries={tracks} onAlbum={takeAlbum} disabled={busy} />
+        <AlbumLookup
+          album={batch.album}
+          entries={tracks}
+          placed={release?.placed ?? null}
+          onAlbum={takeAlbum}
+          skipUnmatched={matchedOnly}
+          onSkipUnmatched={setMatchedOnly}
+          disabled={busy}
+        />
         <div className={styles.batch}>
           <Field size="small" label="Album" {...libraryNote(notes.album)}>
             <Input size="small" value={batch.album} onChange={text('album')} disabled={busy} />
@@ -699,76 +725,93 @@ function PlaylistReview({
                 </div>
               );
             }
+            const skipped = isUnmatchedSkipped(entry, { matchedOnly });
             return (
               <div
                 key={`${entry.url}#${index}`}
                 className={mergeClasses(
                   styles.row,
-                  over === index && styles.dropHere,
-                  over === index && dragging !== null && dragging < index && styles.dropBelow,
-                  dragging === index && styles.lifted,
+                  !skipped && over === index && styles.dropHere,
+                  !skipped && over === index && dragging !== null && dragging < index && styles.dropBelow,
+                  !skipped && dragging === index && styles.lifted,
                 )}
                 onDragOver={(event) => {
+                  if (skipped) {
+                    setOver(null);
+                    return;
+                  }
                   event.preventDefault();
                   event.dataTransfer.dropEffect = 'move';
                   setOver(index);
                 }}
                 onDrop={(event) => {
                   event.preventDefault();
-                  if (dragging !== null && dragging !== index) {
+                  if (!skipped && dragging !== null && dragging !== index) {
                     move(dragging, index);
                   }
                   setDragging(null);
                   setOver(null);
                 }}
               >
-                <span
-                  className={styles.handle}
-                  aria-label="Drag to put the tracks in order"
-                  draggable={!busy}
-                  onDragStart={(event) => {
-                    setDragging(index);
-                    event.dataTransfer.effectAllowed = 'move';
-                    event.dataTransfer.setData('text/plain', String(index));
-                  }}
-                  onDragEnd={() => {
-                    setDragging(null);
-                    setOver(null);
-                  }}
-                >
-                  <ReOrderDotsVertical20Regular />
-                </span>
-                <span className={mergeClasses(common.muted, styles.number)}>{track.trackNumber ?? ''}</span>
+                {skipped ? (
+                  <span className={common.muted} title={UNMATCHED_SKIPPED}>
+                    <Info16Regular />
+                  </span>
+                ) : (
+                  <span
+                    className={styles.handle}
+                    aria-label="Drag to put the tracks in order"
+                    draggable={!busy}
+                    onDragStart={(event) => {
+                      setDragging(index);
+                      event.dataTransfer.effectAllowed = 'move';
+                      event.dataTransfer.setData('text/plain', String(index));
+                    }}
+                    onDragEnd={() => {
+                      setDragging(null);
+                      setOver(null);
+                    }}
+                  >
+                    <ReOrderDotsVertical20Regular />
+                  </span>
+                )}
+                <span className={mergeClasses(common.muted, styles.number)}>{skipped ? '' : (track.trackNumber ?? '')}</span>
                 <Field
                   size="small"
-                  validationState={track.title.trim() ? 'none' : 'error'}
+                  validationState={skipped || track.title.trim() ? 'none' : 'error'}
                 >
                   <Input
                     size="small"
                     aria-label={`Title of track ${index + 1}`}
                     value={track.title}
-                    disabled={busy || activeUrls.has(entry.url)}
+                    disabled={busy || activeUrls.has(entry.url) || skipped}
                     onChange={(_, data) => setTrack(index, { title: data.value })}
                   />
                 </Field>
                 <Field
                   size="small"
-                  validationState={hasArtists(track.artist) ? 'none' : 'error'}
-                  validationMessage={hasArtists(track.artist) ? undefined : 'The track needs an artist.'}
+                  validationState={skipped || hasArtists(track.artist) ? 'none' : 'error'}
+                  validationMessage={skipped || hasArtists(track.artist) ? undefined : 'The track needs an artist.'}
                 >
                   <Input
                     size="small"
                     aria-label={`Artist of track ${index + 1}`}
                     value={track.artist}
-                    disabled={busy || activeUrls.has(entry.url)}
+                    disabled={busy || activeUrls.has(entry.url) || skipped}
                     onChange={(_, data) => setTrack(index, { artist: data.value })}
                   />
                 </Field>
                 <span className={styles.file}>
-                  <span className={mergeClasses(common.muted, styles.fileName)} title={fileOf(index)}>
-                    {fileOf(index)}
-                  </span>
-                  {found.held.has(track.title) && <span className={styles.held}>In your library</span>}
+                  {skipped ? (
+                    <span className={common.muted}>{UNMATCHED_SKIPPED}</span>
+                  ) : (
+                    <>
+                      <span className={mergeClasses(common.muted, styles.fileName)} title={fileOf(index)}>
+                        {fileOf(index)}
+                      </span>
+                      {found.held.has(track.title) && <span className={styles.held}>In your library</span>}
+                    </>
+                  )}
                 </span>
               </div>
             );
@@ -789,11 +832,11 @@ function PlaylistReview({
         <Button
           appearance="primary"
           icon={busy ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
-          // Nothing can be asked for while a track that can be had lacks a title or an artist, nor when none can be.
+          // Nothing can be asked for while a track to download lacks a title or an artist, nor when none can be.
           disabled={offered.length === 0 || incomplete !== null}
           onClick={() => void submit()}
         >
-          Download all {offered.length}
+          {describeDownload(offered.length, available.length)}
         </Button>
       </DialogActions>
     </DialogBody>

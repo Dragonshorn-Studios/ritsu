@@ -223,14 +223,22 @@ export interface AlbumApplied {
 }
 
 /**
+ * How many of the entries that can be had were not placed on the chosen
+ * release. Entries that already cannot be had are not counted.
+ */
+export function unmatchedCount(entries: readonly PlaylistEntry[]): number {
+  return entries.filter((entry) => isAvailable(entry) && entry.matched !== true).length;
+}
+
+/**
  * The review as a release fills it. An entry the release holds takes the
- * track's title, artists and place on the release; the other entries keep
- * their title and their number, and their artist unless it is still the
- * channel's name standing in for one, which becomes the artist the release
- * is by. The album, its artist, the year and the genre are the release's,
- * where it says them; the tracks are no longer numbered in order, as each
- * now has its own place; and the release's cover goes into every file that
- * can be had, in place of the videos' thumbnails, and of the cover of a
+ * track's title, artists and place on the release, and is marked as matched;
+ * the other entries keep their title and their number, and their artist unless
+ * it is still the channel's name standing in for one, which becomes the artist
+ * the release is by. The album, its artist, the year and the genre are the
+ * release's, where it says them; the tracks are no longer numbered in order,
+ * as each now has its own place; and the release's cover goes into every file
+ * that can be had, in place of the videos' thumbnails, and of the cover of a
  * release chosen before. What was typed is replaced, as a chosen match
  * replaces a form's fields. A release that holds none of the entries
  * changes nothing: it is not the album.
@@ -251,6 +259,11 @@ export function applyAlbum(
     const track = placed[index] === null ? null : release.tracks[placed[index]!];
     const again: PlaylistEntry = { ...entry };
     delete again.coverUrl;
+    if (placed[index] !== null) {
+      again.matched = true;
+    } else {
+      delete again.matched;
+    }
     if (cover && isAvailable(entry)) {
       again.coverUrl = cover.url;
     }
@@ -321,12 +334,49 @@ export const NONE_ON_RELEASE = 'None of these tracks is on that release, so noth
 /** Said when the app is too old to look an album up. */
 export const ALBUM_TOO_OLD = 'This Ritsu is too old to look an album up in MusicBrainz. Update it.';
 
-/** What is said of a release once it has filled a review: how many of the tracks that can be had it holds. A release that holds none is said otherwise. */
-export function describePlaced(on: number, of: number): string {
+/** Said on each track left out of a download because the release did not hold it. */
+export const UNMATCHED_SKIPPED = 'Not matched by MusicBrainz — will not be downloaded.';
+
+/** Label of the option to leave tracks the release did not hold out of the download. */
+export function describeSkipUnmatched(unmatched: number): string {
+  return unmatched === 1
+    ? 'Skip the 1 track not matched by MusicBrainz'
+    : `Skip the ${unmatched} tracks not matched by MusicBrainz`;
+}
+
+/** Tooltip of the option to leave tracks the release did not hold out of the download. */
+export function describeSkipUnmatchedHint(unmatched: number): string {
+  return unmatched === 1
+    ? 'Leave out of the download the track the release did not hold.'
+    : 'Leave out of the download the tracks the release did not hold.';
+}
+
+/** How many tracks a chosen release placed, and how many tracks of the list can be had in all. */
+export interface PlacedCount {
+  on: number;
+  of: number;
+}
+
+/** Label of the button that downloads a review: "Download all n", or "Download m" when unmatched tracks are left out. */
+export function describeDownload(offered: number, available: number): string {
+  return offered === available ? `Download all ${available}` : `Download ${offered}`;
+}
+
+/** What is said of a release once it has filled a review: how many of the tracks that can be had it holds, and what becomes of the rest. A release that holds none is said otherwise. */
+export function describePlaced(on: number, of: number, skipUnmatched = false): string {
   if (on === of) {
     return of === 1 ? 'Its one track is filled from the release.' : `All ${of} tracks are filled from the release.`;
   }
-  return `${on} of ${of} tracks are filled from the release; the others keep what they had.`;
+  const filled = `${on} of ${of} tracks ${on === 1 ? 'is' : 'are'} filled from the release`;
+  const oneLeft = on === of - 1;
+  const rest = skipUnmatched
+    ? oneLeft
+      ? 'the other will not be downloaded.'
+      : 'the others will not be downloaded.'
+    : oneLeft
+      ? 'the other keeps what it had.'
+      : 'the others keep what they had.';
+  return `${filled}; ${rest}`;
 }
 
 /** What a lookup is told once the release chosen has been applied to the review: what it placed, or that it holds none of the list and nothing was changed. */
@@ -345,7 +395,7 @@ export interface AlbumLookupState {
   /** The release whose tracks are being asked for. */
   choosing: string | null;
   /** What the release chosen placed, once it has: how many of the entries, and of how many that can be had. */
-  placed: { on: number; of: number } | null;
+  placed: PlacedCount | null;
   /** Why the last ask came to nothing, in words for the form. */
   failure: string | null;
 }

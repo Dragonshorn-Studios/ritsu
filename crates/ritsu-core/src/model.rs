@@ -466,6 +466,12 @@ pub struct PlaylistEntry {
     /// none from an app that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_url: Option<String>,
+    /// Whether an album lookup on MusicBrainz placed this entry on the release
+    /// chosen: what a review sets once an album was looked up. The app acts on
+    /// none of it: a review leaves unmatched tracks out before it sends. Left
+    /// out otherwise, and read as none from an app that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<bool>,
 }
 
 impl PlaylistEntry {
@@ -1057,7 +1063,15 @@ mod tests {
         let entry: PlaylistEntry = serde_json::from_value(old.clone()).unwrap();
         assert!(entry.is_available());
         assert_eq!(entry.thumbnail, None);
+        assert_eq!(entry.matched, None);
         assert_eq!(serde_json::to_value(&entry).unwrap(), old);
+
+        // An entry marked as matched by an album lookup round-trips its mark.
+        let mut marked = old.clone();
+        marked["matched"] = serde_json::json!(true);
+        let entry: PlaylistEntry = serde_json::from_value(marked.clone()).unwrap();
+        assert_eq!(entry.matched, Some(true));
+        assert_eq!(serde_json::to_value(&entry).unwrap(), marked);
     }
 
     #[test]
@@ -1072,6 +1086,7 @@ mod tests {
             thumbnail: None,
             unavailable_reason: None,
             cover_url: None,
+            matched: None,
         }];
         let playlist = PlaylistInfo {
             url: "https://www.youtube.com/playlist?list=OLAK5uy_abc".into(),

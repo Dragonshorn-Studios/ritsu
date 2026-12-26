@@ -1984,6 +1984,7 @@ mod tests {
             thumbnail: None,
             unavailable_reason: None,
             cover_url: None,
+            matched: None,
         };
         // A cleared title marks the entry as not seen by anyone.
         entry.track.title.clear();
@@ -2029,6 +2030,7 @@ mod tests {
             thumbnail: None,
             unavailable_reason: None,
             cover_url: cover_url.map(str::to_string),
+            matched: None,
         };
         // Where a review's lookup found the album's cover, as the one lookup
         // of a track may name it.
@@ -2152,6 +2154,7 @@ mod tests {
             thumbnail: None,
             unavailable_reason: None,
             cover_url: None,
+            matched: None,
         };
         entry.track = TrackMeta {
             title: "Here We Go (feat. kyOresu)".into(),
@@ -2185,6 +2188,7 @@ mod tests {
             thumbnail: None,
             unavailable_reason: None,
             cover_url: None,
+            matched: None,
         };
         // Without tags (or with none worth the name): what the title says, and a lookup before downloading.
         entry.track.title.clear();
@@ -2438,6 +2442,7 @@ mod tests {
             thumbnail: None,
             unavailable_reason: None,
             cover_url: None,
+            matched: None,
         };
         let blank = [window("https://soundcloud.com/forss/window-1")];
         let jobs = service
@@ -3051,6 +3056,7 @@ mod tests {
             thumbnail: Some(artwork.into()),
             unavailable_reason: cannot.map(str::to_string),
             cover_url: None,
+            matched: None,
         };
         let jobs = service
             .enqueue_playlist(
@@ -3088,6 +3094,7 @@ mod tests {
             thumbnail: None,
             unavailable_reason: None,
             cover_url: None,
+            matched: None,
         };
         let jobs = service
             .enqueue_playlist(
