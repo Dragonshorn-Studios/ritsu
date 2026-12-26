@@ -49,7 +49,8 @@ files it as `Artist/Album/01 - Title.mp3`.
   field, and each is written to the file as an artist of its own.
 - **Tags from MusicBrainz**, the open music database: look the track up by
   its title and artist, pick the match, and the album, the year, the track
-  number and the album cover are filled in.
+  number and the album cover are filled in. A whole album's tracks are filled
+  from its release at once.
 - **A library that browses by artist and album**, with covers, ready for
   Windows Explorer and players such as MediaMonkey.
 - **Playlists and albums.** Queue a whole playlist or a SoundCloud set; each
@@ -123,6 +124,26 @@ that needs Go+, is listed with the reason and left out. The tracks are
 downloaded with what you see. In the Library, an album's tracks can be put
 into a new order by dragging; the numbers follow, and the files are renamed
 to match.
+
+**Look up the album on MusicBrainz…** fills the whole review at once, for an
+album whose videos are named by number rather than by track. It goes by the
+album's name as the review has it and by how many of its tracks can be had,
+and offers the releases the open music database has for them, the likeliest
+six. Pick one, and each track of the list that the release holds takes the
+release's title, artists and place on the release, while the album, its
+artist, the year and the genre become the release's, and the tracks are no
+longer numbered in order. A video's title names its track — a list's titles
+often number them, "01 - Alicia" — and its length tells one recording of a
+song from another; as a list keeps its album's order, each track is given to
+one video at most, and the most tracks that can be are placed. What the
+release does not hold, a bonus video or a remix, keeps its title and its
+number, and its artist too unless that is still the channel's name standing
+in for one, which becomes the artist the release is by. A release that holds
+none of the tracks changes nothing, and says so. The review says how many
+were filled, and the release's cover takes the place of every video's
+thumbnail, with **Video thumbnails** to go back. The soundtrack of *Clair
+Obscur: Expedition 33* is 174 videos on YouTube; MusicBrainz's release has
+154 tracks, and each of them is placed.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/add-light.webp">
@@ -313,7 +334,8 @@ often, to fill the name in with a click. The album artist and the genre have
 their fields here too, and **Look up on MusicBrainz** offers the recordings
 MusicBrainz holds for the title and the artist; the one picked fills the tags
 from itself and its album, cover included, as
-[in the app](#adding-a-download). On any link to a YouTube video or playlist,
+[in the app](#adding-a-download). A playlist's review has **Look up the album
+on MusicBrainz** too, which fills the list's tracks from the release picked. On any link to a YouTube video or playlist,
 a SoundCloud track or a set, the context menu has "Download audio with Ritsu":
 a track is sent as it is, and a playlist or set is read and sent as its
 tracks under the list's name, with the tags a review would suggest.
@@ -423,6 +445,7 @@ cargo run -p ritsu-core --example cli -- engine-setup    # fetch yt-dlp and ffmp
 cargo run -p ritsu-core --example cli -- probe <url>     # what yt-dlp reports about a link
 cargo run -p ritsu-core --example cli -- find-original <title>   # whom YouTube says a song was originally by
 cargo run -p ritsu-core --example cli -- lookup <title> [--artist <name>] [--duration <sec>]   # what MusicBrainz holds for a track, the best matches first
+cargo run -p ritsu-core --example cli -- lookup-album <title> [--count <n>]   # the releases MusicBrainz holds for an album, the likeliest first; given a count, nearest to it first
 cargo run -p ritsu-core --example cli -- lookup-release <release id> <release group id>        # an album's artists, genres and cover
 node scripts/nmh-smoke.mjs                               # pretend to be the browser, against the running app
 ```

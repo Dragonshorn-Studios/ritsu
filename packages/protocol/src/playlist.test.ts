@@ -77,6 +77,15 @@ describe('withBatch', () => {
     expect(only.track.albumArtist).toBe('A');
   });
 
+  it('leaves each track the number it says of itself when the batch does not number them', () => {
+    // A SoundCloud set numbers its tracks, and so does a release an album was looked up in: the list is then no order to number by.
+    const own = (title: string, trackNumber: number | null): PlaylistEntry => ({ ...entry(title, 'Forss'), track: { ...entry(title, 'Forss').track!, trackNumber } });
+    const unnumbered = { album: '', albumArtist: '', year: null, genre: '', numbered: false };
+    expect(withBatch([own('City Ports', 7), own('Later', null)], unnumbered).map((item) => item.track.trackNumber)).toEqual([7, null]);
+    // Numbered in order, each has its place in the list instead.
+    expect(withBatch([own('City Ports', 7), own('Later', 9)], { ...unnumbered, numbered: true }).map((item) => item.track.trackNumber)).toEqual([1, 2]);
+  });
+
   it('leaves each track what it says of a field the batch leaves empty', () => {
     // A SoundCloud set's tracks each come with their album, its artist, the
     // year and the genre; a batch that names none of these takes theirs.

@@ -682,6 +682,7 @@ fn set_entry(entry: &Value, unsaid: &Unsaid) -> PlaylistEntry {
         cover: None,
         thumbnail: artwork_of(entry),
         unavailable_reason: only_previews(entry).then(|| PREVIEW_TRACK.to_string()),
+        cover_url: None,
     };
     // So that the tags can be checked before anything is downloaded.
     listed.cover = cover_hint(&listed.title, &listed.track.title);
@@ -698,6 +699,7 @@ fn unreadable(unsaid: &Unsaid) -> PlaylistEntry {
         cover: None,
         thumbnail: None,
         unavailable_reason: Some(unsaid.of_track().to_string()),
+        cover_url: None,
     }
 }
 
@@ -731,6 +733,7 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
                         cover: None,
                         thumbnail: None,
                         unavailable_reason: None,
+                        cover_url: None,
                     };
                     // So that the tags can be checked before anything is downloaded.
                     listed.track = provisional(&listed);
@@ -744,14 +747,17 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
     let count = number(info, "playlist_count")
         .map(|c| c as u32)
         .unwrap_or(entries.len() as u32);
-    let truncated = entries.len() > max_entries;
+    // Taken before it is said whether the list is whole: what this limit
+    // took off it counts with what the listing's own did.
+    let entries: Vec<PlaylistEntry> = entries.into_iter().take(max_entries).collect();
+    let truncated = count as usize > entries.len();
 
     PlaylistInfo {
         url: url.to_string(),
         title: text(info, "title").unwrap_or("Playlist").to_string(),
         count,
         truncated,
-        entries: entries.into_iter().take(max_entries).collect(),
+        entries,
         album_type: None,
     }
 }
@@ -1498,6 +1504,27 @@ mod tests {
         assert_eq!(playlist.count, 3);
         assert!(playlist.truncated);
         assert_eq!(playlist.entries.len(), 1);
+        // A list yt-dlp was told to stop listing before its end says so too,
+        // whatever Ritsu would have taken of it: three tracks, two listed.
+        let cut = playlist_from_info(&info, "https://www.youtube.com/playlist?list=X", 500);
+        assert_eq!(cut.count, 3);
+        assert_eq!(cut.entries.len(), 2);
+        assert!(cut.truncated);
+        let mut whole = info.clone();
+        whole["playlist_count"] = json!(2);
+        assert!(
+            !playlist_from_info(&whole, "https://www.youtube.com/playlist?list=X", 500).truncated
+        );
+        // What Ritsu's own limit takes off a list says so too, where the
+        // listing held it whole: two tracks, one kept.
+        let own = playlist_from_info(&whole, "https://www.youtube.com/playlist?list=X", 1);
+        assert_eq!(own.entries.len(), 1);
+        assert!(own.truncated);
+        // A listing that says nothing of how many there are counts what it lists, and is not cut.
+        whole.as_object_mut().unwrap().remove("playlist_count");
+        let uncounted = playlist_from_info(&whole, "https://www.youtube.com/playlist?list=X", 500);
+        assert_eq!(uncounted.count, 2);
+        assert!(!uncounted.truncated);
         assert_eq!(
             playlist.entries[0].url,
             "https://www.youtube.com/watch?v=aaa"
@@ -2107,6 +2134,7 @@ mod tests {
             cover: None,
             thumbnail: None,
             unavailable_reason: None,
+            cover_url: None,
         }
     }
 

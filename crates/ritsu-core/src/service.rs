@@ -30,7 +30,7 @@ use crate::model::{
     EnqueueItem, FileLocation, Job, JobSource, JobStatus, NativeRequest, OriginalArtistCandidate,
     PlaylistEntry, ProbeResult, Removed, TrackMeta,
 };
-use crate::musicbrainz::{self, Lookup, ReleaseDetails, TrackMatch};
+use crate::musicbrainz::{self, AlbumMatch, AlbumRelease, Lookup, ReleaseDetails, TrackMatch};
 use crate::paths::{is_dev_build, AppPaths};
 use crate::queue::{Queue, A_LIST_NOT_A_TRACK};
 use crate::registration::{self, RegistrationStatus};
@@ -115,6 +115,14 @@ fn entry_tags(entry: &PlaylistEntry) -> (TrackMeta, bool) {
     } else {
         (metadata::provisional(entry), false)
     }
+}
+
+/// How many tracks a list says of itself when its album is looked up, for
+/// the releases to be ranked by: none when it has none, or more than any
+/// release is said to hold, as no release's number is then a mark for or
+/// against it.
+fn list_count(track_count: usize) -> Option<u32> {
+    u32::try_from(track_count).ok().filter(|count| *count > 0)
 }
 
 /// Brings the main window to the front.
@@ -525,6 +533,21 @@ impl Service {
         Lookup::new(&self.version.lock().expect("lock"))?.release(release_id, release_group_id)
     }
 
+    /// The releases MusicBrainz holds that may be the album a list of so many
+    /// tracks is, the likeliest first.
+    pub fn lookup_album(&self, title: &str, track_count: usize) -> Result<Vec<AlbumMatch>> {
+        Lookup::new(&self.version.lock().expect("lock"))?.albums(title, list_count(track_count))
+    }
+
+    /// A release's tracks, and what the album says about itself.
+    pub fn lookup_album_release(
+        &self,
+        release_id: &str,
+        release_group_id: Option<&str>,
+    ) -> Result<AlbumRelease> {
+        Lookup::new(&self.version.lock().expect("lock"))?.album(release_id, release_group_id)
+    }
+
     fn library(&self) -> Result<Library> {
         let dir = self
             .settings
@@ -610,6 +633,9 @@ impl Service {
                 }
                 job.title = entry.title.clone();
                 job.thumbnail = entry.thumbnail.clone();
+                // The cover of an album the review looked up, for the file in
+                // place of the video's thumbnail.
+                job.cover_url = cover_address_of(entry.cover_url.as_deref())?;
                 Ok(job)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1665,6 +1691,19 @@ impl Service {
             } => Ok(serde_json::to_value(
                 self.lookup_release(&release_id, release_group_id.as_deref())?,
             )?),
+            NativeRequest::LookupAlbum {
+                title, track_count, ..
+            } => Ok(serde_json::to_value(
+                self.lookup_album(&title, track_count)?,
+            )?),
+            NativeRequest::LookupAlbumRelease {
+                release_id,
+                release_group_id,
+                ..
+            } => Ok(serde_json::to_value(self.lookup_album_release(
+                &release_id,
+                release_group_id.as_deref(),
+            )?)?),
             NativeRequest::Show { .. } => {
                 self.request_show_window();
                 Ok(serde_json::Value::Null)
@@ -1879,6 +1918,23 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidRequest);
+        // An album's name is anything but blank, and its release is known by an id.
+        let blank = service
+            .handle_native(NativeRequest::LookupAlbum {
+                id: 4,
+                title: " , ".into(),
+                track_count: 12,
+            })
+            .unwrap_err();
+        assert_eq!(blank.code, ErrorCode::InvalidRequest);
+        let error = service
+            .handle_native(NativeRequest::LookupAlbumRelease {
+                id: 5,
+                release_id: "../..".into(),
+                release_group_id: None,
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
     }
 
     #[test]
@@ -1927,6 +1983,7 @@ mod tests {
             cover: None,
             thumbnail: None,
             unavailable_reason: None,
+            cover_url: None,
         };
         // A cleared title marks the entry as not seen by anyone.
         entry.track.title.clear();
@@ -1939,6 +1996,72 @@ mod tests {
         assert!(job.probe_pending);
         assert_eq!(job.track.title, "Here We Go");
         assert_eq!(job.track.artist, "Alohaii");
+    }
+
+    #[test]
+    fn a_list_s_number_of_tracks_ranks_releases_only_where_it_can_mean_something() {
+        assert_eq!(list_count(174), Some(174));
+        // Nothing to be had is no number, and more than any release is said to hold is none either.
+        assert_eq!(list_count(0), None);
+        assert_eq!(list_count(usize::MAX), None);
+    }
+
+    #[test]
+    fn an_entry_s_cover_of_the_album_goes_with_its_job() {
+        let service = service();
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let engine = service.paths().engine_dir();
+        fs::create_dir_all(engine.join("ffmpeg")).unwrap();
+        fs::write(engine.join("yt-dlp.exe"), b"").unwrap();
+        fs::write(engine.join("ffmpeg").join("ffmpeg.exe"), b"").unwrap();
+        let entry = |url: &str, cover_url: Option<&str>| PlaylistEntry {
+            url: url.into(),
+            title: "Alicia".into(),
+            channel: Some("Lorien Testard - Topic".into()),
+            duration_sec: Some(171),
+            track: TrackMeta::pending(),
+            cover: None,
+            thumbnail: None,
+            unavailable_reason: None,
+            cover_url: cover_url.map(str::to_string),
+        };
+        // Where a review's lookup found the album's cover, as the one lookup
+        // of a track may name it.
+        let on_the_archive =
+            "https://coverartarchive.org/release/e07a1cd6-c286-4f81-a770-5cbcdb57f370/front";
+
+        let jobs = service
+            .enqueue_playlist(
+                "Clair Obscur: Expedition 33",
+                &[
+                    entry("https://youtu.be/abc", Some(on_the_archive)),
+                    entry("https://youtu.be/def", None),
+                ],
+                JobSource::App,
+            )
+            .unwrap();
+        assert_eq!(jobs[0].cover_url.as_deref(), Some(on_the_archive));
+        // An entry that names none leaves the video's thumbnail to the file.
+        assert_eq!(jobs[1].cover_url, None);
+
+        // A cover from anywhere else is refused, as it is of one track: the
+        // app fetches it, so it may only be where its own lookups found it.
+        let error = service
+            .enqueue_playlist(
+                "Clair Obscur: Expedition 33",
+                &[entry(
+                    "https://youtu.be/ghi",
+                    Some("https://example.com/cover.jpg"),
+                )],
+                JobSource::App,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
     }
 
     #[test]
@@ -2028,6 +2151,7 @@ mod tests {
             cover: None,
             thumbnail: None,
             unavailable_reason: None,
+            cover_url: None,
         };
         entry.track = TrackMeta {
             title: "Here We Go (feat. kyOresu)".into(),
@@ -2060,6 +2184,7 @@ mod tests {
             cover: None,
             thumbnail: None,
             unavailable_reason: None,
+            cover_url: None,
         };
         // Without tags (or with none worth the name): what the title says, and a lookup before downloading.
         entry.track.title.clear();
@@ -2312,6 +2437,7 @@ mod tests {
             cover: None,
             thumbnail: None,
             unavailable_reason: None,
+            cover_url: None,
         };
         let blank = [window("https://soundcloud.com/forss/window-1")];
         let jobs = service
@@ -2924,6 +3050,7 @@ mod tests {
             cover: None,
             thumbnail: Some(artwork.into()),
             unavailable_reason: cannot.map(str::to_string),
+            cover_url: None,
         };
         let jobs = service
             .enqueue_playlist(
@@ -2960,6 +3087,7 @@ mod tests {
             cover: None,
             thumbnail: None,
             unavailable_reason: None,
+            cover_url: None,
         };
         let jobs = service
             .enqueue_playlist(

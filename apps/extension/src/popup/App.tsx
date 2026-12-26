@@ -45,6 +45,7 @@ import {
   tailOf,
   tooOldFor,
   withBatch,
+  type AlbumRelease,
   type BatchTags,
   type CoverHint,
   type CoverMark,
@@ -63,6 +64,7 @@ import { RitsuConnection, RitsuError, toRitsuError } from '../shared/native';
 import { classifyLink, looksLikeLink, pageKey } from '../shared/links';
 import { CoverFields } from './CoverFields';
 import { LookupFields, type LookupSource } from './LookupFields';
+import { AlbumLookup, type AlbumLookupSource } from './AlbumLookup';
 import {
   after,
   againOf,
@@ -75,6 +77,8 @@ import {
   reviewDownload,
   reviewOf,
   singleAlbum,
+  thumbnailsAgain,
+  withAlbum,
   withMatch,
   type Download,
   type Form,
@@ -124,6 +128,16 @@ const useStyles = makeStyles({
   // track's own picture under it.
   albumCover: { aspectRatio: '1 / 1' },
   albumCoverColumn: { display: 'flex', flexDirection: 'column', flexShrink: 0, ...shorthands.gap('4px') },
+  // The album cover beside a review's name: smaller than a form's, to leave the list its room.
+  reviewCover: {
+    width: '64px',
+    aspectRatio: '1 / 1',
+    objectFit: 'cover',
+    borderRadius: '6px',
+    backgroundColor: 'rgba(128, 128, 128, 0.2)',
+  },
+  // A review's name over its summary, each on a line of its own.
+  reviewText: { display: 'flex', flexDirection: 'column', minWidth: '0' },
   videoTitle: { fontSize: '13px', fontWeight: 600, overflowWrap: 'anywhere' },
   // A playlist the track's link named, offered beside the track.
   playlist: { display: 'flex', ...shorthands.gap('10px'), alignItems: 'center', marginTop: '12px', minWidth: 0 },
@@ -460,6 +474,11 @@ export function App() {
   const sites = useRef<readonly string[] | undefined>(undefined);
   const generation = useRef(0);
   const cache = useMemo(() => new ProbeCache(extension.storage.session), []);
+  // What is on screen as of now, for an answer that comes after an edit: a
+  // release is applied over the review as it stands when its tracks arrive,
+  // not as it stood at the click.
+  const shown = useRef<State>(state);
+  shown.current = state;
 
   useEffect(() => {
     const query = window.matchMedia('(prefers-color-scheme: dark)');
@@ -689,6 +708,22 @@ export function App() {
           <>
             <PlaylistReview
               state={state}
+              album={{
+                album: (title, trackCount) => connection.current!.lookupAlbum(title, trackCount),
+                release: (match) => connection.current!.lookupAlbumRelease(match.releaseId, match.releaseGroupId),
+              }}
+              onAlbum={(release) => {
+                const current = shown.current;
+                if (current.kind !== 'playlist') {
+                  return { on: 0, of: 0 };
+                }
+                const filled = withAlbum(current, release);
+                setState(filled.review);
+                return { on: filled.placed, of: availableEntries(filled.review.probe).length };
+              }}
+              onThumbnails={() =>
+                setState((current) => (current.kind === 'playlist' ? thumbnailsAgain(current) : current))
+              }
               onTrack={(index, patch) =>
                 setState((current) =>
                   current.kind === 'playlist'
@@ -963,9 +998,22 @@ function FormView({
 }
 
 
-/** The tracks of a playlist to check before they are downloaded. */
-function PlaylistReview({ state, onTrack, onBatch }: {
+/** The tracks of a playlist to check before they are downloaded, with a lookup of the whole album. */
+function PlaylistReview({
+  state,
+  album,
+  onAlbum,
+  onThumbnails,
+  onTrack,
+  onBatch,
+}: {
   state: Playlist;
+  /** Asks the app what MusicBrainz holds for the album, and for the release chosen. */
+  album: AlbumLookupSource;
+  /** A release was chosen: the review is filled from it, and says how many of its tracks it holds. */
+  onAlbum: (release: AlbumRelease) => { on: number; of: number };
+  /** The release's cover comes off every track, so that each file gets its video's thumbnail again. */
+  onThumbnails: () => void;
   onTrack: (index: number, patch: Partial<TrackMeta>) => void;
   onBatch: (patch: Partial<BatchTags>) => void;
 }) {
@@ -983,11 +1031,30 @@ function PlaylistReview({ state, onTrack, onBatch }: {
     _event: ChangeEvent<HTMLInputElement>,
     data: { value: string },
   ) => onBatch({ [field]: data.value });
+  const word = trackWord(state.probe.url);
 
   return (
     <div className={styles.body}>
-      <Subtitle2>{state.probe.title}</Subtitle2>
-      <Caption1 className={styles.muted}>{playlistSummary(state.probe)}</Caption1>
+      <div className={styles.track}>
+        {state.release?.cover && (
+          // The cover of the release an album lookup filled the review from, square, with the way back under it.
+          <div className={styles.albumCoverColumn}>
+            <img src={state.release.cover.preview} alt="Album cover" className={styles.reviewCover} />
+            <Button
+              appearance="subtle"
+              size="small"
+              title={`Put each ${word}’s own ${word === 'track' ? 'artwork' : 'thumbnail'} into its file again`}
+              onClick={onThumbnails}
+            >
+              {word === 'track' ? 'Track artwork' : 'Video thumbnails'}
+            </Button>
+          </div>
+        )}
+        <div className={styles.reviewText}>
+          <Subtitle2>{state.probe.title}</Subtitle2>
+          <Caption1 className={styles.muted}>{playlistSummary(state.probe)}</Caption1>
+        </div>
+      </div>
       {saved > 0 && (
         <Caption1 className={styles.muted}>
           {/* "All" is all that can be had: a track that cannot be is nobody's download. */}
@@ -1024,6 +1091,13 @@ function PlaylistReview({ state, onTrack, onBatch }: {
         label="Number the tracks in order"
         checked={state.batch.numbered}
         onChange={(_, data) => onBatch({ numbered: data.checked === true })}
+      />
+      {/* What MusicBrainz holds for the album; the release chosen fills the list from its tracks. */}
+      <AlbumLookup
+        album={state.batch.album}
+        entries={state.probe.entries}
+        source={album}
+        onAlbum={onAlbum}
       />
       <div className={styles.entries}>
         {state.probe.entries.map((entry, index) => {

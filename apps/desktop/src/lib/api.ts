@@ -2,6 +2,8 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AlbumMatch,
+  AlbumRelease,
   CoverMark,
   EnqueueItem,
   Job,
@@ -64,6 +66,12 @@ export const api = {
   /** What the album of a match says about itself: its artists, its genres and its cover. */
   lookupRelease: (releaseId: string, releaseGroupId?: string) =>
     invoke<ReleaseDetails>('lookup_release', { releaseId, releaseGroupId }),
+  /** The releases MusicBrainz holds that may be the album a list of so many tracks is, the likeliest first. */
+  lookupAlbum: (title: string, trackCount: number) =>
+    invoke<AlbumMatch[]>('lookup_album', { title, trackCount }),
+  /** A release's tracks, and what the album says about itself. */
+  lookupAlbumRelease: (releaseId: string, releaseGroupId?: string) =>
+    invoke<AlbumRelease>('lookup_album_release', { releaseId, releaseGroupId }),
   enqueue: (items: EnqueueItem[]) => invoke<Job[]>('enqueue', { items }),
   enqueuePlaylist: (title: string, entries: PlaylistEntry[]) =>
     invoke<Job[]>('enqueue_playlist', { title, entries }),

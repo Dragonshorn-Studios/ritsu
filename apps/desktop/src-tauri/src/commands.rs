@@ -14,7 +14,7 @@ use ritsu_core::model::{
     EnqueueItem, Job, JobSource, OriginalArtistCandidate, PlaylistEntry, ProbeResult, Removed,
     TrackMeta,
 };
-use ritsu_core::musicbrainz::{ReleaseDetails, TrackMatch};
+use ritsu_core::musicbrainz::{AlbumMatch, AlbumRelease, ReleaseDetails, TrackMatch};
 use ritsu_core::registration::RegistrationStatus;
 use ritsu_core::service::{AlbumEdit, PlayerStatus, Service, Snapshot};
 use ritsu_core::tags::CoverMark;
@@ -95,6 +95,33 @@ pub async fn lookup_release(
 ) -> Result<ReleaseDetails> {
     blocking(service.inner(), move |service| {
         service.lookup_release(&release_id, release_group_id.as_deref())
+    })
+    .await
+}
+
+/// The releases MusicBrainz holds that may be the album a list of so many
+/// tracks is, the likeliest first.
+#[tauri::command]
+pub async fn lookup_album(
+    title: String,
+    track_count: usize,
+    service: Core<'_>,
+) -> Result<Vec<AlbumMatch>> {
+    blocking(service.inner(), move |service| {
+        service.lookup_album(&title, track_count)
+    })
+    .await
+}
+
+/// A release's tracks, and what the album says about itself.
+#[tauri::command]
+pub async fn lookup_album_release(
+    release_id: String,
+    release_group_id: Option<String>,
+    service: Core<'_>,
+) -> Result<AlbumRelease> {
+    blocking(service.inner(), move |service| {
+        service.lookup_album_release(&release_id, release_group_id.as_deref())
     })
     .await
 }

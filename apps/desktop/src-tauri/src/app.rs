@@ -50,6 +50,8 @@ pub fn run() {
             commands::find_original_artists,
             commands::lookup_track,
             commands::lookup_release,
+            commands::lookup_album,
+            commands::lookup_album_release,
             commands::enqueue,
             commands::enqueue_playlist,
             commands::list_jobs,

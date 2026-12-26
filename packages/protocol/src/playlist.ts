@@ -94,7 +94,9 @@ export interface ReviewEntry extends PlaylistEntry {
 /**
  * The tracks as they are downloaded: their own title and artist, and what
  * the batch shares over what each says of that itself. A track is numbered
- * among the ones that can be had, wherever in the list it stands.
+ * among the ones that can be had, wherever in the list it stands, when the
+ * batch numbers them in order; otherwise it keeps the number it says of its
+ * own place, as the tracks of an album looked up on MusicBrainz do.
  */
 export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): ReviewEntry[] {
   let number = 0;
@@ -109,7 +111,7 @@ export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): 
         albumArtist: batch.albumArtist.trim() || own.albumArtist,
         year: batch.year ?? own.year,
         genre: batch.genre.trim() || own.genre,
-        trackNumber: batch.numbered && canBeHad ? ++number : null,
+        trackNumber: batch.numbered ? (canBeHad ? ++number : null) : own.trackNumber,
       },
     };
   });

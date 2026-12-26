@@ -5,6 +5,8 @@ import { z } from 'zod';
 import {
   IDS,
   CHROME_DEV_EXTENSION_ID,
+  albumMatchSchema,
+  albumReleaseSchema,
   chromeExtensionIdSchema,
   enqueueItemSchema,
   groupJobs,
@@ -85,6 +87,15 @@ describe('fixtures decode on the TypeScript side', () => {
     expect(enqueueItemSchema.parse(item)).not.toHaveProperty('coverUrl');
   });
 
+  it('an entry of a list may say where the album cover is, once an album was looked up', () => {
+    const entry = { url: 'https://youtu.be/x', title: 'T', channel: null, durationSec: null };
+    const coverUrl = 'https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front';
+    expect(playlistEntrySchema.parse({ ...entry, coverUrl }).coverUrl).toBe(coverUrl);
+    // Left out by a review that looked nothing up, and by an app from before it.
+    expect(playlistEntrySchema.parse(entry)).not.toHaveProperty('coverUrl');
+    expect(playlistEntrySchema.safeParse({ ...entry, coverUrl: '' }).success).toBe(false);
+  });
+
   it('a download may name the batch its tracks are one of, and the jobs it comes back as say which they are of', () => {
     const requests = fixture('native-requests.json') as unknown[];
     const request = (id: number) => requests.find((entry) => (entry as { id: number }).id === id);
@@ -126,6 +137,50 @@ describe('fixtures decode on the TypeScript side', () => {
     ).toBe(true);
     expect(nativeRequestSchema.safeParse({ id: 10, type: 'lookupRelease', releaseId: 'a'.repeat(36) }).success).toBe(true);
     expect(nativeRequestSchema.safeParse({ id: 10, type: 'lookupRelease' }).success).toBe(false);
+  });
+
+  it('asks MusicBrainz for the releases an album may be, and then for the tracks of the one chosen', () => {
+    const asked = { id: 12, type: 'lookupAlbum', title: 'Clair Obscur: Expedition 33 (Original Soundtrack)', trackCount: 174 };
+    expect(nativeRequestSchema.safeParse(asked).success).toBe(true);
+    // The album is named as it reads, and how many tracks the list has is said, up to one list's worth.
+    expect(nativeRequestSchema.safeParse({ ...asked, title: '  ' }).success).toBe(false);
+    expect(nativeRequestSchema.safeParse({ id: 12, type: 'lookupAlbum', title: 'Album' }).success).toBe(false);
+    expect(nativeRequestSchema.safeParse({ ...asked, trackCount: 501 }).success).toBe(false);
+    expect(nativeRequestSchema.safeParse({ ...asked, trackCount: 0 }).success).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 13, type: 'lookupAlbumRelease', releaseId: 'a'.repeat(36), releaseGroupId: 'b'.repeat(36) }).success).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 13, type: 'lookupAlbumRelease', releaseId: 'a'.repeat(36) }).success).toBe(true);
+    expect(nativeRequestSchema.safeParse({ id: 13, type: 'lookupAlbumRelease' }).success).toBe(false);
+  });
+
+  it("an album's answer decodes as what a review fills a list from", () => {
+    const responses = fixture('native-responses.json') as Array<{ id: number; data?: unknown }>;
+    const data = (id: number): unknown => responses.find((response) => response.id === id)?.data;
+
+    const found = z.array(albumMatchSchema).parse(data(13));
+    expect(found.map((match) => [match.title, match.trackCount, match.releaseType])).toEqual([
+      ['Clair Obscur: Expedition 33 (Original Soundtrack)', 179, 'album'],
+      ['Clair Obscur: Expedition 33: Original Soundtrack', 154, 'album'],
+      ['Clair Obscur: Expedition 33: Original Soundtrack (Gustave Edition)', 4, 'ep'],
+    ]);
+    expect(found[0]).toMatchObject({ releaseId: '280a40fe-dd69-4b09-ad01-1290e0eeb8f8', artists: 'Lorien Testard; Alice Duport-Percier', year: 2026 });
+    expect(albumMatchSchema.safeParse({ ...found[0], releaseType: 'lp' }).success).toBe(false);
+    expect(albumMatchSchema.safeParse({ ...found[0], trackCount: -1 }).success).toBe(false);
+    expect(albumMatchSchema.safeParse({ ...found[0], trackCount: null }).success).toBe(true);
+
+    const album = albumReleaseSchema.parse(data(14));
+    expect(album).toMatchObject({
+      title: 'Clair Obscur: Expedition 33: Original Soundtrack',
+      year: 2025,
+      albumArtists: 'Lorien Testard',
+      genres: ['Soundtrack'],
+      cover: null,
+      coverUrl: 'https://coverartarchive.org/release/e07a1cd6-c286-4f81-a770-5cbcdb57f370/front',
+    });
+    expect(album.tracks.map((track) => track.title)).toEqual(['Alicia', 'Gustave', 'Lumière']);
+    // A track may say nothing of its length, but has a title.
+    expect(album.tracks[2]!.lengthSec).toBeNull();
+    expect(albumReleaseSchema.safeParse({ ...album, tracks: [{ title: '', artists: '', lengthSec: null }] }).success).toBe(false);
+    expect(albumReleaseSchema.safeParse({ ...album, tracks: [{ title: 'Untitled', artists: '', lengthSec: null }] }).success).toBe(true);
   });
 
   it("a lookup's answer decodes as what a form fills itself from", () => {

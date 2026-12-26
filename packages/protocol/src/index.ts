@@ -180,6 +180,13 @@ export const playlistEntrySchema = z
      * app that predates it.
      */
     unavailableReason: z.string().min(1).max(500).nullish(),
+    /**
+     * Where the whole album cover is, on the Cover Art Archive, to go into
+     * the file in place of the video's thumbnail: what a review sets once an
+     * album was looked up on MusicBrainz. Absent otherwise, and read as
+     * absent from an app that predates it.
+     */
+    coverUrl: z.string().min(1).max(2000).optional(),
   })
   .refine((entry) => entry.url.trim() !== '' || Boolean(entry.unavailableReason), {
     message: 'An entry with no address says why it cannot be had.',
@@ -310,6 +317,37 @@ export const releaseDetailsSchema = z.object({
 });
 export type ReleaseDetails = z.infer<typeof releaseDetailsSchema>;
 
+/** A release MusicBrainz holds that may be the album a list is. */
+export const albumMatchSchema = z.object({
+  releaseId: z.string().min(1).max(64),
+  releaseGroupId: z.string().min(1).max(64),
+  title: z.string().max(500),
+  /** The artists the release is credited to, `;` between them. */
+  artists: z.string().max(500),
+  year: z.number().int().min(0).max(9999).nullable(),
+  releaseType: z.enum(['album', 'ep', 'single', 'other']),
+  /** How many tracks the release has on all its discs; null when MusicBrainz does not say. */
+  trackCount: z.number().int().nonnegative().nullable(),
+});
+export type AlbumMatch = z.infer<typeof albumMatchSchema>;
+
+/** One track of a release, in the order the release has them. */
+export const albumTrackSchema = z.object({
+  title: z.string().min(1).max(500),
+  /** The artists the track is credited to, `;` between them; the release's own where the track names none. */
+  artists: z.string().max(500),
+  lengthSec: z.number().nonnegative().nullable(),
+});
+export type AlbumTrack = z.infer<typeof albumTrackSchema>;
+
+/** A release for a list's tags to be filled from: its tracks, and what the album says about itself. */
+export const albumReleaseSchema = releaseDetailsSchema.extend({
+  title: z.string().max(500),
+  year: z.number().int().min(0).max(9999).nullable(),
+  tracks: z.array(albumTrackSchema).max(2000),
+});
+export type AlbumRelease = z.infer<typeof albumReleaseSchema>;
+
 export const errorCodeSchema = z.enum([
   'invalid_request',
   'invalid_url',
@@ -393,6 +431,27 @@ export const nativeRequestSchema = z.discriminatedUnion('type', [
     releaseId: z.string().min(1).max(64),
     releaseGroupId: z.string().min(1).max(64).optional(),
   }),
+  /**
+   * The releases MusicBrainz holds that may be the album a list of
+   * `trackCount` tracks is, the likeliest first. Answered with
+   * [`AlbumMatch`](albumMatchSchema)es.
+   */
+  z.object({
+    id: z.number().int().nonnegative(),
+    type: z.literal('lookupAlbum'),
+    title: z.string().trim().min(1).max(500),
+    trackCount: z.number().int().nonnegative().max(500),
+  }),
+  /**
+   * A release's tracks, and what the album says about itself, asked for once
+   * a release is chosen. Answered with [`AlbumRelease`](albumReleaseSchema).
+   */
+  z.object({
+    id: z.number().int().nonnegative(),
+    type: z.literal('lookupAlbumRelease'),
+    releaseId: z.string().min(1).max(64),
+    releaseGroupId: z.string().min(1).max(64).optional(),
+  }),
 ]);
 export type NativeRequest = z.infer<typeof nativeRequestSchema>;
 
@@ -425,6 +484,7 @@ export const nativeEventSchema = z.object({
   data: z.array(jobSchema).max(500),
 });
 export type NativeEvent = z.infer<typeof nativeEventSchema>;
+export * from './album';
 export * from './artists';
 export * from './batch';
 export * from './cover';

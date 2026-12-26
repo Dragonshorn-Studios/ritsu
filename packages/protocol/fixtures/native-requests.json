@@ -94,5 +94,17 @@
       }
     ],
     "batchTitle": "Soulhack"
+  },
+  {
+    "id": 12,
+    "type": "lookupAlbum",
+    "title": "Clair Obscur: Expedition 33 (Original Soundtrack)",
+    "trackCount": 174
+  },
+  {
+    "id": 13,
+    "type": "lookupAlbumRelease",
+    "releaseId": "e07a1cd6-c286-4f81-a770-5cbcdb57f370",
+    "releaseGroupId": "d9f43de3-6c67-46e2-bfb7-9c398167fe41"
   }
 ]

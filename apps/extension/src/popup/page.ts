@@ -3,6 +3,7 @@
  * from the window itself so the rules can be tested without one.
  */
 import {
+  applyAlbum,
   applied,
   availableEntries,
   batchFor,
@@ -14,6 +15,9 @@ import {
   siteOf,
   soundcloudAddress,
   withBatch,
+  withoutAlbumCover,
+  type AlbumCover,
+  type AlbumRelease,
   type BatchTags,
   type CoverMark,
   type EnqueueItem,
@@ -43,10 +47,11 @@ export type Form = {
   cover: CoverMark;
   /**
    * The album cover a lookup found: shown in place of the video's thumbnail,
-   * and put into the file. Null until a match that has one is chosen, and
-   * once the thumbnail is gone back to.
+   * and put into the file. Null until a match that has one is chosen, or a
+   * release that filled the album's review, and once the thumbnail is gone
+   * back to.
    */
-  albumCover?: { preview: string; url: string } | null;
+  albumCover?: AlbumCover | null;
   /**
    * The form came from what the app said last time, and the app has not said
    * yet whether this video is already waiting or in the library; the
@@ -66,6 +71,13 @@ export type Playlist = {
   batch: BatchTags;
   /** The video the link named besides the playlist, when it is offered on its own. */
   video?: TrackProbe;
+  /**
+   * The release that filled the review from MusicBrainz, once one has: its
+   * cover as the review shows it, null when it has none and once the
+   * thumbnails are gone back to. While it is there, the one video of the
+   * link is opened as the review has it.
+   */
+  release?: { cover: AlbumCover | null };
 };
 export type Working = { kind: 'working'; jobs: Job[] };
 
@@ -212,6 +224,36 @@ export function formItems(form: Form): EnqueueItem[] {
   ];
 }
 
+/**
+ * A review once a release was chosen for its album: filled from the release,
+ * cover and all, and saying how many of its entries the release holds. One
+ * that holds none of them leaves the review as it is: it is not the album.
+ */
+export function withAlbum(review: Playlist, release: AlbumRelease): { review: Playlist; placed: number } {
+  const applied = applyAlbum(review.probe.entries, review.batch, release);
+  if (applied.placed === 0) {
+    return { review, placed: 0 };
+  }
+  return {
+    review: {
+      ...review,
+      probe: { ...review.probe, entries: applied.entries },
+      batch: applied.batch,
+      release: { cover: applied.cover },
+    },
+    placed: applied.placed,
+  };
+}
+
+/** A review with the cover of the album looked up taken off again: each file gets its video's thumbnail, and nothing else changes. The release's tags stay. */
+export function thumbnailsAgain(review: Playlist): Playlist {
+  return {
+    ...review,
+    release: review.release ? { cover: null } : review.release,
+    probe: { ...review.probe, entries: withoutAlbumCover(review.probe.entries) },
+  };
+}
+
 /** What the popup may ask. */
 export interface PageSource {
   /** What the app said when this page was last looked up, when that is recent enough. */
@@ -300,19 +342,31 @@ export function reviewOf(probe: PlaylistInfo, known: Job[], video?: TrackProbe):
   return { kind: 'playlist', probe: full, known, batch: batchFor(full), ...(video ? { video } : {}) };
 }
 
-/** The form for the one video of a link that named an album too; Back returns to the album. */
+/**
+ * The form for the one video of a link that named an album too; Back returns
+ * to the album. Once a release filled the album's review, the video is opened
+ * as the review has it, the release's tags and its cover where the video took
+ * it; until then it is opened on its own, as the app described it.
+ */
 export function justVideo(review: Playlist): Form | null {
-  return review.video
-    ? {
-        kind: 'form',
-        probe: review.video,
-        track: review.video.track,
-        single: false,
-        cover: coverFrom(review.video.cover),
-        checking: false,
-        back: review,
-      }
-    : null;
+  const video = review.video;
+  if (!video) {
+    return null;
+  }
+  const row = review.release
+    ? withBatch(review.probe.entries, review.batch)[review.probe.entries.findIndex((entry) => entry.url === video.url)]
+    : undefined;
+  return {
+    kind: 'form',
+    probe: video,
+    track: row?.track ?? video.track,
+    single: false,
+    cover: coverFrom(video.cover),
+    // The release's cover goes with the track where it took it, and only while the review shows it.
+    ...(row?.coverUrl && review.release?.cover ? { albumCover: review.release.cover } : {}),
+    checking: false,
+    back: review,
+  };
 }
 
 /** What a playlist is downloaded with once its tags were checked. A track that cannot be had is left out. */
@@ -324,6 +378,8 @@ export function reviewItems(review: Playlist): EnqueueItem[] {
     durationSec: entry.durationSec,
       // Where the listing knew the track's artwork, so that its file gets it.
       ...(entry.thumbnail ? { thumbnail: entry.thumbnail } : {}),
+      // The cover of the album a lookup found, in place of the video's thumbnail.
+      ...(entry.coverUrl ? { coverUrl: entry.coverUrl } : {}),
   }));
 }
 
