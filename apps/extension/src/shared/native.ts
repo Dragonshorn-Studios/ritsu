@@ -6,6 +6,8 @@
  * is answered once, and the app pushes `jobs` events while the port is open.
  */
 import {
+  albumMatchSchema,
+  albumReleaseSchema,
   IDS,
   jobSchema,
   nativeEventSchema,
@@ -15,6 +17,8 @@ import {
   probeResultSchema,
   releaseDetailsSchema,
   trackMatchSchema,
+  type AlbumMatch,
+  type AlbumRelease,
   type EnqueueItem,
   type ErrorCode,
   type Job,
@@ -258,6 +262,22 @@ export class RitsuConnection {
     return this.request(
       { type: 'lookupRelease', releaseId, ...(releaseGroupId ? { releaseGroupId } : {}) },
       releaseDetailsSchema,
+      { optional: true },
+    );
+  }
+
+  /** The releases MusicBrainz holds that may be the album a list of so many tracks is, the likeliest first. */
+  lookupAlbum(title: string, trackCount: number): Promise<AlbumMatch[]> {
+    return this.request({ type: 'lookupAlbum', title, trackCount }, z.array(albumMatchSchema), {
+      optional: true,
+    });
+  }
+
+  /** A release's tracks, and what the album says about itself. */
+  lookupAlbumRelease(releaseId: string, releaseGroupId?: string): Promise<AlbumRelease> {
+    return this.request(
+      { type: 'lookupAlbumRelease', releaseId, ...(releaseGroupId ? { releaseGroupId } : {}) },
+      albumReleaseSchema,
       { optional: true },
     );
   }

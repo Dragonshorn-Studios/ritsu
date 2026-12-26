@@ -1,11 +1,10 @@
-import type { EnqueueItem, ProbeResult, ReleaseDetails, TrackMatch, TrackMeta } from '@ritsu/protocol';
+import type { AlbumCover, EnqueueItem, ProbeResult, ReleaseDetails, TrackMatch, TrackMeta } from '@ritsu/protocol';
 import { applied, coverAsked, type CoverMark } from '@ritsu/protocol';
 
 /** A video to check before it is downloaded. */
 export type TrackProbe = Extract<ProbeResult, { kind: 'track' }>;
 
-/** An album cover as a lookup's answer gives it: what the form shows, and where the file gets the whole one. */
-export type AlbumCover = { preview: string; url: string };
+export type { AlbumCover };
 
 /** The cover of an album as a lookup's answer gives it, or null when it has none. */
 export const albumCoverOf = (details: ReleaseDetails): AlbumCover | null =>

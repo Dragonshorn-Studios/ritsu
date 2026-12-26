@@ -460,6 +460,12 @@ pub struct PlaylistEntry {
     /// Left out when the track can be had, and by an app that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+    /// Where the whole album cover is, on the Cover Art Archive, to go into
+    /// the file in place of the video's thumbnail: what a review sends once
+    /// an album was looked up on MusicBrainz. Left out otherwise, and read as
+    /// none from an app that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
 }
 
 impl PlaylistEntry {
@@ -623,6 +629,23 @@ pub enum NativeRequest {
         #[serde(default)]
         release_group_id: Option<String>,
     },
+    /// The releases MusicBrainz holds that may be the album a list of so many
+    /// tracks is, the likeliest first: [`musicbrainz::AlbumMatch`]es.
+    #[serde(rename_all = "camelCase")]
+    LookupAlbum {
+        id: u64,
+        title: String,
+        track_count: usize,
+    },
+    /// A release's tracks, and what the album says about itself, asked for
+    /// once a release is chosen: [`musicbrainz::AlbumRelease`].
+    #[serde(rename_all = "camelCase")]
+    LookupAlbumRelease {
+        id: u64,
+        release_id: String,
+        #[serde(default)]
+        release_group_id: Option<String>,
+    },
     Show {
         id: u64,
     },
@@ -640,6 +663,8 @@ impl NativeRequest {
             | Self::FindOriginal { id, .. }
             | Self::Lookup { id, .. }
             | Self::LookupRelease { id, .. }
+            | Self::LookupAlbum { id, .. }
+            | Self::LookupAlbumRelease { id, .. }
             | Self::Show { id } => *id,
         }
     }
@@ -881,6 +906,50 @@ mod tests {
     }
 
     #[test]
+    fn an_album_s_answers_decode_as_a_review_is_sent() {
+        let responses = fixture("native-responses.json");
+        let data = |id: i64| {
+            responses
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|response| response["id"] == id)
+                .unwrap_or_else(|| panic!("the fixture answers request {id}"))["data"]
+                .clone()
+        };
+
+        let found: Vec<crate::musicbrainz::AlbumMatch> = serde_json::from_value(data(13)).unwrap();
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            found[0].title,
+            "Clair Obscur: Expedition 33 (Original Soundtrack)"
+        );
+        assert_eq!(found[0].artists, "Lorien Testard; Alice Duport-Percier");
+        assert_eq!(found[0].track_count, Some(179));
+        assert_eq!(found[1].track_count, Some(154));
+        assert_eq!(found[2].release_type, crate::musicbrainz::ReleaseType::Ep);
+        assert_eq!(found[2].track_count, Some(4));
+
+        let release: crate::musicbrainz::AlbumRelease = serde_json::from_value(data(14)).unwrap();
+        assert_eq!(
+            release.title,
+            "Clair Obscur: Expedition 33: Original Soundtrack"
+        );
+        assert_eq!(release.year, Some(2025));
+        assert_eq!(release.tracks.len(), 3);
+        assert_eq!(release.tracks[0].title, "Alicia");
+        assert_eq!(release.tracks[0].length_sec, Some(170));
+        // A track may say nothing of its length.
+        assert_eq!(release.tracks[2].length_sec, None);
+        assert_eq!(release.details.album_artists, "Lorien Testard");
+        assert_eq!(release.details.genres, ["Soundtrack"]);
+        assert_eq!(
+            release.details.cover_url.as_deref(),
+            Some("https://coverartarchive.org/release/e07a1cd6-c286-4f81-a770-5cbcdb57f370/front")
+        );
+    }
+
+    #[test]
     fn response_shapes_match_the_typescript_union() {
         let ok = serde_json::to_value(NativeResponse::success(Some(6), serde_json::Value::Null))
             .unwrap();
@@ -1002,6 +1071,7 @@ mod tests {
             cover: None,
             thumbnail: None,
             unavailable_reason: None,
+            cover_url: None,
         }];
         let playlist = PlaylistInfo {
             url: "https://www.youtube.com/playlist?list=OLAK5uy_abc".into(),

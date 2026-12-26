@@ -618,6 +618,74 @@ describe('RitsuConnection', () => {
     connection.close();
   });
 
+  it('asks for an album by its name and the number of its tracks, and for the release chosen by its ids', async () => {
+    const { connection } = await connect();
+    const found = connection.lookupAlbum('Clair Obscur: Expedition 33', 174);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 1,
+      type: 'lookupAlbum',
+      title: 'Clair Obscur: Expedition 33',
+      trackCount: 174,
+    });
+    const match = {
+      releaseId: 'e07a1cd6-c286-4f81-a770-5cbcdb57f370',
+      releaseGroupId: 'd9f43de3-6c67-46e2-bfb7-9c398167fe41',
+      title: 'Clair Obscur: Expedition 33: Original Soundtrack',
+      artists: 'Lorien Testard',
+      year: 2025,
+      releaseType: 'album',
+      trackCount: 154,
+    };
+    reply(1, [match]);
+    await expect(found).resolves.toEqual([match]);
+
+    const release = connection.lookupAlbumRelease(match.releaseId, match.releaseGroupId);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({
+      id: 2,
+      type: 'lookupAlbumRelease',
+      releaseId: match.releaseId,
+      releaseGroupId: match.releaseGroupId,
+    });
+    // An answer that is not a release is trouble, not a release with nothing in it.
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    reply(2, { title: 'A release with nothing said of its tracks' });
+    await expect(release).rejects.toMatchObject({ code: 'internal' });
+    warned.mockRestore();
+
+    const whole = connection.lookupAlbumRelease(match.releaseId);
+    expect(fakePort.postMessage).toHaveBeenLastCalledWith({ id: 3, type: 'lookupAlbumRelease', releaseId: match.releaseId });
+    const bare = { title: '', year: null, tracks: [], albumArtists: '', genres: [], cover: null, coverUrl: null };
+    reply(3, bare);
+    await expect(whole).resolves.toEqual(bare);
+    connection.close();
+  });
+
+  it('takes an older app’s refusal of an album lookup as "unsupported", not as trouble', async () => {
+    const { connection, disconnects } = await connect();
+    const found = connection.lookupAlbum('Here We Go', 12);
+    listeners.message[0]?.({
+      id: 1,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown variant `lookupAlbum`, expected …).',
+      },
+    });
+    await expect(found).rejects.toMatchObject({ code: 'unsupported' });
+    const release = connection.lookupAlbumRelease('e07a1cd6-c286-4f81-a770-5cbcdb57f370');
+    listeners.message[0]?.({
+      id: 2,
+      ok: false,
+      error: {
+        code: 'invalid_request',
+        message: 'Ritsu did not understand that request (unknown variant `lookupAlbumRelease`, expected …).',
+      },
+    });
+    await expect(release).rejects.toMatchObject({ code: 'unsupported' });
+    expect(disconnects).toEqual([]);
+    connection.close();
+  });
+
   it('says plainly when MusicBrainz could not be asked', async () => {
     const { connection } = await connect();
     const found = connection.lookup('Here We Go');

@@ -33,6 +33,12 @@ const SEARCH_LIMIT: u8 = 40;
 /// How many a search for the title alone is asked for: it answers any
 /// artist's recording, and there are more of those than one answer holds.
 const WIDE_LIMIT: u8 = 100;
+/// How many releases a search for an album is asked for at most.
+const ALBUM_LIMIT: u8 = 25;
+/// How many releases a form lists as the album a list may be.
+pub const TOP_ALBUMS: usize = 6;
+/// The most tracks a release is read as holding, as the protocol says of one.
+const MOST_TRACKS: usize = 2000;
 /// How many matches a form lists.
 pub const TOP_MATCHES: usize = 8;
 /// MusicBrainz has a client make one request a second.
@@ -135,6 +141,45 @@ pub struct ReleaseDetails {
     /// Where the whole cover is, for the file; it is fetched when the file
     /// is tagged.
     pub cover_url: Option<String>,
+}
+
+/// A release MusicBrainz holds that may be the album a list is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumMatch {
+    pub release_id: String,
+    pub release_group_id: String,
+    pub title: String,
+    /// The artists the release is credited to, `;` between them.
+    pub artists: String,
+    pub year: Option<u32>,
+    pub release_type: ReleaseType,
+    /// How many tracks the release has on all its discs; `None` when
+    /// MusicBrainz does not say.
+    pub track_count: Option<u32>,
+}
+
+/// One track of a release, in the order the release has them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumTrack {
+    pub title: String,
+    /// The artists the track is credited to, `;` between them; the release's
+    /// own where the track names none.
+    pub artists: String,
+    pub length_sec: Option<u64>,
+}
+
+/// A release for a list's tags to be filled from: its tracks, and what the
+/// album says about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumRelease {
+    pub title: String,
+    pub year: Option<u32>,
+    pub tracks: Vec<AlbumTrack>,
+    #[serde(flatten)]
+    pub details: ReleaseDetails,
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +323,27 @@ struct OnRelease {
     compilation: bool,
 }
 
+/// The kind of release a release group is.
+fn release_type_of(group: &Value) -> ReleaseType {
+    match text(group, "primary-type") {
+        "Album" => ReleaseType::Album,
+        "EP" => ReleaseType::Ep,
+        "Single" => ReleaseType::Single,
+        _ => ReleaseType::Other,
+    }
+}
+
+/// What puts one kind of release before another: an album, then an EP, then
+/// a single.
+fn kind_of(release_type: ReleaseType) -> u8 {
+    match release_type {
+        ReleaseType::Album => 0,
+        ReleaseType::Ep => 1,
+        ReleaseType::Single => 2,
+        ReleaseType::Other => 3,
+    }
+}
+
 /// The release of a recording that says most about the track: an official
 /// one; an album, then an EP, then a single, and a compilation after them
 /// all; one that says where on it the track is, and when it came out; and
@@ -295,12 +361,7 @@ fn on_release(recording: &Value) -> Option<OnRelease> {
             if group_id.is_empty() {
                 return None;
             }
-            let release_type = match text(group, "primary-type") {
-                "Album" => ReleaseType::Album,
-                "EP" => ReleaseType::Ep,
-                "Single" => ReleaseType::Single,
-                _ => ReleaseType::Other,
-            };
+            let release_type = release_type_of(group);
             let compilation = group
                 .get("secondary-types")
                 .and_then(Value::as_array)
@@ -309,12 +370,7 @@ fn on_release(recording: &Value) -> Option<OnRelease> {
                         .iter()
                         .any(|kind| kind.as_str() == Some("Compilation"))
                 });
-            let kind = match release_type {
-                ReleaseType::Album => 0,
-                ReleaseType::Ep => 1,
-                ReleaseType::Single => 2,
-                ReleaseType::Other => 3,
-            };
+            let kind = kind_of(release_type);
             let kind = if compilation { 4 } else { kind };
             let status = match text(release, "status") {
                 "Official" => 0,
@@ -646,6 +702,181 @@ pub fn release_details(group: &Value) -> (String, Vec<String>) {
     (artists, tags)
 }
 
+/// How many tracks a release has on all its discs. A search's answer says of
+/// the release; a release's own answer says of each of its discs.
+fn track_count_of(release: &Value) -> Option<u32> {
+    let count = release
+        .get("track-count")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            release.get("media").and_then(Value::as_array).map(|media| {
+                media
+                    .iter()
+                    .filter_map(|medium| medium.get("track-count").and_then(Value::as_u64))
+                    .sum::<u64>()
+            })
+        })?;
+    u32::try_from(count).ok()
+}
+
+/// What puts one release before another as the album a list may be: compared
+/// field by field, in the order they are written here.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct AlbumRank {
+    /// Whether the release is titled otherwise than the list is, however either is written.
+    titled_otherwise: u8,
+    /// `0` an official release, `1` a promotion, `2` any other, a bootleg included.
+    standing: u8,
+    /// `0` an album, `1` an EP, `2` a single, `3` anything else.
+    kind: u8,
+    /// How far the release's number of tracks is from the list's own. A
+    /// release that does not say how many it has stands after all that do;
+    /// where the list says none, every release stands alike.
+    from_list_count: u32,
+    /// Whether the release says no date.
+    undated: u8,
+    /// The date it came out, as far as it says it: the earliest first.
+    date: String,
+    /// Its id, so that two alike in every other way keep one order.
+    id: String,
+}
+
+/// The releases in a search's answer that may be the album a list of
+/// `track_count` tracks is, the likeliest first: one titled as the list is,
+/// however that is written; an official one; an album, then an EP, then a
+/// single; the one with nearest to the list's own number of tracks, where the
+/// list says one; and the earliest of those. MusicBrainz holds the same album
+/// again for each format, country and year it came out in, so a release is
+/// listed once for each title, credit and number of tracks. One with no
+/// release group is passed over, as nothing more can be asked about it; so is
+/// every one but the official where there are any.
+pub fn album_matches(search: &Value, title: &str, track_count: Option<u32>) -> Vec<AlbumMatch> {
+    let wanted = loose(title);
+    let mut found: Vec<(AlbumRank, AlbumMatch)> = Vec::new();
+    for release in search
+        .get("releases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let group = release.get("release-group").unwrap_or(&Value::Null);
+        let (id, group_id) = (text(release, "id"), text(group, "id"));
+        if id.is_empty() || group_id.is_empty() {
+            continue;
+        }
+        let release_title = plain(text(release, "title"));
+        let credited = credited(release.get("artist-credit").unwrap_or(&Value::Null));
+        let artists = join_values(&credited);
+        // No form holds what this release says, so none is offered it.
+        if !(held(&release_title) && held(&artists)) {
+            continue;
+        }
+        let release_type = release_type_of(group);
+        let date = text(release, "date");
+        let count = track_count_of(release);
+        let key = AlbumRank {
+            titled_otherwise: u8::from(loose(&release_title) != wanted),
+            standing: match text(release, "status") {
+                "Official" => 0,
+                "Promotion" => 1,
+                _ => 2,
+            },
+            kind: kind_of(release_type),
+            from_list_count: match (count, track_count) {
+                (Some(count), Some(list_count)) => count.abs_diff(list_count),
+                (Some(_), None) => 0,
+                (None, _) => u32::MAX,
+            },
+            undated: u8::from(date.is_empty()),
+            date: date.to_string(),
+            id: id.to_string(),
+        };
+        found.push((
+            key,
+            AlbumMatch {
+                release_id: id.to_string(),
+                release_group_id: group_id.to_string(),
+                title: release_title,
+                artists,
+                year: year_of(date),
+                release_type,
+                track_count: count,
+            },
+        ));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    if found.iter().any(|(key, _)| key.standing == 0) {
+        found.retain(|(key, _)| key.standing == 0);
+    }
+    let mut kept: Vec<AlbumMatch> = Vec::new();
+    for (_, r#match) in found {
+        if kept.len() == TOP_ALBUMS {
+            break;
+        }
+        let known = kept.iter().any(|other| {
+            loose(&other.title) == loose(&r#match.title)
+                && other.artists == r#match.artists
+                && other.track_count == r#match.track_count
+        });
+        if !known {
+            kept.push(r#match);
+        }
+    }
+    kept
+}
+
+/// The tracks of a release as its own answer lists them: those on the discs
+/// that play them, one disc after another, each titled as the release
+/// titles it and credited as the release credits it, a track that names no
+/// artists of its own being the release's. No more are read than the
+/// protocol says a release holds, and a track whose title no form holds is
+/// left out, as none would know it for its own.
+pub fn album_tracks(release: &Value) -> Vec<AlbumTrack> {
+    let release_credit = credited(release.get("artist-credit").unwrap_or(&Value::Null));
+    let release_artists = cut(&join_values(&release_credit), FIELD_CHARS);
+    release
+        .get("media")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|medium| !is_video_disc(text(medium, "format")))
+        .flat_map(|medium| {
+            medium
+                .get("tracks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|track| {
+            let recording = track.get("recording").unwrap_or(&Value::Null);
+            // MusicBrainz keeps a recording's video beside it; the tracks are the recordings'.
+            if recording.get("video").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let title = plain(text(track, "title"));
+            if title.is_empty() || !held(&title) {
+                return None;
+            }
+            let credit = credited(track.get("artist-credit").unwrap_or(&Value::Null));
+            let artists = cut(&join_values(&credit), FIELD_CHARS);
+            Some(AlbumTrack {
+                title,
+                artists: if artists.is_empty() {
+                    release_artists.clone()
+                } else {
+                    artists
+                },
+                length_sec: track
+                    .get("length")
+                    .and_then(Value::as_u64)
+                    .or_else(|| recording.get("length").and_then(Value::as_u64))
+                    .map(|ms| ms / 1000),
+            })
+        })
+        .take(MOST_TRACKS)
+        .collect()
+}
+
 /// A genre as it goes into a tag. MusicBrainz's are written in lower case
 /// ("rock", "hip hop", "r&b"); a tag starts with a capital, and an
 /// abbreviation is kept whole.
@@ -756,6 +987,15 @@ fn title_query(title: &str, duration_sec: Option<u64>) -> Option<String> {
         query.push_str(&format!(" AND dur:[{from} TO {to}]"));
     }
     Some(query)
+}
+
+/// What the search server is asked for an album: the words of its title, each
+/// of them, since the same album is titled with and without the colon and
+/// the brackets. Only the title is named: the list's artist is not, as a
+/// soundtrack's is not who the list's videos are uploaded under.
+pub fn album_query(title: &str) -> Option<String> {
+    let words = words(title);
+    (!words.is_empty()).then(|| format!("release:({})", words.join(" AND ")))
 }
 
 /// Keeps to one request a second, whichever threads ask.
@@ -904,16 +1144,69 @@ impl Lookup {
         duration_sec: Option<u64>,
         limit: u8,
     ) -> Result<Vec<TrackMatch>> {
+        let url = self.search_url("recording", query, limit);
+        Ok(matches(&self.get(&url)?, title, artist, duration_sec))
+    }
+
+    /// The releases MusicBrainz holds that may be the album a list of
+    /// `track_count` tracks is, the likeliest first. The title is asked for
+    /// as a form holds it; where the list says no number, the releases are
+    /// not ranked by theirs.
+    pub fn albums(&self, title: &str, track_count: Option<u32>) -> Result<Vec<AlbumMatch>> {
+        let title = cut(title.trim(), FIELD_CHARS);
+        let query = album_query(&title)
+            .ok_or_else(|| Error::invalid_request("Name the album to look up."))?;
+        let url = self.search_url("release", &query, ALBUM_LIMIT);
+        let found = album_matches(&self.get(&url)?, &title, track_count);
+        log::info!(
+            "MusicBrainz was asked for the album \"{title}\", a list of {} tracks: {} release{} offered",
+            track_count.map_or(String::from("no number of"), |count| count.to_string()),
+            found.len(),
+            if found.len() == 1 { "" } else { "s" }
+        );
+        Ok(found)
+    }
+
+    /// A release with its tracks, and what the album says about itself: its
+    /// artists, its genres and its cover.
+    pub fn album(&self, release_id: &str, release_group_id: Option<&str>) -> Result<AlbumRelease> {
+        let details = self.release(release_id, release_group_id)?;
+        let url = format!(
+            "{}/release/{release_id}?inc=recordings+artist-credits&fmt=json",
+            self.api
+        );
+        let answer = self.get(&Url::parse(&url).expect("an address of MusicBrainz's own"))?;
+        let date = text(&answer, "date");
+        let title = plain(text(&answer, "title"));
+        let tracks = album_tracks(&answer);
+        if tracks.is_empty() {
+            // Nothing could be filled from it, and a form would only say that no track is on it.
+            return Err(Error::not_found(
+                "MusicBrainz says nothing of that release's tracks.",
+            ));
+        }
+        Ok(AlbumRelease {
+            // No form holds a longer title; the list keeps the album as it was named.
+            title: if held(&title) { title } else { String::new() },
+            year: year_of(date),
+            tracks,
+            details,
+        })
+    }
+
+    /// Where the search server is asked for `limit` of what `query` names
+    /// under `resource`.
+    fn search_url(&self, resource: &str, query: &str, limit: u8) -> Url {
         let mut url = Url::parse(&self.api).expect("an address of MusicBrainz's own");
         url.path_segments_mut()
             .expect("an address that takes a path")
             .pop_if_empty()
-            .push("recording");
+            .push(resource);
         url.query_pairs_mut()
             .append_pair("query", query)
             .append_pair("limit", &limit.to_string())
             .append_pair("fmt", "json");
-        Ok(matches(&self.get(&url)?, title, artist, duration_sec))
+        url
     }
 
     /// What the album of a match says about itself: its artists, its genres
@@ -2197,5 +2490,595 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect()
+    }
+
+    // A track of a release as its own answer lists it.
+    fn on_disc(title: &str, length_ms: u64, artists: Option<&[&str]>, video: bool) -> Value {
+        let mut track = json!({
+            "number": "1",
+            "title": title,
+            "length": length_ms,
+            "recording": { "id": format!("recording of {title}"), "title": title, "length": length_ms, "video": video },
+        });
+        if let Some(artists) = artists {
+            track["artist-credit"] = json!(artists
+                .iter()
+                .map(|name| json!({ "name": name, "joinphrase": "; " }))
+                .collect::<Vec<_>>());
+        }
+        track
+    }
+
+    /// A release as a search for an album answers it.
+    fn release_found(
+        id: &str,
+        title: &str,
+        status: &str,
+        kind: &str,
+        date: &str,
+        count: u64,
+        artists: &[&str],
+    ) -> Value {
+        json!({
+            "id": id,
+            "title": title,
+            "status": status,
+            "date": date,
+            "country": "XW",
+            "track-count": count,
+            "artist-credit": artists
+                .iter()
+                .map(|name| json!({ "name": name, "joinphrase": "; " }))
+                .collect::<Vec<_>>(),
+            "release-group": { "id": format!("group of {id}"), "title": title, "primary-type": kind },
+            "media": [],
+        })
+    }
+
+    fn ids_of(found: &[AlbumMatch]) -> Vec<&str> {
+        found
+            .iter()
+            .map(|found| found.release_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn an_album_is_asked_for_by_the_words_of_its_title_and_its_answer_read() {
+        // What MusicBrainz answered on 2026-12-26 for the soundtrack of Clair
+        // Obscur: Expedition 33, cut to what the reading goes by.
+        let digital = "e07a1cd6-c286-4f81-a770-5cbcdb57f370";
+        let discs = "280a40fe-dd69-4b09-ad01-1290e0eeb8f8";
+        let answer = json!({ "count": 3, "releases": [
+        release_found(discs, "Clair Obscur: Expedition 33 (Original Soundtrack)", "Official", "Album", "2026-02", 179, &["Lorien Testard", "Alice Duport-Percier"]),
+        release_found(digital, "Clair Obscur: Expedition 33: Original Soundtrack", "Official", "Album", "2025-04-24", 154, &["Lorien Testard"]),
+        release_found("1e98cd14-cbe8-4b78-bc9c-d829d8820a72", "Clair Obscur: Expedition 33: Original Soundtrack", "Withdrawn", "Album", "2025-04-24", 154, &["Lorien Testard"]),
+    ]})
+    .to_string();
+        let musicbrainz = stand_in(vec![Reply::ok(answer)]);
+        let found = lookup_toward(&musicbrainz, &nowhere())
+            .albums(
+                "Clair Obscur: Expedition 33 (Original Soundtrack)",
+                Some(174),
+            )
+            .unwrap();
+        // The words of the title, each of them, whatever punctuation they were written with.
+        assert_eq!(
+        musicbrainz.asked(),
+        ["GET /ws/2/release?query=release%3A%28clair+AND+obscur+AND+expedition+AND+33+AND+original+AND+soundtrack%29&limit=25&fmt=json HTTP/1.1"]
+    );
+        // Nearest to the list's 174 tracks comes first; the withdrawn one is not listed where there are official ones.
+        assert_eq!(ids_of(&found), [discs, digital]);
+        assert_eq!(
+            (
+                found[0].title.as_str(),
+                found[0].artists.as_str(),
+                found[0].year,
+                found[0].track_count
+            ),
+            (
+                "Clair Obscur: Expedition 33 (Original Soundtrack)",
+                "Lorien Testard; Alice Duport-Percier",
+                Some(2026),
+                Some(179)
+            )
+        );
+        assert_eq!(found[1].release_group_id, format!("group of {digital}"));
+        assert_eq!(found[1].release_type, ReleaseType::Album);
+
+        // A name longer than a form holds is asked for as the form holds it,
+        // with no blank at either end.
+        let musicbrainz = stand_in(vec![Reply::ok(
+            json!({ "count": 0, "releases": [] }).to_string(),
+        )]);
+        let found = lookup_toward(&musicbrainz, &nowhere())
+            .albums(&format!(" {} ", "x".repeat(FIELD_CHARS + 5)), Some(1))
+            .unwrap();
+        assert!(found.is_empty());
+        let asked = musicbrainz.asked();
+        assert_eq!(
+            asked,
+            [format!(
+                "GET /ws/2/release?query=release%3A%28{}%29&limit=25&fmt=json HTTP/1.1",
+                "x".repeat(FIELD_CHARS)
+            )]
+        );
+    }
+
+    #[test]
+    fn releases_are_listed_as_the_album_a_list_may_be() {
+        let digital = release_found(
+            "digital",
+            "Clair Obscur: Expedition 33: Original Soundtrack",
+            "Official",
+            "Album",
+            "2025-04-24",
+            154,
+            &["Lorien Testard"],
+        );
+        let again = release_found(
+            "again",
+            "Clair Obscur Expedition 33 (Original Soundtrack)",
+            "Official",
+            "Album",
+            "2025-07-24",
+            154,
+            &["Lorien Testard"],
+        );
+        let discs = release_found(
+            "discs",
+            "Clair Obscur: Expedition 33 (Original Soundtrack)",
+            "Official",
+            "Album",
+            "2026-02",
+            179,
+            &["Lorien Testard"],
+        );
+        let vinyl = release_found(
+            "vinyl",
+            "Clair Obscur: Expedition 33 (Original Soundtrack)",
+            "Official",
+            "Album",
+            "2026-02",
+            20,
+            &["Lorien Testard"],
+        );
+        let ep = release_found(
+            "ep",
+            "Clair Obscur: Expedition 33: Original Soundtrack (Gustave Edition)",
+            "Official",
+            "EP",
+            "2025-01-24",
+            4,
+            &["Lorien Testard"],
+        );
+        let single = release_found(
+            "single",
+            "Alicia",
+            "Official",
+            "Single",
+            "2025-02-17",
+            1,
+            &["Lorien Testard"],
+        );
+        let bootleg = release_found(
+            "bootleg",
+            "Clair Obscur: Expedition 33 (Original Soundtrack)",
+            "Bootleg",
+            "Album",
+            "2025",
+            63,
+            &["Someone"],
+        );
+        let promotion = release_found(
+            "promotion",
+            "Clair Obscur: Expedition 33 (Original Soundtrack)",
+            "Promotion",
+            "Album",
+            "2025",
+            12,
+            &["Lorien Testard"],
+        );
+        let mut no_group = release_found(
+            "no group",
+            "Clair Obscur: Expedition 33 (Original Soundtrack)",
+            "Official",
+            "Album",
+            "2025",
+            12,
+            &["Lorien Testard"],
+        );
+        no_group.as_object_mut().unwrap().remove("release-group");
+        let search = json!({ "releases": [
+            vinyl, ep, bootleg, again, single, no_group, discs, promotion, digital,
+        ]});
+
+        // A list of 154 tracks: the one with as many, the earliest of the two that
+        // have them, written however; then the others by how near they are.
+        let found = album_matches(
+            &search,
+            "Clair Obscur: Expedition 33 (Original Soundtrack)",
+            Some(154),
+        );
+        assert_eq!(
+            ids_of(&found),
+            ["digital", "discs", "vinyl", "ep", "single"]
+        );
+        // A list of 174: the discs with 179 come first.
+        let found = album_matches(
+            &search,
+            "Clair Obscur: Expedition 33 (Original Soundtrack)",
+            Some(174),
+        );
+        assert_eq!(
+            ids_of(&found),
+            ["discs", "digital", "vinyl", "ep", "single"]
+        );
+
+        // A release titled otherwise than the list goes after them all,
+        // however near its number of tracks and early its date; one that says
+        // no number of tracks goes after those that say one; and a list that
+        // says none of its own does not rank the releases by theirs: by their
+        // dates they go then, and the discs with 179 are no longer first.
+        let titled = "Clair Obscur: Expedition 33: Original Soundtrack";
+        let other = release_found(
+            "other",
+            "Gustave",
+            "Official",
+            "Album",
+            "2024-01-01",
+            154,
+            &["Lorien Testard"],
+        );
+        let mut uncounted = release_found(
+            "uncounted",
+            titled,
+            "Official",
+            "Album",
+            "2025-04-24",
+            0,
+            &["Lorien Testard"],
+        );
+        uncounted.as_object_mut().unwrap().remove("track-count");
+        uncounted.as_object_mut().unwrap().remove("media");
+        let search = json!({ "releases": [
+            other, uncounted, vinyl.clone(), again.clone(), discs.clone(), digital.clone(),
+        ]});
+        let found = album_matches(&search, titled, Some(174));
+        assert_eq!(
+            ids_of(&found),
+            ["discs", "digital", "vinyl", "uncounted", "other"]
+        );
+        assert_eq!(found[3].track_count, None);
+        assert_eq!(
+            ids_of(&album_matches(&search, titled, None)),
+            ["digital", "discs", "vinyl", "uncounted", "other"]
+        );
+
+        // Two credited differently are two releases, listed once each; one
+        // that says no date goes after those that do, credited as it is.
+        let other_credit = release_found(
+            "other credit",
+            titled,
+            "Official",
+            "Album",
+            "2025-04-24",
+            154,
+            &["Alice Duport-Percier"],
+        );
+        let mut undated = release_found(
+            "undated",
+            "Clair Obscur: Expedition 33 (Original Soundtrack)",
+            "Official",
+            "Album",
+            "",
+            20,
+            &["Lorien Testard"],
+        );
+        undated["artist-credit"] = json!([{ "name": "Lorien Testard", "joinphrase": "; " }, { "name": "Alice Duport-Percier", "joinphrase": "" }]);
+        let search = json!({ "releases": [
+            other_credit, undated, vinyl.clone(), again.clone(), digital.clone(), discs.clone(),
+        ]});
+        assert_eq!(
+            ids_of(&album_matches(&search, titled, Some(154))),
+            ["digital", "other credit", "discs", "vinyl", "undated"]
+        );
+
+        // A release whose title or credit is more than a form holds is not
+        // offered; what it is titled is said as a form spells it, whatever
+        // dashes and quotes it was written with.
+        let long = release_found(
+            "long",
+            &"x".repeat(FIELD_CHARS + 1),
+            "Official",
+            "Album",
+            "2025",
+            154,
+            &["Someone"],
+        );
+        assert!(album_matches(&json!({ "releases": [long] }), "x", Some(154)).is_empty());
+        let long_credit = release_found(
+            "long credit",
+            titled,
+            "Official",
+            "Album",
+            "2025",
+            154,
+            &["Someone"],
+        );
+        let mut long_credit = long_credit;
+        long_credit["artist-credit"] =
+            json!([{ "name": "y".repeat(FIELD_CHARS + 1), "joinphrase": "" }]);
+        assert!(album_matches(&json!({ "releases": [long_credit] }), titled, Some(154)).is_empty());
+        let quoted = release_found(
+            "quoted",
+            "Lumière\u{2019}s \u{2010} Opera",
+            "Official",
+            "Album",
+            "2025",
+            12,
+            &["Someone"],
+        );
+        let found = album_matches(
+            &json!({ "releases": [quoted] }),
+            "Lumière's Opera",
+            Some(12),
+        );
+        assert_eq!(found[0].title, "Lumière's - Opera");
+
+        // A search that says nothing of a release's own number of tracks is
+        // read from its discs'; a disc that says none adds nothing.
+        let mut by_discs = release_found(
+            "by discs",
+            "Album",
+            "Official",
+            "Album",
+            "2025",
+            0,
+            &["Someone"],
+        );
+        by_discs.as_object_mut().unwrap().remove("track-count");
+        by_discs["media"] = json!([
+            { "track-count": 100 },
+            { "track-count": 54 },
+            { "format": "DVD-Video" }
+        ]);
+        let found = album_matches(&json!({ "releases": [by_discs] }), "Album", Some(154));
+        assert_eq!(found[0].track_count, Some(154));
+
+        // Where the official ones are not, the rest are listed, a promotion
+        // first, though the bootleg has as many tracks as the list.
+        let search = json!({ "releases": [bootleg.clone(), promotion.clone()] });
+        assert_eq!(
+            ids_of(&album_matches(&search, "x", Some(63))),
+            ["promotion", "bootleg"]
+        );
+        // Of two titled alike, with as many tracks and the same date, an
+        // album is offered before an EP, whatever their ids would say.
+        let ep_alike = release_found(
+            "aardvark",
+            titled,
+            "Official",
+            "EP",
+            "2025-04-24",
+            154,
+            &["Someone Else"],
+        );
+        let search = json!({ "releases": [ep_alike, digital.clone()] });
+        let found = album_matches(&search, titled, Some(154));
+        assert_eq!(ids_of(&found), ["digital", "aardvark"]);
+        assert_eq!(found[1].release_type, ReleaseType::Ep);
+        // And at most as many as a form lists.
+        let many: Vec<Value> = (0..10)
+            .map(|at| {
+                release_found(
+                    &format!("r{at}"),
+                    "Album",
+                    "Official",
+                    "Album",
+                    "2025",
+                    at,
+                    &["Someone"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            album_matches(&json!({ "releases": many }), "Album", Some(0)).len(),
+            TOP_ALBUMS
+        );
+        // A release MusicBrainz says nothing of the kind of is another kind, listed after the rest.
+        let mut unkind = release_found(
+            "unkind",
+            "Album",
+            "Official",
+            "Album",
+            "2025",
+            0,
+            &["Someone"],
+        );
+        unkind["release-group"]["primary-type"] = json!("");
+        let found = album_matches(
+            &json!({ "releases": [unkind, single.clone()] }),
+            "Alicia",
+            Some(1),
+        );
+        assert_eq!(ids_of(&found), ["single", "unkind"]);
+        assert_eq!(found[1].release_type, ReleaseType::Other);
+    }
+
+    #[test]
+    fn a_release_s_tracks_are_read_from_its_own_answer() {
+        let answer = json!({
+            "title": "Clair Obscur: Expedition 33: Original Soundtrack",
+            "date": "2025-04-24",
+            "artist-credit": [{ "name": "Lorien Testard", "joinphrase": "" }],
+            "media": [
+                {
+                    "format": "Digital Media",
+                    "title": "Act I",
+                    "tracks": [
+                        on_disc("Alicia", 170_000, Some(&["Lorien Testard", "Alice Duport-Percier"]), false),
+                        on_disc("Gustave", 228_000, None, false),
+                        on_disc("Alicia (video)", 170_000, None, true),
+                    ],
+                },
+                { "format": "DVD-Video", "tracks": [on_disc("On the DVD", 1_000, None, false)] },
+            ],
+        });
+        assert_eq!(
+            album_tracks(&answer),
+            [
+                AlbumTrack {
+                    title: "Alicia".to_string(),
+                    artists: "Lorien Testard; Alice Duport-Percier".to_string(),
+                    length_sec: Some(170)
+                },
+                // Credited to nobody of its own: the release's artists.
+                AlbumTrack {
+                    title: "Gustave".to_string(),
+                    artists: "Lorien Testard".to_string(),
+                    length_sec: Some(228)
+                },
+            ]
+        );
+        assert!(album_tracks(&json!({})).is_empty());
+
+        // A track with no title is not read, nor one whose title no form
+        // holds; one whose length the track does not say takes its
+        // recording's; and what a track is credited with is cut to what a
+        // form holds, never the track left out over it.
+        let many = "Someone; ".repeat(90);
+        let bounded = json!({
+            "title": "Long",
+            "artist-credit": [{ "name": "Lorien Testard", "joinphrase": "" }],
+            "media": [{ "format": "CD", "tracks": [
+                on_disc("", 1_000, None, false),
+                on_disc(&"x".repeat(FIELD_CHARS + 1), 1_000, None, false),
+                {
+                    "number": "3",
+                    "title": "By recording",
+                    "recording": { "title": "By recording", "length": 255_000, "video": false },
+                },
+                on_disc("Many artists", 1_000, Some(&[many.trim_end()]), false),
+                on_disc("Long credit", 1_000, None, false),
+            ] }],
+        });
+        let read = album_tracks(&bounded);
+        assert_eq!(
+            read,
+            [
+                AlbumTrack {
+                    title: "By recording".to_string(),
+                    artists: "Lorien Testard".to_string(),
+                    length_sec: Some(255)
+                },
+                AlbumTrack {
+                    title: "Many artists".to_string(),
+                    artists: cut(many.trim_end(), FIELD_CHARS),
+                    length_sec: Some(1)
+                },
+                AlbumTrack {
+                    title: "Long credit".to_string(),
+                    artists: "Lorien Testard".to_string(),
+                    length_sec: Some(1)
+                },
+            ]
+        );
+
+        // No more tracks are read than the protocol says a release holds, the first of them.
+        let tracks: Vec<Value> = (0..MOST_TRACKS + 5)
+            .map(|at| on_disc(&format!("Track {at}"), 1_000, None, false))
+            .collect();
+        let read = album_tracks(&json!({ "media": [{ "format": "CD", "tracks": tracks }] }));
+        assert_eq!(read.len(), MOST_TRACKS);
+        assert_eq!(
+            read.last().map(|track| track.title.as_str()),
+            Some("Track 1999")
+        );
+    }
+
+    #[test]
+    fn a_release_is_asked_for_its_tracks_and_for_what_its_album_says() {
+        let tracks = json!({
+        "title": "Collision Course",
+        "date": "2004-11-30",
+        "media": [{ "format": "CD", "tracks": [on_disc("Numb / Encore", 255_000, None, false)] }],
+    })
+    .to_string();
+        let musicbrainz = stand_in(vec![Reply::ok(group_answer()), Reply::ok(tracks)]);
+        let archive = stand_in(vec![Reply::ok(jpeg())]);
+        let release = lookup_toward(&musicbrainz, &archive)
+            .album(RELEASE, Some(GROUP))
+            .unwrap();
+        // What the album says of itself, then its tracks.
+        assert_eq!(
+            musicbrainz.asked(),
+            [
+                format!("GET /ws/2/release-group/{GROUP}?inc=artists+genres&fmt=json HTTP/1.1"),
+                format!(
+                    "GET /ws/2/release/{RELEASE}?inc=recordings+artist-credits&fmt=json HTTP/1.1"
+                ),
+            ]
+        );
+        assert_eq!(release.title, "Collision Course");
+        assert_eq!(release.year, Some(2004));
+        assert_eq!(release.tracks.len(), 1);
+        assert_eq!(release.tracks[0].length_sec, Some(255));
+        assert_eq!(release.details.album_artists, "Linkin Park");
+        assert!(release.details.cover.is_some());
+        // The same answer on the wire as a form's schema says: the album's details among the release's own fields.
+        let wire = serde_json::to_value(&release).unwrap();
+        assert_eq!(wire["albumArtists"], "Linkin Park");
+        assert_eq!(wire["tracks"][0]["title"], "Numb / Encore");
+        assert!(wire.get("details").is_none());
+    }
+
+    #[test]
+    fn a_release_is_bounded_by_what_a_form_holds_and_one_without_tracks_is_refused() {
+        let long = json!({
+            "title": "x".repeat(FIELD_CHARS + 1),
+            "date": "2004",
+            "media": [{ "format": "CD", "tracks": [on_disc("Numb / Encore", 255_000, None, false)] }],
+        })
+        .to_string();
+        // Only a video of a track, which is no track to fill a list with.
+        let silent = json!({
+            "title": "Collision Course",
+            "media": [{ "format": "DVD-Video", "tracks": [on_disc("On the DVD", 1_000, None, false)] }],
+        })
+        .to_string();
+        let musicbrainz = stand_in(vec![
+            Reply::ok(group_answer()),
+            Reply::ok(long),
+            Reply::ok(group_answer()),
+            Reply::ok(silent),
+        ]);
+        let archive = stand_in(vec![Reply::ok(jpeg()), Reply::ok(jpeg())]);
+        let lookup = lookup_toward(&musicbrainz, &archive);
+        // A title no form holds is left out rather than the release refused over it; the list keeps its own album.
+        let release = lookup.album(RELEASE, Some(GROUP)).unwrap();
+        assert_eq!(release.title, "");
+        assert_eq!(release.tracks.len(), 1);
+        let refused = lookup.album(RELEASE, Some(GROUP)).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotFound);
+        assert_eq!(
+            refused.message,
+            "MusicBrainz says nothing of that release's tracks."
+        );
+    }
+
+    #[test]
+    fn an_album_is_refused_before_musicbrainz_is_asked() {
+        let musicbrainz = nowhere();
+        let lookup = lookup_toward(&musicbrainz, &nowhere());
+        let unnamed = lookup.albums(" … ", Some(10)).unwrap_err();
+        assert_eq!(unnamed.code, ErrorCode::InvalidRequest);
+        assert_eq!(unnamed.message, "Name the album to look up.");
+        assert!(lookup.album("not an id", None).is_err());
+        assert!(musicbrainz.asked().is_empty());
+        assert_eq!(album_query(" … "), None);
+        assert_eq!(
+            album_query("Numb / Encore"),
+            Some("release:(numb AND encore)".to_string())
+        );
     }
 }

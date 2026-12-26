@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  availableEntries,
   trackMetaSchema,
+  trackName,
+  type AlbumRelease,
   type Job,
   type PlaylistInfo,
   type ProbeResult,
@@ -26,7 +29,9 @@ import {
   settledView,
   singleAlbum,
   tagsOf,
+  thumbnailsAgain,
   videoOf,
+  withAlbum,
   withMatch,
   type Form,
   type PageSource,
@@ -582,6 +587,84 @@ describe('justVideo and reviewItems', () => {
   it('downloads a review under the name of its list, so that the app keeps the tracks together', () => {
     const review = reviewOf(soulhack, []);
     expect(reviewDownload(review)).toEqual({ items: reviewItems(review), batchTitle: 'Soulhack' });
+  });
+});
+
+describe('a release chosen for the album', () => {
+  const release: AlbumRelease = {
+    title: 'Soulhack',
+    year: 2012,
+    tracks: availableEntries(soulhack).map((entry) => ({ title: trackName(entry.title), artists: 'Forss', lengthSec: null })),
+    albumArtists: 'Forss',
+    genres: ['Downtempo'],
+    cover: 'data:image/jpeg;base64,AAAA',
+    coverUrl: 'https://coverartarchive.org/release/0b7dd4b2-3a1d-4f3e-8e2b-9c5d6a7f8e9d/front',
+  };
+
+  it('fills the review from the release, with its cover, and says how many of the tracks it holds', () => {
+    const filled = withAlbum(reviewOf(soulhack, []), release);
+    expect(filled.placed).toBe(2);
+    expect(filled.review.batch).toEqual({ album: 'Soulhack', albumArtist: 'Forss', year: 2012, genre: 'Downtempo', numbered: false });
+    // The tracks the release holds take its titles; a preview and an unreadable track keep theirs.
+    const titles = filled.review.probe.entries.map((entry) => entry.track?.title);
+    expect(titles.slice(0, 2)).toEqual(release.tracks.map((track) => track.title));
+    expect(titles.slice(2)).toEqual(['Third', '']);
+    expect(filled.review.release).toEqual({ cover: { preview: release.cover, url: release.coverUrl } });
+    // Every track that can be had carries the cover, for its file, and the list still goes under its name.
+    const items = reviewDownload(filled.review);
+    expect(items.batchTitle).toBe('Soulhack');
+    expect(items.items.map((item) => item.coverUrl)).toEqual([release.coverUrl, release.coverUrl]);
+  });
+
+  it('takes the cover off again at a word, and nothing else with it', () => {
+    const filled = withAlbum(reviewOf(soulhack, []), release).review;
+    const again = thumbnailsAgain(filled);
+    expect(again.release).toEqual({ cover: null });
+    expect(reviewItems(again).some((item) => 'coverUrl' in item)).toBe(false);
+    expect(again.batch).toEqual(filled.batch);
+    expect(again.probe.entries.map((entry) => entry.track)).toEqual(filled.probe.entries.map((entry) => entry.track));
+    expect(again.known).toEqual(filled.known);
+  });
+
+  it('brings no cover when the release has none, and sends none', () => {
+    const filled = withAlbum(reviewOf(soulhack, []), { ...release, cover: null, coverUrl: null });
+    expect(filled.review.release).toEqual({ cover: null });
+    expect(reviewItems(filled.review).some((item) => 'coverUrl' in item)).toBe(false);
+    // A cover to show and nowhere to fetch the whole of it from is no cover for a file.
+    const shown = withAlbum(reviewOf(soulhack, []), { ...release, coverUrl: null }).review;
+    expect(shown.release).toEqual({ cover: null });
+    expect(reviewItems(shown).some((item) => 'coverUrl' in item)).toBe(false);
+  });
+
+  it('leaves the review as it was when the release holds none of its tracks', () => {
+    const review = reviewOf(soulhack, []);
+    review.batch.album = 'Typed anyway';
+    const other: AlbumRelease = { ...release, title: 'Another Album', tracks: [{ title: 'Nowhere Near', artists: 'Forss', lengthSec: null }] };
+    expect(withAlbum(review, other)).toEqual({ review, placed: 0 });
+    expect(review).not.toHaveProperty('release');
+    expect(review.batch.numbered).toBe(true);
+  });
+
+  it('opens the one video of the link as the review has it, once a release filled it', () => {
+    const video = { ...flickermood, playlist: soulhack };
+    // Until then the video is opened as the app described it on its own.
+    const before = justVideo(reviewOf(soulhack, [], video));
+    expect(before).toMatchObject({ track: flickermood.track });
+    expect(before).not.toHaveProperty('albumCover');
+    const filled = withAlbum(reviewOf(soulhack, [], video), release).review;
+    expect(justVideo(filled)).toMatchObject({
+      track: { title: 'Flickermood', artist: 'Forss', album: 'Soulhack', albumArtist: 'Forss', trackNumber: 1, year: 2012, genre: 'Downtempo' },
+      albumCover: { preview: release.cover, url: release.coverUrl },
+    });
+    // With the cover gone back to the thumbnails the form gets none of it; the release's tags it keeps.
+    const again = justVideo(thumbnailsAgain(filled));
+    expect(again).toMatchObject({ track: { album: 'Soulhack', year: 2012, trackNumber: 1 } });
+    expect(again).not.toHaveProperty('albumCover');
+    // A video that cannot be had took no cover in the review, and takes none to its form.
+    const preview = { ...flickermood, url: 'https://soundcloud.com/forss/third', videoId: '295', title: 'Third', track: { ...flickermood.track, title: 'Third', trackNumber: 3 } };
+    const held = justVideo(withAlbum(reviewOf(soulhack, [], preview), release).review);
+    expect(held).toMatchObject({ track: { title: 'Third', album: 'Soulhack', trackNumber: 3 } });
+    expect(held).not.toHaveProperty('albumCover');
   });
 });
 

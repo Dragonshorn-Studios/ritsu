@@ -5,7 +5,7 @@
 import type { ReleaseDetails, TrackMatch, TrackMeta } from './index';
 
 /** What is left of a title once everything two spellings of it differ in is taken out: case, spaces and punctuation. */
-function loose(title: string): string {
+export function loose(title: string): string {
   return title.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
 }
 

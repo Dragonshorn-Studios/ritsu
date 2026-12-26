@@ -22,7 +22,7 @@ use crate::paths::AppPaths;
 use crate::util::validate_http_url;
 use crate::ytdlp::CancelToken;
 
-const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | find-original <title> | lookup <title> [--artist <name>] [--duration <sec>] | lookup-release <release id> <release group id> | download <url> --library <folder>>";
+const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | find-original <title> | lookup <title> [--artist <name>] [--duration <sec>] | lookup-album <title> [--count <n>] | lookup-release <release id> <release group id> | download <url> --library <folder>>";
 
 /// Runs a command and returns a process exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -39,6 +39,10 @@ pub fn run(args: &[String]) -> i32 {
         },
         Some("lookup") => match args.get(1) {
             Some(title) => lookup(title, &args[2..]),
+            None => Err(Error::invalid_request(USAGE)),
+        },
+        Some("lookup-album") => match args.get(1) {
+            Some(title) => lookup_album(title, &args[2..]),
             None => Err(Error::invalid_request(USAGE)),
         },
         Some("lookup-release") => match (args.get(1), args.get(2)) {
@@ -133,6 +137,27 @@ fn lookup(title: &str, rest: &[String]) -> Result<String> {
         artist.as_deref(),
         duration,
     )?;
+    Ok(serde_json::to_string_pretty(&found)?)
+}
+
+/// The releases MusicBrainz holds that may be the album a list of so many
+/// tracks is, the likeliest first. Without `--count`, how many tracks a
+/// release has is no mark for or against it.
+fn lookup_album(title: &str, rest: &[String]) -> Result<String> {
+    let count = match rest
+        .iter()
+        .position(|arg| arg == "--count")
+        .and_then(|at| rest.get(at + 1))
+    {
+        Some(count) => Some(
+            count
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| Error::invalid_request("--count is a number of tracks."))?,
+        ),
+        None => None,
+    };
+    let found = musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.albums(title, count)?;
     Ok(serde_json::to_string_pretty(&found)?)
 }
 

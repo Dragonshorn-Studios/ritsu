@@ -318,5 +318,69 @@
         "finishedAt": 1790000150
       }
     ]
+  },
+  {
+    "id": 13,
+    "ok": true,
+    "data": [
+      {
+        "releaseId": "280a40fe-dd69-4b09-ad01-1290e0eeb8f8",
+        "releaseGroupId": "d9f43de3-6c67-46e2-bfb7-9c398167fe41",
+        "title": "Clair Obscur: Expedition 33 (Original Soundtrack)",
+        "artists": "Lorien Testard; Alice Duport-Percier",
+        "year": 2026,
+        "releaseType": "album",
+        "trackCount": 179
+      },
+      {
+        "releaseId": "e07a1cd6-c286-4f81-a770-5cbcdb57f370",
+        "releaseGroupId": "d9f43de3-6c67-46e2-bfb7-9c398167fe41",
+        "title": "Clair Obscur: Expedition 33: Original Soundtrack",
+        "artists": "Lorien Testard",
+        "year": 2025,
+        "releaseType": "album",
+        "trackCount": 154
+      },
+      {
+        "releaseId": "8bae82a2-bda5-47a6-9721-5f036fe5581b",
+        "releaseGroupId": "6af285c4-5492-46ec-9bbb-b41e9da7bef6",
+        "title": "Clair Obscur: Expedition 33: Original Soundtrack (Gustave Edition)",
+        "artists": "Lorien Testard",
+        "year": 2025,
+        "releaseType": "ep",
+        "trackCount": 4
+      }
+    ]
+  },
+  {
+    "id": 14,
+    "ok": true,
+    "data": {
+      "title": "Clair Obscur: Expedition 33: Original Soundtrack",
+      "year": 2025,
+      "tracks": [
+        {
+          "title": "Alicia",
+          "artists": "Lorien Testard; Alice Duport-Percier",
+          "lengthSec": 170
+        },
+        {
+          "title": "Gustave",
+          "artists": "Lorien Testard",
+          "lengthSec": 228
+        },
+        {
+          "title": "Lumière",
+          "artists": "Lorien Testard; Alice Duport-Percier",
+          "lengthSec": null
+        }
+      ],
+      "albumArtists": "Lorien Testard",
+      "genres": [
+        "Soundtrack"
+      ],
+      "cover": null,
+      "coverUrl": "https://coverartarchive.org/release/e07a1cd6-c286-4f81-a770-5cbcdb57f370/front"
+    }
   }
 ]

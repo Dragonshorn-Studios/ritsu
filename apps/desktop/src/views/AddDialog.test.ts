@@ -182,11 +182,20 @@ describe('the add dialog', () => {
     expect(openedWith(playlist)).not.toContain('The track needs an artist.');
   });
 
-  it('offers to look a video up on MusicBrainz, where a playlist has no tags of one track to fill', () => {
+  it('offers to look a video up on MusicBrainz, and a list its album, where there are no tags of one track to fill', () => {
     expect(openedWith(video)).toContain('Look up on MusicBrainz');
     // Until a match is chosen, the video's thumbnail is what is shown.
     expect(openedWith(video)).not.toContain('Video thumbnail');
+    expect(openedWith(video)).not.toContain('Look up the album on MusicBrainz');
+    // A list has no one track's tags to fill, but a whole album's: the lookup goes by the album as the review names it.
     expect(openedWith(playlist)).not.toContain('Look up on MusicBrainz');
+    expect(openedWith(album)).not.toContain('Look up on MusicBrainz');
+    expect(pressable(openedWith(album))['Look up the album on MusicBrainz…']).toBe(true);
+  });
+
+  it('offers no album lookup until the list names an album', () => {
+    // A playlist that is no album starts without one; typed, it can be looked up.
+    expect(pressable(openedWith(playlist))['Look up the album on MusicBrainz…']).toBe(false);
   });
 
   it('shows a SoundCloud track’s artwork as its picture, named for what it is', () => {
