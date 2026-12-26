@@ -6,14 +6,19 @@ import {
   albumName,
   ALBUM_UNASKED,
   applyAlbum,
-  describeRelease,
+  describeDownload,
   describePlaced,
+  describeRelease,
+  describeSkipUnmatched,
+  describeSkipUnmatchedHint,
   nameGrade,
   NONE_ON_RELEASE,
   NO_ALBUM_FOUND,
   placeTracks,
   releasePlaced,
   trackName,
+  UNMATCHED_SKIPPED,
+  unmatchedCount,
   withoutAlbumCover,
 } from './album';
 import { albumReleaseSchema, nativeRequestSchema } from './index';
@@ -387,14 +392,47 @@ describe('applyAlbum', () => {
 
   it("takes the release's cover off again, and nothing else with it", () => {
     const filled = applyAlbum([numbered(1, 'Alicia', 171), entry(`${ALBUM}Bonus Track - Gestral Private Club`, 149)], batch, release([track('Alicia', 170)])).entries;
+    expect(filled.map((at) => at.matched)).toEqual([true, undefined]);
+    expect(filled[1]).not.toHaveProperty('matched');
     const again = withoutAlbumCover(filled);
     expect(again.map((at) => at.coverUrl)).toEqual([undefined, undefined]);
     expect(again[0]).not.toHaveProperty('coverUrl');
-    // The track the release named stays named and numbered.
+    // The track the release named stays named, numbered, and marked as matched.
     expect(again[0]!.track).toEqual(filled[0]!.track);
+    expect(again[0]!.matched).toBe(true);
     expect(again[1]!.track.title).toBe(`${ALBUM}Bonus Track - Gestral Private Club`);
+    expect(again[1]).not.toHaveProperty('matched');
     // An entry without the cover is the same entry.
     expect(withoutAlbumCover(again)[1]).toBe(again[1]);
+  });
+
+  it('marks only the entries placed on the chosen release, and replaces those marks when another release is chosen', () => {
+    const entries = [numbered(1, 'Alicia', 171), numbered(2, 'Gustave', 229), entry(`${ALBUM}Bonus`, 120)];
+    const first = applyAlbum(entries, batch, release([track('Alicia', 170)]));
+    expect(first.entries.map((at) => at.matched)).toEqual([true, undefined, undefined]);
+    expect(first.entries[1]).not.toHaveProperty('matched');
+    expect(first.entries[2]).not.toHaveProperty('matched');
+    expect(entries[0]).not.toHaveProperty('matched');
+    expect(unmatchedCount(first.entries)).toBe(2);
+
+    // Choosing another release that places Gustave instead clears Alicia and marks Gustave.
+    const second = applyAlbum(first.entries, first.batch, release([track('Gustave', 228)]));
+    expect(second.entries.map((at) => at.matched)).toEqual([undefined, true, undefined]);
+    expect(second.entries[0]).not.toHaveProperty('matched');
+    expect(unmatchedCount(second.entries)).toBe(2);
+
+    // A release that holds none leaves the previous marks untouched.
+    const none = applyAlbum(second.entries, second.batch, release([track('Nowhere Near', 100)]));
+    expect(none.placed).toBe(0);
+    expect(none.entries.map((at) => at.matched)).toEqual([undefined, true, undefined]);
+  });
+
+  it('counts only available entries as unmatched, leaving unavailable entries out', () => {
+    const unsaid: PlaylistEntry = { ...entry(`${ALBUM}02 - Gustave`, 229), url: '', unavailableReason: 'SoundCloud would not say what this track is' };
+    const filled = applyAlbum([numbered(1, 'Alicia', 171), unsaid], batch, release([track('Alicia', 170), track('Gustave', 228)]));
+    expect(unmatchedCount(filled.entries)).toBe(0);
+    const partial = applyAlbum([numbered(1, 'Alicia', 171), entry(`${ALBUM}Bonus`, 120), unsaid], batch, release([track('Alicia', 170)]));
+    expect(unmatchedCount(partial.entries)).toBe(1);
   });
 });
 
@@ -416,12 +454,29 @@ describe('describeRelease', () => {
   });
 });
 
-describe('describePlaced', () => {
-  it('says how many of the tracks the release holds, and that the rest are left as they were', () => {
+describe('describePlaced, describeSkipUnmatched, describeDownload', () => {
+  it('says how many of the tracks the release holds, and what becomes of the rest', () => {
     expect(describePlaced(154, 174)).toBe('154 of 174 tracks are filled from the release; the others keep what they had.');
     expect(describePlaced(0, 174)).toBe('0 of 174 tracks are filled from the release; the others keep what they had.');
     expect(describePlaced(174, 174)).toBe('All 174 tracks are filled from the release.');
+    expect(describePlaced(174, 174, true)).toBe('All 174 tracks are filled from the release.');
     expect(describePlaced(1, 1)).toBe('Its one track is filled from the release.');
+    expect(describePlaced(1, 2)).toBe('1 of 2 tracks is filled from the release; the other keeps what it had.');
+    expect(describePlaced(1, 2, true)).toBe('1 of 2 tracks is filled from the release; the other will not be downloaded.');
+    expect(describePlaced(154, 174, true)).toBe('154 of 174 tracks are filled from the release; the others will not be downloaded.');
+    expect(describePlaced(173, 174, true)).toBe('173 of 174 tracks are filled from the release; the other will not be downloaded.');
+  });
+
+  it('labels the option to skip unmatched tracks and the download button', () => {
+    expect(describeSkipUnmatched(1)).toBe('Skip the 1 track not matched by MusicBrainz');
+    expect(describeSkipUnmatched(20)).toBe('Skip the 20 tracks not matched by MusicBrainz');
+    expect(describeSkipUnmatchedHint(1)).toBe('Leave out of the download the track the release did not hold.');
+    expect(describeSkipUnmatchedHint(20)).toBe('Leave out of the download the tracks the release did not hold.');
+    expect(UNMATCHED_SKIPPED).toBe('Not matched by MusicBrainz — will not be downloaded.');
+    expect(describeDownload(174, 174)).toBe('Download all 174');
+    expect(describeDownload(0, 0)).toBe('Download all 0');
+    expect(describeDownload(154, 174)).toBe('Download 154');
+    expect(describeDownload(1, 2)).toBe('Download 1');
   });
 });
 

@@ -87,13 +87,21 @@ describe('fixtures decode on the TypeScript side', () => {
     expect(enqueueItemSchema.parse(item)).not.toHaveProperty('coverUrl');
   });
 
-  it('an entry of a list may say where the album cover is, once an album was looked up', () => {
+  it('an entry of a list may say where the album cover is and whether MusicBrainz placed it, once an album was looked up', () => {
     const entry = { url: 'https://youtu.be/x', title: 'T', channel: null, durationSec: null };
     const coverUrl = 'https://coverartarchive.org/release/75886e2f-929f-4490-b1b1-bcf6ceec5714/front';
-    expect(playlistEntrySchema.parse({ ...entry, coverUrl }).coverUrl).toBe(coverUrl);
+    expect(playlistEntrySchema.parse({ ...entry, coverUrl, matched: true })).toMatchObject({ coverUrl, matched: true });
     // Left out by a review that looked nothing up, and by an app from before it.
-    expect(playlistEntrySchema.parse(entry)).not.toHaveProperty('coverUrl');
+    const plain = playlistEntrySchema.parse(entry);
+    expect(plain).not.toHaveProperty('coverUrl');
+    expect(plain).not.toHaveProperty('matched');
     expect(playlistEntrySchema.safeParse({ ...entry, coverUrl: '' }).success).toBe(false);
+    expect(playlistEntrySchema.safeParse({ ...entry, matched: false }).success).toBe(false);
+    expect(playlistEntrySchema.safeParse({ ...entry, matched: 'yes' }).success).toBe(false);
+    // An entry that cannot be had cannot be marked as matched by an album lookup.
+    expect(
+      playlistEntrySchema.safeParse({ ...entry, url: '', unavailableReason: 'Go+ preview', matched: true }).success,
+    ).toBe(false);
   });
 
   it('a download may name the batch its tracks are one of, and the jobs it comes back as say which they are of', () => {

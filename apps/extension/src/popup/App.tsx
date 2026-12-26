@@ -32,10 +32,14 @@ import {
   availableEntries,
   SET_BESIDE,
   countOf,
+  describeDownload,
   describeJob,
   entryTrack,
+  isUnmatchedSkipped,
+  offeredEntries,
   trackLabel,
   trackWord,
+  UNMATCHED_SKIPPED,
   hasArtists,
   incompleteTrack,
   isActive,
@@ -52,6 +56,7 @@ import {
   type EnqueueItem,
   type Job,
   type OriginalArtistCandidate,
+  type PlacedCount,
   type PlaylistEntry,
   type PlaylistInfo,
   type ReleaseDetails,
@@ -80,6 +85,7 @@ import {
   thumbnailsAgain,
   withAlbum,
   withMatch,
+  withMatchedOnly,
   type Download,
   type Form,
   type PageSource,
@@ -704,86 +710,96 @@ export function App() {
           />
         )}
 
-        {state.kind === 'playlist' && (
-          <>
-            <PlaylistReview
-              state={state}
-              album={{
-                album: (title, trackCount) => connection.current!.lookupAlbum(title, trackCount),
-                release: (match) => connection.current!.lookupAlbumRelease(match.releaseId, match.releaseGroupId),
-              }}
-              onAlbum={(release) => {
-                const current = shown.current;
-                if (current.kind !== 'playlist') {
-                  return { on: 0, of: 0 };
+        {state.kind === 'playlist' && (() => {
+          const matchedOnly = state.release?.matchedOnly === true;
+          const offered = offeredEntries(state.probe.entries, { matchedOnly });
+          const available = availableEntries(state.probe).length;
+          const incomplete = incompleteTrack(state.probe.entries, { matchedOnly });
+          return (
+            <>
+              <PlaylistReview
+                state={state}
+                skipUnmatched={matchedOnly}
+                album={{
+                  album: (title, trackCount) => connection.current!.lookupAlbum(title, trackCount),
+                  release: (match) => connection.current!.lookupAlbumRelease(match.releaseId, match.releaseGroupId),
+                }}
+                onAlbum={(release) => {
+                  const current = shown.current;
+                  if (current.kind !== 'playlist') {
+                    return { on: 0, of: 0 };
+                  }
+                  const filled = withAlbum(current, release);
+                  setState(filled.review);
+                  return filled.review.release?.placed ?? { on: 0, of: 0 };
+                }}
+                onSkipUnmatched={(skip) =>
+                  setState((current) => (current.kind === 'playlist' ? withMatchedOnly(current, skip) : current))
                 }
-                const filled = withAlbum(current, release);
-                setState(filled.review);
-                return { on: filled.placed, of: availableEntries(filled.review.probe).length };
-              }}
-              onThumbnails={() =>
-                setState((current) => (current.kind === 'playlist' ? thumbnailsAgain(current) : current))
-              }
-              onTrack={(index, patch) =>
-                setState((current) =>
-                  current.kind === 'playlist'
-                    ? {
-                        ...current,
-                        probe: {
-                          ...current.probe,
-                          entries: current.probe.entries.map((entry, at): PlaylistEntry =>
-                            at === index ? { ...entry, track: { ...entryTrack(entry), ...patch } } : entry,
-                          ),
-                        },
-                      }
-                    : current,
-                )
-              }
-              onBatch={(patch) =>
-                setState((current) =>
-                  current.kind === 'playlist' ? { ...current, batch: { ...current.batch, ...patch } } : current,
-                )
-              }
-            />
-            <div className={styles.actions}>
-              <Button
-                appearance="subtle"
-                size="small"
-                icon={<ArrowClockwise20Regular />}
-                title="Ask the app again what this holds"
-                aria-label="Look it up again"
-                onClick={() => void open(state.probe.url, { again: true })}
+                onThumbnails={() =>
+                  setState((current) => (current.kind === 'playlist' ? thumbnailsAgain(current) : current))
+                }
+                onTrack={(index, patch) =>
+                  setState((current) =>
+                    current.kind === 'playlist'
+                      ? {
+                          ...current,
+                          probe: {
+                            ...current.probe,
+                            entries: current.probe.entries.map((entry, at): PlaylistEntry =>
+                              at === index ? { ...entry, track: { ...entryTrack(entry), ...patch } } : entry,
+                            ),
+                          },
+                        }
+                      : current,
+                  )
+                }
+                onBatch={(patch) =>
+                  setState((current) =>
+                    current.kind === 'playlist' ? { ...current, batch: { ...current.batch, ...patch } } : current,
+                  )
+                }
               />
-              <Button appearance="secondary" size="small" onClick={() => leave({ kind: 'paste' })}>
-                Back
-              </Button>
-              {state.video && (
+              <div className={styles.actions}>
                 <Button
-                  appearance="secondary"
+                  appearance="subtle"
                   size="small"
-                  onClick={() => {
-                    const form = justVideo(state);
-                    if (form) {
-                      leave(form);
-                    }
-                  }}
-                >
-                  Just this video
+                  icon={<ArrowClockwise20Regular />}
+                  title="Ask the app again what this holds"
+                  aria-label="Look it up again"
+                  onClick={() => void open(state.probe.url, { again: true })}
+                />
+                <Button appearance="secondary" size="small" onClick={() => leave({ kind: 'paste' })}>
+                  Back
                 </Button>
-              )}
-              <Button
-                appearance="primary"
-                className={styles.grow}
-                icon={<ArrowDownload20Regular />}
-                // Nothing can be asked for while a track that can be had lacks a title or an artist, nor when none can be.
-                disabled={availableEntries(state.probe).length === 0 || incompleteTrack(state.probe.entries) !== null}
-                onClick={() => void download(reviewDownload(state))}
-              >
-                Download all {availableEntries(state.probe).length}
-              </Button>
-            </div>
-          </>
-        )}
+                {state.video && (
+                  <Button
+                    appearance="secondary"
+                    size="small"
+                    onClick={() => {
+                      const form = justVideo(state);
+                      if (form) {
+                        leave(form);
+                      }
+                    }}
+                  >
+                    Just this video
+                  </Button>
+                )}
+                <Button
+                  appearance="primary"
+                  className={styles.grow}
+                  icon={<ArrowDownload20Regular />}
+                  // Nothing can be asked for while a track to download lacks a title or an artist, nor when none can be.
+                  disabled={offered.length === 0 || incomplete !== null}
+                  onClick={() => void download(reviewDownload(state))}
+                >
+                  {describeDownload(offered.length, available)}
+                </Button>
+              </div>
+            </>
+          );
+        })()}
 
         {state.kind === 'working' && <Working jobs={state.jobs} onCancel={(job) => void cancel(job)} />}
 
@@ -999,29 +1015,36 @@ function FormView({
 
 
 /** The tracks of a playlist to check before they are downloaded, with a lookup of the whole album. */
-function PlaylistReview({
+export function PlaylistReview({
   state,
+  skipUnmatched,
   album,
   onAlbum,
+  onSkipUnmatched,
   onThumbnails,
   onTrack,
   onBatch,
 }: {
   state: Playlist;
+  /** Whether tracks the release did not hold are left out of the download. */
+  skipUnmatched: boolean;
   /** Asks the app what MusicBrainz holds for the album, and for the release chosen. */
   album: AlbumLookupSource;
   /** A release was chosen: the review is filled from it, and says how many of its tracks it holds. */
-  onAlbum: (release: AlbumRelease) => { on: number; of: number };
+  onAlbum: (release: AlbumRelease) => PlacedCount;
+  /** Called when the user turns skipping of unmatched tracks on or off. */
+  onSkipUnmatched: (skip: boolean) => void;
   /** The release's cover comes off every track, so that each file gets its video's thumbnail again. */
   onThumbnails: () => void;
   onTrack: (index: number, patch: Partial<TrackMeta>) => void;
   onBatch: (patch: Partial<BatchTags>) => void;
 }) {
   const styles = useStyles();
+  const offered = offeredEntries(state.probe.entries, { matchedOnly: skipUnmatched });
   const downloads = downloadsOf(state.probe.entries, state.known);
-  const saved = state.probe.entries.filter((entry) => downloads.get(entry.url)?.status === 'done').length;
-  const final = withBatch(state.probe.entries, state.batch);
-  const incomplete = incompleteTrack(state.probe.entries);
+  const saved = offered.filter((entry) => downloads.get(entry.url)?.status === 'done').length;
+  const final = withBatch(state.probe.entries, state.batch, { matchedOnly: skipUnmatched });
+  const incomplete = incompleteTrack(state.probe.entries, { matchedOnly: skipUnmatched });
 
   const number = (field: 'year') => (
     _event: ChangeEvent<HTMLInputElement>,
@@ -1057,10 +1080,10 @@ function PlaylistReview({
       </div>
       {saved > 0 && (
         <Caption1 className={styles.muted}>
-          {/* "All" is all that can be had: a track that cannot be is nobody's download. */}
+          {/* "All" is all that will be downloaded: tracks left out are nobody's download. */}
           {saved === 1
             ? 'One of them is already'
-            : saved === availableEntries(state.probe).length
+            : saved === offered.length
               ? 'All of them are already'
               : `${saved} of them are already`}{' '}
           in your library.
@@ -1096,8 +1119,11 @@ function PlaylistReview({
       <AlbumLookup
         album={state.batch.album}
         entries={state.probe.entries}
+        placed={state.release?.placed ?? null}
         source={album}
         onAlbum={onAlbum}
+        skipUnmatched={skipUnmatched}
+        onSkipUnmatched={onSkipUnmatched}
       />
       <div className={styles.entries}>
         {state.probe.entries.map((entry, index) => {
@@ -1120,15 +1146,22 @@ function PlaylistReview({
               </div>
             );
           }
+          const skipped = isUnmatchedSkipped(entry, { matchedOnly: skipUnmatched });
           return (
             <div key={`${entry.url}-${index}`} className={styles.entry}>
-              <span
-                className={mergeClasses(download ? undefined : styles.muted, styles.entryIndex)}
-                title={download ? describeJob(download) : undefined}
-              >
-                {/* Numbered among the tracks that can be had, wherever in the list this one stands. */}
-                {download ? <StatusIcon job={download} /> : (track.trackNumber ?? '')}
-              </span>
+              {skipped ? (
+                <span className={mergeClasses(styles.muted, styles.entryIndex)} title={UNMATCHED_SKIPPED}>
+                  <Info16Regular />
+                </span>
+              ) : (
+                <span
+                  className={mergeClasses(download ? undefined : styles.muted, styles.entryIndex)}
+                  title={download ? describeJob(download) : undefined}
+                >
+                  {/* Numbered among the tracks that will be downloaded, wherever in the list this one stands. */}
+                  {download ? <StatusIcon job={download} /> : (track.trackNumber ?? '')}
+                </span>
+              )}
               <div className={styles.grow}>
                 <Input
                   size="small"
@@ -1136,7 +1169,7 @@ function PlaylistReview({
                   value={track.title}
                   contentAfter={entry.cover ? <CoverChip cover={entry.cover} compact /> : undefined}
                   // The app is already carrying this track, so an edit here would be lost; one that failed or was cancelled can be corrected before it is queued again.
-                  disabled={download !== undefined && isActive(download.status)}
+                  disabled={skipped || (download !== undefined && isActive(download.status))}
                   onChange={(_, data) => onTrack(index, { title: data.value })}
                 />
                 <Input
@@ -1144,9 +1177,10 @@ function PlaylistReview({
                   aria-label={`Artist of track ${index + 1}`}
                   value={track.artist}
                   // The app is already carrying this track, so an edit here would be lost; one that failed or was cancelled can be corrected before it is queued again.
-                  disabled={download !== undefined && isActive(download.status)}
+                  disabled={skipped || (download !== undefined && isActive(download.status))}
                   onChange={(_, data) => onTrack(index, { artist: data.value })}
                 />
+                {skipped && <Caption1 className={styles.muted}>{UNMATCHED_SKIPPED}</Caption1>}
               </div>
             </div>
           );

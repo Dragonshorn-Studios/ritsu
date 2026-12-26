@@ -187,9 +187,18 @@ export const playlistEntrySchema = z
      * absent from an app that predates it.
      */
     coverUrl: z.string().min(1).max(2000).optional(),
+    /**
+     * Whether an album lookup on MusicBrainz placed this entry on the release
+     * chosen: what a review sets once an album was looked up. Absent otherwise,
+     * and read as absent from an app that predates it.
+     */
+    matched: z.literal(true).optional(),
   })
   .refine((entry) => entry.url.trim() !== '' || Boolean(entry.unavailableReason), {
     message: 'An entry with no address says why it cannot be had.',
+  })
+  .refine((entry) => entry.matched !== true || !entry.unavailableReason, {
+    message: 'An entry that cannot be had cannot be matched by an album lookup.',
   });
 export type PlaylistEntry = z.infer<typeof playlistEntrySchema>;
 

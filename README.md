@@ -138,8 +138,10 @@ song from another; as a list keeps its album's order, each track is given to
 one video at most, and the most tracks that can be are placed. What the
 release does not hold, a bonus video or a remix, keeps its title and its
 number, and its artist too unless that is still the channel's name standing
-in for one, which becomes the artist the release is by. A release that holds
-none of the tracks changes nothing, and says so. The review says how many
+in for one, which becomes the artist the release is by; the **Skip the *n* tracks
+not matched by MusicBrainz** option leaves those tracks out of the download,
+showing them muted in the list and updating the download count to match. A
+release that holds none of the tracks changes nothing, and says so. The review says how many
 were filled, and the release's cover takes the place of every video's
 thumbnail, with **Video thumbnails** to go back. The soundtrack of *Clair
 Obscur: Expedition 33* is 174 videos on YouTube; MusicBrainz's release has

@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { ProbeResult, TrackMeta } from '@ritsu/protocol';
 import { describe, expect, it, vi } from 'vitest';
 
-import { AddDialog } from './AddDialog';
+import { AddDialog, PlaylistReview } from './AddDialog';
 
 // The forms inside read the settings from the app's shared state, which
 // starts up with the window and cannot be rendered on its own.
@@ -289,5 +289,76 @@ describe('the add dialog', () => {
     // Eight fields to type in, and the one that names the original artist,
     // which waits for the track to be called a cover as Find… does.
     expect(heldInputs(idle)).toEqual([false, false, false, false, false, false, false, false, true]);
+  });
+
+  it('skips unmatched tracks in a playlist review once a release was applied, keeps the toggle across remounts, and leaves skipped rows read-only and unnumbered', () => {
+    const matchedTrack = {
+      url: 'https://www.youtube.com/watch?v=video000000',
+      title: 'Rick Astley - Never Gonna Give You Up (Official Video)',
+      channel: 'Rick Astley',
+      durationSec: 213,
+      matched: true as const,
+      track: { ...meta, title: 'Never Gonna Give You Up', artist: 'Rick Astley', trackNumber: 1 },
+    };
+    const unmatchedTrack = {
+      url: 'https://www.youtube.com/watch?v=video100000',
+      title: 'Bonus Interview',
+      channel: 'Rick Astley',
+      durationSec: 300,
+      // Own trackNumber 7 and blank title/artist: must not show number, drag handle, or block downloading when skipped.
+      track: { ...meta, title: '', artist: '', trackNumber: 7 },
+    };
+    const list = playlist.kind === 'playlist' ? playlist : null;
+    const batch = { album: 'Whenever You Need Somebody', albumArtist: 'Rick Astley', year: 1987, genre: 'Pop', numbered: false };
+
+    const renderReview = (
+      release: { cover: null; matchedOnly: boolean; placed: { on: number; of: number } } | null,
+      tracks = [matchedTrack, unmatchedTrack],
+      reviewBatch = batch,
+    ) =>
+      renderToStaticMarkup(
+        createElement(PlaylistReview, {
+          playlist: list!,
+          tracks,
+          batch: reviewBatch,
+          setTracks: () => undefined,
+          setBatch: () => undefined,
+          busy: false,
+          setBusy: () => undefined,
+          onClose: () => undefined,
+          onJustThisVideo: null,
+          activeUrls: new Set<string>(),
+          library: null,
+          release,
+          setRelease: () => undefined,
+        }),
+      );
+
+    // Before any release is chosen, no caption or skip checkbox is shown.
+    const before = renderReview(null);
+    expect(before).not.toContain('Skip the');
+    expect(before).not.toContain('filled from the release');
+
+    // After "Just this video" and back (fresh mount with release intact), the caption and checked skip toggle stay visible.
+    const skipping = renderReview({ cover: null, matchedOnly: true, placed: { on: 1, of: 2 } });
+    expect(skipping).toContain('1 of 2 tracks is filled from the release; the other will not be downloaded.');
+    expect(skipping).toContain('Skip the 1 track not matched by MusicBrainz');
+    expect(skipping).toMatch(/<input[^>]*type="checkbox"[^>]*checked=""/);
+    // Skipped row: no drag handle on it (only 1 drag handle total), both inputs disabled, own number 7 hidden, no validation error, Download 1 enabled.
+    expect(skipping.match(/aria-label="Drag to put the tracks in order"/g)).toHaveLength(1);
+    expect(heldInputs(skipping).slice(-2)).toEqual([true, true]);
+    expect(skipping).not.toContain('>7</span>');
+    expect(skipping).toContain('Not matched by MusicBrainz — will not be downloaded.');
+    expect(skipping).not.toContain('The track needs an artist.');
+    expect(pressable(skipping)['Download 1']).toBe(true);
+
+    // Skipping off: both drag handles present, blank bonus artist blocks downloading, caption says the other keeps what it had.
+    const keeping = renderReview({ cover: null, matchedOnly: false, placed: { on: 1, of: 2 } });
+    expect(keeping).toContain('1 of 2 tracks is filled from the release; the other keeps what it had.');
+    expect(keeping.match(/aria-label="Drag to put the tracks in order"/g)).toHaveLength(2);
+    expect(keeping).toContain('The track needs an artist.');
+    expect(keeping).toContain('Download all 2');
+    expect(keeping).not.toContain('Not matched by MusicBrainz — will not be downloaded.');
+    expect(pressable(keeping)['Download all 2']).toBe(false);
   });
 });

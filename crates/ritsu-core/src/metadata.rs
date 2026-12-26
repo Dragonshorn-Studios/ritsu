@@ -683,6 +683,7 @@ fn set_entry(entry: &Value, unsaid: &Unsaid) -> PlaylistEntry {
         thumbnail: artwork_of(entry),
         unavailable_reason: only_previews(entry).then(|| PREVIEW_TRACK.to_string()),
         cover_url: None,
+        matched: None,
     };
     // So that the tags can be checked before anything is downloaded.
     listed.cover = cover_hint(&listed.title, &listed.track.title);
@@ -700,6 +701,7 @@ fn unreadable(unsaid: &Unsaid) -> PlaylistEntry {
         thumbnail: None,
         unavailable_reason: Some(unsaid.of_track().to_string()),
         cover_url: None,
+        matched: None,
     }
 }
 
@@ -734,6 +736,7 @@ pub fn playlist_from_info(info: &Value, url: &str, max_entries: usize) -> Playli
                         thumbnail: None,
                         unavailable_reason: None,
                         cover_url: None,
+                        matched: None,
                     };
                     // So that the tags can be checked before anything is downloaded.
                     listed.track = provisional(&listed);
@@ -2135,6 +2138,7 @@ mod tests {
             thumbnail: None,
             unavailable_reason: None,
             cover_url: None,
+            matched: None,
         }
     }
 

@@ -91,18 +91,43 @@ export interface ReviewEntry extends PlaylistEntry {
   track: TrackMeta;
 }
 
+/** Options for which entries of a review are included in a download. */
+export interface OfferOptions {
+  /** Leave out entries that a MusicBrainz album lookup did not place on the release. */
+  matchedOnly?: boolean;
+}
+
+/** Whether an entry will be downloaded, leaving out unmatched ones when `matchedOnly`. */
+function isOffered(entry: PlaylistEntry, matchedOnly: boolean): boolean {
+  return isAvailable(entry) && (!matchedOnly || entry.matched === true);
+}
+
+/**
+ * Whether an entry is left out of the download because a MusicBrainz album
+ * lookup did not place it on the release and the review skips unmatched
+ * tracks. An entry that already cannot be had keeps its own reason.
+ */
+export function isUnmatchedSkipped(entry: PlaylistEntry, options: OfferOptions = {}): boolean {
+  return options.matchedOnly === true && isAvailable(entry) && !isOffered(entry, true);
+}
+
 /**
  * The tracks as they are downloaded: their own title and artist, and what
  * the batch shares over what each says of that itself. A track is numbered
- * among the ones that can be had, wherever in the list it stands, when the
- * batch numbers them in order; otherwise it keeps the number it says of its
- * own place, as the tracks of an album looked up on MusicBrainz do.
+ * among the ones that will be downloaded, wherever in the list it stands,
+ * when the batch numbers them in order; otherwise it keeps the number it says
+ * of its own place, as the tracks of an album looked up on MusicBrainz do.
  */
-export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): ReviewEntry[] {
+export function withBatch(
+  entries: readonly PlaylistEntry[],
+  batch: BatchTags,
+  options: OfferOptions = {},
+): ReviewEntry[] {
+  const matchedOnly = options.matchedOnly === true;
   let number = 0;
   return entries.map((entry): ReviewEntry => {
     const own = entryTrack(entry);
-    const canBeHad = isAvailable(entry);
+    const offered = isOffered(entry, matchedOnly);
     return {
       ...entry,
       track: {
@@ -111,7 +136,7 @@ export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): 
         albumArtist: batch.albumArtist.trim() || own.albumArtist,
         year: batch.year ?? own.year,
         genre: batch.genre.trim() || own.genre,
-        trackNumber: batch.numbered ? (canBeHad ? ++number : null) : own.trackNumber,
+        trackNumber: batch.numbered ? (offered ? ++number : null) : own.trackNumber,
       },
     };
   });
@@ -119,17 +144,18 @@ export function withBatch(entries: readonly PlaylistEntry[], batch: BatchTags): 
 
 /**
  * The tracks a review asks the app to queue, once their tags were checked:
- * those that can be had. What a review counts, says of the library and
- * sends is the same list, made here.
+ * those that can be had, leaving out any unmatched ones when asked. What a
+ * review counts, says of the library and sends is the same list, made here.
  */
-export function offeredEntries<T extends PlaylistEntry>(entries: readonly T[]): T[] {
-  return entries.filter(isAvailable);
+export function offeredEntries<T extends PlaylistEntry>(entries: readonly T[], options: OfferOptions = {}): T[] {
+  const matchedOnly = options.matchedOnly === true;
+  return entries.filter((entry) => isOffered(entry, matchedOnly));
 }
 
-/** The first track that can be had whose title or artist is missing, if any: a track needs both. */
-export function incompleteTrack(entries: readonly PlaylistEntry[]): PlaylistEntry | null {
+/** The first track to download whose title or artist is missing, if any: a track needs both. */
+export function incompleteTrack(entries: readonly PlaylistEntry[], options: OfferOptions = {}): PlaylistEntry | null {
   return (
-    offeredEntries(entries).find(
+    offeredEntries(entries, options).find(
       (entry) => !entryTrack(entry).title.trim() || !hasArtists(entryTrack(entry).artist),
     ) ?? null
   );

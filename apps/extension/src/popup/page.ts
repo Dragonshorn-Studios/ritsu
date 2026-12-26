@@ -22,6 +22,7 @@ import {
   type CoverMark,
   type EnqueueItem,
   type Job,
+  type PlacedCount,
   type PlaylistEntry,
   type PlaylistInfo,
   type ProbeResult,
@@ -74,10 +75,11 @@ export type Playlist = {
   /**
    * The release that filled the review from MusicBrainz, once one has: its
    * cover as the review shows it, null when it has none and once the
-   * thumbnails are gone back to. While it is there, the one video of the
-   * link is opened as the review has it.
+   * thumbnails are gone back to, whether unmatched tracks are left out of the
+   * download, and how many of the list's tracks it placed. While it is there,
+   * the one video of the link is opened as the review has it.
    */
-  release?: { cover: AlbumCover | null };
+  release?: { cover: AlbumCover | null; matchedOnly: boolean; placed: PlacedCount };
 };
 export type Working = { kind: 'working'; jobs: Job[] };
 
@@ -234,24 +236,30 @@ export function withAlbum(review: Playlist, release: AlbumRelease): { review: Pl
   if (applied.placed === 0) {
     return { review, placed: 0 };
   }
+  const of = offeredEntries(applied.entries).length;
   return {
     review: {
       ...review,
       probe: { ...review.probe, entries: applied.entries },
       batch: applied.batch,
-      release: { cover: applied.cover },
+      release: { cover: applied.cover, matchedOnly: review.release?.matchedOnly ?? false, placed: { on: applied.placed, of } },
     },
     placed: applied.placed,
   };
 }
 
-/** A review with the cover of the album looked up taken off again: each file gets its video's thumbnail, and nothing else changes. The release's tags stay. */
+/** A review with the cover of the album looked up taken off again: each file gets its video's thumbnail, and nothing else changes. The release's tags, placement counts and whether unmatched tracks are skipped stay. */
 export function thumbnailsAgain(review: Playlist): Playlist {
   return {
     ...review,
-    release: review.release ? { cover: null } : review.release,
+    release: review.release ? { ...review.release, cover: null } : review.release,
     probe: { ...review.probe, entries: withoutAlbumCover(review.probe.entries) },
   };
+}
+
+/** A review with skipping of unmatched tracks turned on or off. Does nothing before a release has filled the review. */
+export function withMatchedOnly(review: Playlist, matchedOnly: boolean): Playlist {
+  return review.release ? { ...review, release: { ...review.release, matchedOnly } } : review;
 }
 
 /** What the popup may ask. */
@@ -354,7 +362,9 @@ export function justVideo(review: Playlist): Form | null {
     return null;
   }
   const row = review.release
-    ? withBatch(review.probe.entries, review.batch)[review.probe.entries.findIndex((entry) => entry.url === video.url)]
+    ? withBatch(review.probe.entries, review.batch)[
+        review.probe.entries.findIndex((entry) => entry.url === video.url)
+      ]
     : undefined;
   return {
     kind: 'form',
@@ -369,17 +379,18 @@ export function justVideo(review: Playlist): Form | null {
   };
 }
 
-/** What a playlist is downloaded with once its tags were checked. A track that cannot be had is left out. */
+/** What a playlist is downloaded with once its tags were checked. A track that cannot be had, or is skipped as unmatched, is left out. */
 export function reviewItems(review: Playlist): EnqueueItem[] {
-  return offeredEntries(withBatch(review.probe.entries, review.batch)).map((entry) => ({
+  const matchedOnly = review.release?.matchedOnly === true;
+  return offeredEntries(withBatch(review.probe.entries, review.batch, { matchedOnly }), { matchedOnly }).map((entry) => ({
     url: entry.url,
     track: entry.track,
     title: entry.title,
     durationSec: entry.durationSec,
-      // Where the listing knew the track's artwork, so that its file gets it.
-      ...(entry.thumbnail ? { thumbnail: entry.thumbnail } : {}),
-      // The cover of the album a lookup found, in place of the video's thumbnail.
-      ...(entry.coverUrl ? { coverUrl: entry.coverUrl } : {}),
+    // Where the listing knew the track's artwork, so that its file gets it.
+    ...(entry.thumbnail ? { thumbnail: entry.thumbnail } : {}),
+    // The cover of the album a lookup found, in place of the video's thumbnail.
+    ...(entry.coverUrl ? { coverUrl: entry.coverUrl } : {}),
   }));
 }
 
@@ -390,9 +401,9 @@ export function reviewItems(review: Playlist): EnqueueItem[] {
 export type Download = { items: EnqueueItem[]; batchTitle?: string };
 
 /**
- * What a review of a list downloads: its tracks that can be had, sent under
- * the list's own name, so that the app queues them as one batch and its
- * window lists them together.
+ * What a review of a list downloads: its tracks that can be had, less any
+ * skipped as unmatched, sent under the list's own name, so that the app queues
+ * them as one batch and its window lists them together.
  */
 export function reviewDownload(review: Playlist): Download {
   return { items: reviewItems(review), batchTitle: review.probe.title };

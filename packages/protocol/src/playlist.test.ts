@@ -2,7 +2,16 @@ import { describe, expect, it } from 'vitest';
 
 import type { PlaylistEntry, PlaylistInfo } from './index';
 
-import { batchFor, countOf, entryTrack, incompleteTrack, suggestedAlbumArtist, withBatch } from './playlist';
+import {
+  batchFor,
+  countOf,
+  entryTrack,
+  incompleteTrack,
+  isUnmatchedSkipped,
+  offeredEntries,
+  suggestedAlbumArtist,
+  withBatch,
+} from './playlist';
 
 const entry = (title: string, channel: string | null, artist = 'Someone'): PlaylistEntry => ({
   url: `https://www.youtube.com/watch?v=${title}`,
@@ -143,6 +152,50 @@ describe('incompleteTrack', () => {
     // It says nothing of itself, and is left out of the download.
     const withheld = { ...entry('Second', 'B', ''), unavailableReason: 'SoundCloud would not say what this track is' };
     expect(incompleteTrack([entry('First', 'A'), withheld])).toBeNull();
+  });
+
+  it('asks nothing of an unmatched track while unmatched tracks are skipped, and still checks the matched ones', () => {
+    const matched = { ...entry('First', 'A'), matched: true };
+    const nameless = entry('Bonus', 'B', '');
+    const matchedNameless = { ...entry('Third', 'C', ''), matched: true };
+    // Unskipped: the blank bonus track blocks downloading.
+    expect(incompleteTrack([matched, nameless])).toBe(nameless);
+    // Skipped: only matched tracks are checked.
+    expect(incompleteTrack([matched, nameless], { matchedOnly: true })).toBeNull();
+    expect(incompleteTrack([matched, nameless, matchedNameless], { matchedOnly: true })).toBe(matchedNameless);
+  });
+});
+
+describe('skipping unmatched tracks', () => {
+  const matched = { ...entry('First', 'A'), matched: true as const };
+  const unmatched = entry('Bonus', 'B');
+  const unmatchedFalse = { ...entry('Bonus False', 'B'), matched: false as unknown as true };
+  const withheld = { ...entry('Preview', 'C'), unavailableReason: 'SoundCloud offers only a 30-second preview of this track' };
+
+  it('identifies only available entries left unmatched when skipping is on', () => {
+    expect(isUnmatchedSkipped(unmatched)).toBe(false);
+    expect(isUnmatchedSkipped(unmatched, { matchedOnly: false })).toBe(false);
+    expect(isUnmatchedSkipped(matched, { matchedOnly: true })).toBe(false);
+    expect(isUnmatchedSkipped(unmatched, { matchedOnly: true })).toBe(true);
+    expect(isUnmatchedSkipped(unmatchedFalse, { matchedOnly: true })).toBe(true);
+    // An entry that already cannot be had keeps its own reason instead.
+    expect(isUnmatchedSkipped(withheld, { matchedOnly: true })).toBe(false);
+  });
+
+  it('offers only matched available tracks when skipping is on, and all available tracks otherwise', () => {
+    const list = [matched, unmatched, unmatchedFalse, withheld];
+    expect(offeredEntries(list)).toEqual([matched, unmatched, unmatchedFalse]);
+    expect(offeredEntries(list, { matchedOnly: false })).toEqual([matched, unmatched, unmatchedFalse]);
+    expect(offeredEntries(list, { matchedOnly: true })).toEqual([matched]);
+  });
+
+  it('numbers only the tracks that will be downloaded when skipping unmatched tracks', () => {
+    const numbered = { album: 'Album', albumArtist: 'Artist', year: 2025, genre: '', numbered: true };
+    const ownNumbered = { ...entry('Own Number', 'A'), track: { ...entry('Own Number', 'A').track!, trackNumber: 7 } };
+    const list = [unmatched, matched, withheld, ownNumbered, { ...entry('Second', 'A'), matched: true }];
+    expect(withBatch(list, numbered, { matchedOnly: true }).map((item) => item.track.trackNumber)).toEqual([null, 1, null, null, 2]);
+    // With skipping off, every available entry is numbered in order.
+    expect(withBatch(list, numbered, { matchedOnly: false }).map((item) => item.track.trackNumber)).toEqual([1, 2, null, 3, 4]);
   });
 });
 

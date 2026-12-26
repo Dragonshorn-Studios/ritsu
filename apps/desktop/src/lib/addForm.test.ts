@@ -1,7 +1,26 @@
-import { enqueueItemSchema, trackMetaSchema, type ReleaseDetails, type TrackMatch, type TrackMeta } from '@ritsu/protocol';
+import {
+  enqueueItemSchema,
+  offeredEntries,
+  trackMetaSchema,
+  type AlbumRelease,
+  type BatchTags,
+  type PlaylistEntry,
+  type ReleaseDetails,
+  type TrackMatch,
+  type TrackMeta,
+} from '@ritsu/protocol';
 import { describe, expect, it } from 'vitest';
 
-import { albumCoverOf, videoItem, withMatch, type TrackProbe } from './addForm';
+import {
+  albumCoverOf,
+  applyReviewAlbum,
+  justThisVideoForm,
+  reviewMatchedOnly,
+  reviewThumbnailsAgain,
+  videoItem,
+  withMatch,
+  type TrackProbe,
+} from './addForm';
 
 const video: TrackProbe = {
   kind: 'track',
@@ -112,5 +131,130 @@ describe('the form for one video', () => {
     // A video whose titles spoke of a cover stays unticked once unticked.
     const hinted = { ...video, cover: { originalArtist: 'Someone' } } as TrackProbe;
     expect(videoItem(hinted, meta, notACover, null).cover).toEqual(notACover);
+  });
+});
+
+describe('a playlist review after an album lookup', () => {
+  const batch: BatchTags = { album: 'Album', albumArtist: 'Lorien Testard', year: null, genre: '', numbered: true };
+  const entry = (url: string, title: string): PlaylistEntry => ({
+    url,
+    title,
+    channel: 'Sandfall Interactive',
+    durationSec: 170,
+    track: { title, artist: 'Sandfall Interactive', album: '', albumArtist: '', trackNumber: null, year: null, genre: '' },
+  });
+  const first = entry('https://www.youtube.com/watch?v=vid10000001', '01 - Alicia');
+  const bonus = entry('https://www.youtube.com/watch?v=vid20000002', 'Bonus - Gestral Private Club');
+  const withheld: PlaylistEntry = {
+    url: '',
+    title: 'Preview',
+    channel: null,
+    durationSec: 30,
+    track: null,
+    unavailableReason: 'SoundCloud offers only a 30-second preview of this track',
+  };
+  const release: AlbumRelease = {
+    title: 'Clair Obscur: Expedition 33: Original Soundtrack',
+    year: 2025,
+    tracks: [{ title: 'Alicia', artists: 'Lorien Testard', lengthSec: 170 }],
+    albumArtists: 'Lorien Testard',
+    genres: ['Soundtrack'],
+    cover: 'data:image/jpeg;base64,/9j/',
+    coverUrl,
+  };
+
+  it('keeps matchedOnly off at first, preserves placed and matchedOnly across thumbnailsAgain and another release, and toggles off cleanly', () => {
+    const applied = applyReviewAlbum([first, bonus, withheld], batch, null, release);
+    expect(applied.placed).toBe(1);
+    // `of` counts only the 2 available tracks, not the 3 total entries.
+    expect(applied.release).toEqual({
+      cover: { preview: release.cover, url: coverUrl },
+      matchedOnly: false,
+      placed: { on: 1, of: 2 },
+    });
+    expect(offeredEntries(applied.tracks, { matchedOnly: applied.release?.matchedOnly })).toHaveLength(2);
+
+    // Turning matchedOnly on skips the bonus track, without mutating the previous release object.
+    const skipping = reviewMatchedOnly(applied.release, true);
+    expect(skipping).not.toBe(applied.release);
+    expect(applied.release?.matchedOnly).toBe(false);
+    expect(skipping).toEqual({
+      cover: { preview: release.cover, url: coverUrl },
+      matchedOnly: true,
+      placed: { on: 1, of: 2 },
+    });
+    expect(offeredEntries(applied.tracks, { matchedOnly: skipping?.matchedOnly }).map((at) => at.url)).toEqual([first.url]);
+
+    // Turning matchedOnly back off restores all available tracks, without mutating the skipping object.
+    const keeping = reviewMatchedOnly(skipping, false);
+    expect(keeping).not.toBe(skipping);
+    expect(skipping?.matchedOnly).toBe(true);
+    expect(keeping?.matchedOnly).toBe(false);
+    expect(offeredEntries(applied.tracks, { matchedOnly: keeping?.matchedOnly }).map((at) => at.url)).toEqual([
+      first.url,
+      bonus.url,
+    ]);
+
+    // Turning it on before any release does nothing.
+    expect(reviewMatchedOnly(null, true)).toBeNull();
+
+    // Switching back to thumbnails keeps placed and matchedOnly on.
+    const noCover = reviewThumbnailsAgain(applied.tracks, skipping);
+    expect(noCover.release).toEqual({ cover: null, matchedOnly: true, placed: { on: 1, of: 2 } });
+    expect(noCover.tracks[0]).not.toHaveProperty('coverUrl');
+    expect(offeredEntries(noCover.tracks, { matchedOnly: noCover.release?.matchedOnly }).map((at) => at.url)).toEqual([first.url]);
+
+    // Choosing a second release that holds neither keeps everything as it was.
+    const none = applyReviewAlbum(noCover.tracks, applied.batch, noCover.release, {
+      ...release,
+      tracks: [{ title: 'Nowhere Near', artists: 'Lorien Testard', lengthSec: 100 }],
+    });
+    expect(none.placed).toBe(0);
+    expect(none.release).toEqual(noCover.release);
+    expect(none.tracks.map((at) => at.matched)).toEqual([true, undefined, undefined]);
+
+    // Choosing a second release that matches the bonus track instead keeps matchedOnly on and offers the bonus track.
+    const bonusUrl = 'https://coverartarchive.org/release/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/front';
+    const second = applyReviewAlbum(noCover.tracks, applied.batch, noCover.release, {
+      ...release,
+      tracks: [{ title: 'Bonus - Gestral Private Club', artists: 'Lorien Testard', lengthSec: 170 }],
+      coverUrl: bonusUrl,
+    });
+    expect(second.placed).toBe(1);
+    expect(second.release).toEqual({
+      cover: { preview: release.cover, url: bonusUrl },
+      matchedOnly: true,
+      placed: { on: 1, of: 2 },
+    });
+    expect(offeredEntries(second.tracks, { matchedOnly: second.release?.matchedOnly }).map((at) => at.url)).toEqual([bonus.url]);
+  });
+
+  it('opens Just this video with the review tags and cover even when that video was unmatched and skipped', () => {
+    const bonusVideo: TrackProbe = { ...video, url: bonus.url, videoId: 'vid20000002', title: bonus.title };
+    const missingVideo: TrackProbe = { ...video, url: 'https://www.youtube.com/watch?v=notinlist00', videoId: 'notinlist00' };
+    expect(justThisVideoForm(bonusVideo, [first, bonus], batch, null)).toBeNull();
+    const applied = applyReviewAlbum([first, bonus], batch, null, release);
+    const skipping = reviewMatchedOnly(applied.release, true);
+    expect(justThisVideoForm(missingVideo, applied.tracks, applied.batch, skipping)).toBeNull();
+    expect(justThisVideoForm(bonusVideo, applied.tracks, applied.batch, skipping)).toEqual({
+      meta: {
+        title: bonus.title,
+        artist: 'Lorien Testard',
+        album: 'Clair Obscur: Expedition 33: Original Soundtrack',
+        albumArtist: 'Lorien Testard',
+        trackNumber: null,
+        year: 2025,
+        genre: 'Soundtrack',
+      },
+      albumCover: { preview: release.cover, url: coverUrl },
+    });
+    // When "Number the tracks in order" is turned back on, opening the one video still numbers it rather than wiping it.
+    const renumbered = { ...applied.batch, numbered: true };
+    expect(justThisVideoForm(bonusVideo, applied.tracks, renumbered, skipping)?.meta.trackNumber).toBe(2);
+    // Once thumbnails are back on, no album cover goes to the form, while the tags stay.
+    const noCover = reviewThumbnailsAgain(applied.tracks, skipping);
+    const afterThumbnails = justThisVideoForm(bonusVideo, noCover.tracks, applied.batch, noCover.release);
+    expect(afterThumbnails?.albumCover).toBeNull();
+    expect(afterThumbnails?.meta).toEqual(justThisVideoForm(bonusVideo, applied.tracks, applied.batch, skipping)?.meta);
   });
 });
