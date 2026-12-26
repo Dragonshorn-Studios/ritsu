@@ -21,11 +21,11 @@ use url::Url;
 use crate::config::AudioQuality;
 use crate::error::{Error, Result};
 use crate::metadata;
-use crate::model::{OriginalArtistCandidate, ProbeResult};
+use crate::model::{OriginalArtistCandidate, PlaylistInfo, ProbeResult};
 use crate::process;
 use crate::util::{
-    classify_url, is_soundcloud_artwork, is_soundcloud_link, playlist_in_link, site_of, Site,
-    UrlKind,
+    classify_url, is_soundcloud_artwork, is_soundcloud_link, is_youtube_link, playlist_in_link,
+    site_of, Site, UrlKind,
 };
 
 /// Marks the progress lines asked for with `--progress-template`, so they
@@ -136,6 +136,29 @@ pub fn parse_progress(line: &str) -> Option<DownloadProgress> {
     None
 }
 
+/// What yt-dlp reports of a download while it goes on, read from its
+/// standard output line by line; what is no report of progress is passed
+/// over. A line is read as bytes and turned into text one at a time, so that
+/// one written in another code page does not end the reading.
+fn reports(stdout: impl Read) -> impl Iterator<Item = DownloadProgress> {
+    let mut reader = BufReader::new(stdout);
+    std::iter::from_fn(move || loop {
+        let mut bytes = Vec::new();
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            // The reading's being cut short is worth knowing.
+            Err(error) => {
+                log::warn!("yt-dlp's progress could not be read whole: {error}");
+                return None;
+            }
+        }
+        if let Some(progress) = parse_progress(&process::text_of(bytes)) {
+            return Some(progress);
+        }
+    })
+}
+
 /// Finds what yt-dlp left behind in its private folder.
 fn pick_output(dir: &Path) -> Result<DownloadOutput> {
     let mut file = None;
@@ -168,11 +191,13 @@ fn pick_output(dir: &Path) -> Result<DownloadOutput> {
 }
 
 impl YtDlp {
-    /// A ready-to-run yt-dlp with its standard options.
+    /// A ready-to-run yt-dlp with its standard options. It is asked to write
+    /// UTF-8, whatever the machine's code page: writing in that, it drops
+    /// every character the page has no byte for, and says nothing of it.
     pub fn command(&self) -> std::process::Command {
         let mut command = process::base_command(&self.exe);
         command
-            .args(["--no-warnings", "--ffmpeg-location"])
+            .args(["--no-warnings", "--encoding", "utf-8", "--ffmpeg-location"])
             .arg(&self.ffmpeg_dir);
         command
     }
@@ -239,24 +264,26 @@ impl YtDlp {
         Ok(info)
     }
 
-    /// The entries of a playlist, without per-video detail (fast).
+    /// The entries of a playlist, without per-video detail (fast). What
+    /// kept yt-dlp from listing it is said in Ritsu's words, as it is of a
+    /// track.
     pub fn list_playlist(&self, url: &str, limit: usize) -> Result<Value> {
         let limit = limit.to_string();
-        let out = process::capture(
-            self.command()
-                .args([
-                    "--flat-playlist",
-                    "--playlist-end",
-                    &limit,
-                    "--dump-single-json",
-                ])
-                .arg(url),
-            Duration::from_secs(180),
-            "Reading the playlist failed",
-        )?;
-        serde_json::from_str(out.trim()).map_err(|_| {
-            Error::probe_failed("yt-dlp returned the playlist in a shape Ritsu did not expect.")
-        })
+        playlist_listed(
+            url,
+            process::capture(
+                self.command()
+                    .args([
+                        "--flat-playlist",
+                        "--playlist-end",
+                        &limit,
+                        "--dump-single-json",
+                    ])
+                    .arg(url),
+                Duration::from_secs(180),
+                "Reading the playlist failed",
+            ),
+        )
     }
 
     /// The tracks of a SoundCloud set, each looked up, so that a review has
@@ -266,15 +293,17 @@ impl YtDlp {
     /// set someone asked about, never for one a link merely names beside a
     /// track. yt-dlp keeps the place of a track it could not read, as nothing
     /// at all, and exits badly on it; the rest of the set is still worth
-    /// having, so the answer is read all the same, by [`read_set`].
-    fn list_set(&self, url: &str, limit: usize) -> Result<Value> {
-        let unfinished = process::capture_even_if_failed(
-            &mut self.set_description(url, limit),
-            Duration::from_secs(180),
-            "Reading the set failed",
+    /// having, so the answer is read all the same, by [`set_review`], with what
+    /// yt-dlp said of each track it could not read.
+    fn list_set(&self, url: &str, limit: usize) -> Result<process::Unfinished> {
+        set_listed(
+            url,
+            process::capture_even_if_failed(
+                &mut self.set_description(url, limit),
+                Duration::from_secs(180),
+                "Reading the set failed",
+            ),
         )
-        .map_err(|error| refused(url, error))?;
-        read_set(&unfinished)
     }
 
     /// Videos YouTube finds for a song, as candidates for whom it was
@@ -394,9 +423,9 @@ impl YtDlp {
     /// A set at the address SoundCloud keeps for it, its tracks read one by
     /// one for a review.
     fn set(&self, url: &str, max_entries: usize) -> Result<ProbeResult> {
-        let listed = self.list_set(url, max_entries.min(metadata::SET_TRACKS_READ))?;
+        let unfinished = self.list_set(url, max_entries.min(metadata::SET_TRACKS_READ))?;
         Ok(ProbeResult::Playlist {
-            info: metadata::set_from_info(&listed, url, max_entries)?,
+            info: set_review(&unfinished, url, max_entries)?,
         })
     }
 
@@ -475,12 +504,7 @@ impl YtDlp {
             .map_err(|e| Error::unavailable(format!("Could not start yt-dlp ({e}).")))?;
 
         let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
-        let stderr_thread = thread::spawn(move || {
-            let mut text = String::new();
-            let _ = BufReader::new(stderr).read_to_string(&mut text);
-            text
-        });
+        let stderr = process::read_all(child.stderr.take().expect("stderr is piped"));
 
         // ffmpeg prints nothing while encoding, so cancelling is watched
         // from a separate thread rather than from the output loop.
@@ -502,11 +526,7 @@ impl YtDlp {
         };
 
         let mut last_report = Instant::now() - Duration::from_secs(1);
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            let Some(progress) = parse_progress(&line) else {
-                continue;
-            };
+        for progress in reports(stdout) {
             let is_stage_change = progress.stage == Stage::Converting;
             if is_stage_change || last_report.elapsed() >= Duration::from_millis(250) {
                 last_report = Instant::now();
@@ -515,7 +535,7 @@ impl YtDlp {
         }
 
         let code = watchdog.join().unwrap_or(None);
-        let stderr = stderr_thread.join().unwrap_or_default();
+        let stderr = process::text_of(stderr.join().unwrap_or_default());
         if cancel.is_cancelled() {
             return Err(Error::cancelled());
         }
@@ -568,10 +588,14 @@ const EMPTY_SET: &str =
 
 /// yt-dlp's listing of a set, which it may have ended badly: it keeps the
 /// place of a track it could not read as nothing at all, and exits with an
-/// error, while the rest of the set is still worth having. What went wrong
-/// is written to the log, so that it can be known why tracks are missing;
-/// the tracks themselves say, in the review, that they cannot be had.
+/// error, while the rest of the set is still worth having. What it said of
+/// the tracks it could not read is written to the log whole, whatever is
+/// made of it in the review: a log travels with a bug report, and it is the
+/// only evidence of why tracks are missing.
 fn read_set(unfinished: &process::Unfinished) -> Result<Value> {
+    for line in unsaid_of_the_set(unfinished) {
+        log::warn!("yt-dlp could not read a track of the set: {line}");
+    }
     let shape = || Error::probe_failed("yt-dlp returned the set in a shape Ritsu did not expect.");
     let info: Value = serde_json::from_str(unfinished.stdout.trim()).map_err(|_| shape())?;
     let Some(list) = info.get("entries").and_then(Value::as_array) else {
@@ -580,11 +604,61 @@ fn read_set(unfinished: &process::Unfinished) -> Result<Value> {
     if list.is_empty() {
         return Err(Error::probe_failed(EMPTY_SET));
     }
-    let unreadable = list.iter().filter(|entry| !entry.is_object()).count();
-    if let Some(failure) = &unfinished.failure {
-        log::warn!("yt-dlp could not read {unreadable} of the set's tracks: {failure}");
-    }
     Ok(info)
+}
+
+/// What yt-dlp said of the tracks of a set it could not read: each line it
+/// wrote in error, and, when it wrote none and failed all the same, the last
+/// line of whatever else it wrote, which is where a program that crashed
+/// says why.
+fn unsaid_of_the_set(unfinished: &process::Unfinished) -> Vec<String> {
+    if unfinished.errors.is_empty() {
+        unfinished.failure.iter().cloned().collect()
+    } else {
+        unfinished.errors.clone()
+    }
+}
+
+/// What the review holds of a set, read from yt-dlp's listing and from what
+/// it said of the tracks it could not read: each of those is listed with
+/// that said of it or, when none of the set can be had, the set is refused
+/// as a whole, with the reason.
+fn set_review(
+    unfinished: &process::Unfinished,
+    url: &str,
+    max_entries: usize,
+) -> Result<PlaylistInfo> {
+    let listed = read_set(unfinished)?;
+    let unsaid = metadata::Unsaid::of(&unsaid_of_the_set(unfinished));
+    metadata::set_from_info(&listed, url, max_entries, &unsaid)
+}
+
+/// What yt-dlp said when it could not read a set at all, in Ritsu's words
+/// where yt-dlp's would mislead: the words are the set's, where a track's
+/// say "this track". What yt-dlp said itself is kept in the log.
+fn refused_of_a_set(url: &str, error: Error) -> Error {
+    match metadata::set_refusal(&error.message) {
+        Some(said) => {
+            log::info!("{}", kept_of(url, &error.message));
+            Error::probe_failed(said)
+        }
+        None => error,
+    }
+}
+
+/// yt-dlp's listing of a playlist, once read: what kept yt-dlp from listing
+/// it is said in Ritsu's words, as it is of a track.
+fn playlist_listed(url: &str, out: Result<String>) -> Result<Value> {
+    let out = out.map_err(|error| refused(url, error))?;
+    serde_json::from_str(out.trim()).map_err(|_| {
+        Error::probe_failed("yt-dlp returned the playlist in a shape Ritsu did not expect.")
+    })
+}
+
+/// yt-dlp's reading of a set, once the tool has ended: what kept it from
+/// reading the set at all is said in Ritsu's words for a set.
+fn set_listed(url: &str, unfinished: Result<process::Unfinished>) -> Result<process::Unfinished> {
+    unfinished.map_err(|error| refused_of_a_set(url, error))
 }
 
 /// The format a SoundCloud track is downloaded in. SoundCloud's own MP3
@@ -646,15 +720,21 @@ fn kept_of(url: &str, message: &str) -> String {
 }
 
 /// What yt-dlp said when it could not do as asked, in Ritsu's words where
-/// yt-dlp's would mislead: on SoundCloud it blames the place for a track
-/// that needs Go+, says "Forbidden" for asking too often, and "not
-/// available" for a track of which only a preview is offered. What yt-dlp
-/// said itself is kept in the log.
+/// yt-dlp's would mislead. On SoundCloud, yt-dlp blames the place for a
+/// track that needs Go+, says "Forbidden" for asking too often and "not
+/// available" for a track of which only a preview is offered; on YouTube it
+/// asks for cookies to pass a check for bots, where Ritsu can only say that
+/// it does not sign in. What yt-dlp said itself is kept in the log.
 fn refused(url: &str, error: Error) -> Error {
-    if !leads_to_soundcloud(url) {
-        return error;
-    }
-    match soundcloud_refusal(&error.message) {
+    let detail = &error.message;
+    let said = if leads_to_soundcloud(url) {
+        soundcloud_refusal(detail)
+    } else if is_youtube_link(url) {
+        youtube_refusal(detail)
+    } else {
+        None
+    };
+    match said {
         Some(said) => {
             log::info!("{}", kept_of(url, &error.message));
             Error::probe_failed(said.to_string())
@@ -663,35 +743,36 @@ fn refused(url: &str, error: Error) -> Error {
     }
 }
 
-/// Said when SoundCloud answers 403 or 429, which it does once a machine has
-/// asked too much of it; yt-dlp only says "Forbidden".
-const ASKED_TOO_OFTEN: &str = "SoundCloud has been asked too often from this machine: it takes about six hundred requests in ten minutes. Give it a few minutes, then try again.";
-/// Said when yt-dlp reports a geo restriction or DRM, which is how SoundCloud
-/// keeps a track that needs Go+ from anyone without it.
-const NEEDS_GO_PLUS: &str = "SoundCloud does not let this track be heard whole from here: it may need SoundCloud Go+, or be kept from this country.";
-const NOTHING_THERE: &str =
-    "SoundCloud has nothing at this address: the track may have been removed, or it is private and needs its secret link.";
-const PLAYER_CHANGED: &str =
-    "This yt-dlp can no longer read SoundCloud, which changed its player. Update yt-dlp in Settings, then try again.";
+/// Said when YouTube asks for a sign-in to show that the one asking is not
+/// a bot. YouTube does not say how long it keeps the check; Ritsu does not
+/// sign in to YouTube, so it cannot pass it.
+const YOUTUBE_ASKS_TO_SIGN_IN: &str = "YouTube refuses this network's address until someone signs in to show that it is not a bot asking. Ritsu does not sign in to YouTube. The check usually lifts by itself after a while: try again later.";
 
-/// Ritsu's words for what yt-dlp reports of SoundCloud: the first of these
-/// that it says.
+/// Ritsu's words for what yt-dlp reports of a link to YouTube. Its message
+/// carries YouTube's own reason, "Sign in to confirm you're not a bot", with
+/// an apostrophe of either kind, and then yt-dlp's advice to pass cookies.
+/// YouTube's age check begins the same way, "Sign in to confirm your age":
+/// the bot check is told apart by "not a bot", wherever in the message it
+/// stands.
+fn youtube_refusal(detail: &str) -> Option<&'static str> {
+    detail
+        .contains("not a bot")
+        .then_some(YOUTUBE_ASKS_TO_SIGN_IN)
+}
+
+/// Ritsu's words for what yt-dlp reports of a track on SoundCloud: the first
+/// refusal that it names.
 fn soundcloud_refusal(detail: &str) -> Option<&'static str> {
-    [
-        ("Requested format is not available", metadata::PREVIEW_TRACK),
-        ("Unable to extract client id", PLAYER_CHANGED),
-        ("DRM protected", NEEDS_GO_PLUS),
-        ("HTTP Error 403", ASKED_TOO_OFTEN),
-        ("HTTP Error 429", ASKED_TOO_OFTEN),
-        ("geo restriction", NEEDS_GO_PLUS),
-        ("HTTP Error 404", NOTHING_THERE),
-    ]
-    .into_iter()
-    .find_map(|(yt_dlp_says, ritsu_says)| detail.contains(yt_dlp_says).then_some(ritsu_says))
+    metadata::refusal_of(detail).map(metadata::Refusal::of_track)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+    use std::os::windows::process::CommandExt as _;
+
+    use crate::metadata::{ASKED_TOO_OFTEN, NEEDS_GO_PLUS, NOTHING_THERE, PLAYER_CHANGED};
+
     use super::*;
 
     #[test]
@@ -706,6 +787,15 @@ mod tests {
         assert_eq!(p.fraction, None);
         assert_eq!(p.speed_bps, None);
         assert_eq!(p.eta_sec, None);
+
+        // As a download hands its lines on, with the end of the line still on.
+        let p = parse_progress("RITSU  42.5%|1811939|12\n").unwrap();
+        assert_eq!(p.fraction, Some(0.425));
+        assert_eq!(p.speed_bps, Some(1_811_939));
+        assert_eq!(
+            parse_progress("[ExtractAudio] Destination: x\n").map(|p| p.stage),
+            Some(Stage::Converting)
+        );
     }
 
     #[test]
@@ -766,6 +856,17 @@ mod tests {
         }
     }
 
+    /// That a command asks yt-dlp for UTF-8, in which it keeps every
+    /// character; in the machine's code page it drops the ones the page has
+    /// no byte for.
+    fn assert_utf8(args: &[String]) {
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--encoding" && pair[1] == "utf-8"),
+            "{args:?}"
+        );
+    }
+
     /// What a command asks, word by word.
     fn words(command: &std::process::Command) -> Vec<String> {
         command
@@ -785,6 +886,8 @@ mod tests {
             assert!(args.contains(&"--no-playlist".to_string()));
             assert!(args.contains(&"--dump-single-json".to_string()));
             assert_eq!(args.contains(&"--flat-playlist".to_string()), shallow);
+            // In UTF-8, whatever the machine's code page.
+            assert_utf8(&args);
         }
         // A set is listed with its tracks read, not flat, up to as many of
         // its tracks as the requests that take are worth: three per track of
@@ -819,6 +922,7 @@ mod tests {
                 .any(|pair| pair[0] == "--audio-quality" && pair[1] == "320K"));
             assert!(args.contains(&"--write-thumbnail".to_string()));
             assert!(args.contains(&"--no-playlist".to_string()));
+            assert_utf8(&args);
             // The link itself goes last.
             assert_eq!(args.last().map(String::as_str), Some(link));
         }
@@ -880,6 +984,19 @@ mod tests {
         // Anything else is left as yt-dlp said it.
         assert_eq!(soundcloud_refusal("Video unavailable"), None);
         assert_eq!(soundcloud_refusal(""), None);
+        // Of several in one line, the first that it names is said.
+        assert_eq!(
+            soundcloud_refusal(
+                "The download failed: Requested format is not available: HTTP Error 403"
+            ),
+            Some(metadata::PREVIEW_TRACK)
+        );
+        assert_eq!(
+            soundcloud_refusal(
+                "Looking up the track failed: HTTP Error 403: This video is DRM protected"
+            ),
+            Some(NEEDS_GO_PLUS)
+        );
     }
 
     #[test]
@@ -905,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_soundcloud_link_s_refusal_is_reworded() {
+    fn a_refusal_is_reworded_by_the_site_it_came_from() {
         let gone = || {
             Error::probe_failed(
                 "Looking up the video failed: Unable to download JSON metadata: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)".to_string(),
@@ -924,6 +1041,53 @@ mod tests {
         assert_eq!(
             refused("https://soundcloud.com/forss/x", other()).message,
             "Looking up the track failed: Something new"
+        );
+
+        // What yt-dlp said on 2026-12-26 of a video: once as it came, read
+        // from the machine's code page, apostrophe and all, and once with a
+        // plain one, which the check takes no notice of.
+        for apostrophe in ["you’re", "you're"] {
+            let asked = Error::probe_failed(format!(
+                "Looking up the video failed: [youtube] 3Hv8mOIuhWg: Sign in to confirm {apostrophe} not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication."
+            ));
+            assert_eq!(
+                refused("https://youtu.be/3Hv8mOIuhWg", asked).message,
+                YOUTUBE_ASKS_TO_SIGN_IN
+            );
+        }
+        // At a download too, which says the same.
+        let asked_of_a_download = || {
+            Error::probe_failed(
+                "The download failed: [youtube] 3Hv8mOIuhWg: Sign in to confirm you’re not a bot."
+                    .to_string(),
+            )
+        };
+        assert_eq!(
+            refused(
+                "https://www.youtube.com/watch?v=3Hv8mOIuhWg",
+                asked_of_a_download()
+            )
+            .message,
+            YOUTUBE_ASKS_TO_SIGN_IN
+        );
+        // Signing in for something else, YouTube's age check, is not it; and
+        // the same words said of a track on SoundCloud are left as they are.
+        let age = || {
+            Error::probe_failed(
+                "Looking up the video failed: Sign in to confirm your age. This video may be inappropriate for some users.".to_string(),
+            )
+        };
+        assert!(refused("https://youtu.be/abc", age())
+            .message
+            .starts_with("Looking up the video failed"));
+        assert_eq!(
+            refused("https://soundcloud.com/forss/x", asked_of_a_download()).message,
+            asked_of_a_download().message
+        );
+        // Nor is a link to any other site.
+        assert_eq!(
+            refused("https://example.com/x", asked_of_a_download()).message,
+            asked_of_a_download().message
         );
     }
 
@@ -1000,6 +1164,7 @@ mod tests {
         let unfinished = |stdout: &str, failure: Option<&str>| process::Unfinished {
             stdout: stdout.to_string(),
             failure: failure.map(str::to_string),
+            errors: vec![],
         };
         // Ended well, and ended badly on one of its tracks: either way the
         // listing is had, with the place of the track kept.
@@ -1026,5 +1191,215 @@ mod tests {
         // A set with no tracks in it says so, rather than failing on nothing.
         let error = read_set(&unfinished(r#"{"entries": []}"#, None)).unwrap_err();
         assert_eq!(error.message, EMPTY_SET);
+    }
+
+    #[test]
+    fn a_set_s_review_says_what_yt_dlp_said_of_the_tracks_it_could_not_read() {
+        let url = "https://soundcloud.com/lorientestard/sets/clair-obscur-expedition-33-nos";
+        // What yt-dlp wrote on 2026-12-26, once for each of its 22 tracks.
+        let drm = "[soundcloud] 2125882413: This video is DRM protected";
+        let answered = |entries: &str, errors: &[&str]| process::Unfinished {
+            stdout: format!(
+                r#"{{"title": "Clair Obscur: Expedition 33 (Original Soundtrack)", "entries": {entries}}}"#
+            ),
+            failure: errors.last().map(|said| said.to_string()),
+            errors: errors.iter().map(|said| said.to_string()).collect(),
+        };
+        // The whole soundtrack behind Go+: refused as a set, with that said.
+        let error = set_review(&answered("[null, null]", &[drm, drm]), url, 500).unwrap_err();
+        assert_eq!(error.message, metadata::GO_PLUS_SET);
+
+        // One track of it behind Go+, the rest to be had: listed with that
+        // said of it, and left out of the download.
+        let listed = answered(
+            r#"[{"id": "293", "webpage_url": "https://soundcloud.com/forss/flickermood", "title": "Flickermood"}, null]"#,
+            &[drm],
+        );
+        let set = set_review(&listed, url, 500).unwrap();
+        assert_eq!(set.entries.len(), 2);
+        assert!(set.entries[0].is_available());
+        assert!(!set.entries[1].is_available());
+        assert_eq!(
+            set.entries[1].unavailable_reason.as_deref(),
+            Some(metadata::NEEDS_GO_PLUS)
+        );
+
+        // A tool that failed with no line in error: the last line of what it
+        // wrote is the reason, and is passed on as it said it.
+        let crashed = process::Unfinished {
+            stdout: r#"{"title": "Clair Obscur: Expedition 33 (Original Soundtrack)", "entries": [null, null]}"#
+                .to_string(),
+            failure: Some("SomeError: why".to_string()),
+            errors: vec![],
+        };
+        let error = set_review(&crashed, url, 500).unwrap_err();
+        assert!(
+            error.message.ends_with("yt-dlp said: SomeError: why"),
+            "{}",
+            error.message
+        );
+        // Two reasons among the lines: both are said of the set.
+        let mut lines = vec![drm.to_string()];
+        lines.push("[soundcloud] 293: HTTP Error 403: Forbidden".to_string());
+        let both = process::Unfinished {
+            stdout: crashed.stdout.clone(),
+            failure: Some(lines.last().cloned().expect("a line")),
+            errors: lines,
+        };
+        let error = set_review(&both, url, 500).unwrap_err();
+        assert!(
+            error.message.starts_with(metadata::GO_PLUS_SET)
+                && error.message.contains(metadata::ASKED_TOO_OFTEN_SET),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_set_that_cannot_be_read_at_all_is_refused_in_words_of_its_own() {
+        let url = "https://soundcloud.com/forss/sets/soulhack";
+        let said = |detail: &str| {
+            refused_of_a_set(
+                url,
+                Error::probe_failed(format!("Reading the set failed: {detail}")),
+            )
+            .message
+        };
+        assert_eq!(
+            said("Unable to download JSON metadata: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)"),
+            metadata::ASKED_TOO_OFTEN_SET
+        );
+        // Of a set's own address, not of its tracks' addresses.
+        assert_eq!(
+            said("Unable to download JSON metadata: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)"),
+            metadata::NOTHING_THERE_ADDRESS
+        );
+        assert_eq!(
+            said("Unable to extract client id"),
+            metadata::PLAYER_CHANGED_SET
+        );
+        assert_eq!(said("This video is DRM protected"), metadata::GO_PLUS_SET);
+        // What Ritsu has no words for is passed on as it was said.
+        assert!(said("Something new").starts_with("Reading the set failed: Something new"));
+    }
+
+    #[test]
+    fn a_line_in_another_code_page_does_not_end_the_reading_of_a_download_s_progress() {
+        // A line yt-dlp wrote in the machine's code page, with 0x92 in it as
+        // the apostrophe of its message comes there, then what it reports of
+        // a download, the last line with no end of line after it: the first
+        // is passed over, and the rest is read. Read as UTF-8, the first
+        // would end the reading, as a line that cannot be decoded is an error.
+        let written = b"you\x92re not a bot\r\nRITSU  10.0%|100|5\r\n[ExtractAudio] Destination: x\r\nRITSU  20.0%|100|5";
+        let said: Vec<DownloadProgress> = reports(Cursor::new(written.to_vec())).collect();
+        assert_eq!(said.len(), 3);
+        assert_eq!(said[0].fraction, Some(0.1));
+        assert_eq!(said[1].stage, Stage::Converting);
+        assert_eq!(said[2].fraction, Some(0.2));
+        // A line that is no report of progress reports nothing.
+        assert_eq!(
+            reports(Cursor::new(b"[download] 100%\n".to_vec())).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_listing_yt_dlp_could_not_make_is_refused_in_the_words_of_its_site() {
+        // A playlist on YouTube that its bot check kept yt-dlp from listing:
+        // said as a video's is.
+        let playlist = "https://www.youtube.com/playlist?list=PLI0_h8FqQIs3pcDzzO8AOdVLN-FqCA4sO";
+        let refused_playlist = playlist_listed(
+            playlist,
+            Err(Error::probe_failed(
+                "Reading the playlist failed: Sign in to confirm you\u{2019}re not a bot"
+                    .to_string(),
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(refused_playlist.message, YOUTUBE_ASKS_TO_SIGN_IN);
+        // A listing read is given as yt-dlp wrote it, in the shape Ritsu
+        // expects and no other.
+        assert!(playlist_listed(playlist, Ok("{\"entries\": []}".to_string())).is_ok());
+        assert!(playlist_listed(playlist, Ok("not a listing".to_string())).is_err());
+
+        // A set on SoundCloud that yt-dlp could not read at all: said in a
+        // set's words, where a track's would speak of "the track".
+        let set = "https://soundcloud.com/forss/sets/soulhack";
+        let refused_set = set_listed(
+            set,
+            Err(Error::probe_failed(
+                "Reading the set failed: HTTP Error 404: Not Found".to_string(),
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(refused_set.message, metadata::NOTHING_THERE_ADDRESS);
+        // A reading yt-dlp ended, well or badly, is given as it ended.
+        let unfinished = process::Unfinished {
+            stdout: "{}".to_string(),
+            failure: None,
+            errors: vec![],
+        };
+        assert!(set_listed(set, Ok(unfinished)).is_ok());
+    }
+
+    #[test]
+    fn a_set_s_listing_is_read_with_the_lines_yt_dlp_wrote_beside_it() {
+        // What yt-dlp wrote on 2026-12-26 of the soundtrack's set on
+        // SoundCloud, each of its tracks kept behind Go+: its listing on the
+        // standard output, with the place of each track it could not read
+        // kept as nothing at all, and on its error stream one line in error
+        // for each track. `type` gives a file's bytes as they are, and `cmd`
+        // is started as the test of that in `process` starts it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let listing = r#"{"title": "Clair Obscur: Expedition 33 (Original Soundtrack)", "entries": [null, null]}"#;
+        fs::write(dir.path().join("listed.json"), listing).unwrap();
+        let in_error = "ERROR: [soundcloud] 2127804126: This video is DRM protected\nERROR: [soundcloud] 2125882413: This video is DRM protected\n";
+        fs::write(dir.path().join("said.txt"), in_error).unwrap();
+        let tool = |asked: &str| {
+            let mut command = process::base_command(Path::new(r"C:\Windows\System32\cmd.exe"));
+            command.current_dir(dir.path());
+            command.raw_arg(asked);
+            command
+        };
+        let read = || {
+            process::capture_even_if_failed(
+                &mut tool("/d /c type listed.json & type said.txt 1>&2 & exit 1"),
+                Duration::from_secs(30),
+                "Reading the set failed",
+            )
+            .unwrap()
+        };
+        let url = "https://soundcloud.com/lorientestard/sets/clair-obscur-expedition-33-nos";
+
+        let unfinished = read();
+        assert_eq!(
+            unfinished.errors,
+            [
+                "[soundcloud] 2127804126: This video is DRM protected",
+                "[soundcloud] 2125882413: This video is DRM protected",
+            ]
+        );
+        assert_eq!(
+            unfinished.failure.as_deref(),
+            Some("[soundcloud] 2125882413: This video is DRM protected")
+        );
+        assert_eq!(
+            set_review(&unfinished, url, 500).unwrap_err().message,
+            metadata::GO_PLUS_SET
+        );
+
+        // A line in error after them that names no reason Ritsu has words
+        // for is said too, as yt-dlp said it.
+        fs::write(
+            dir.path().join("said.txt"),
+            format!("{in_error}ERROR: [soundcloud] 293: Something new\n"),
+        )
+        .unwrap();
+        let message = set_review(&read(), url, 500).unwrap_err().message;
+        assert!(
+            message.starts_with(metadata::GO_PLUS_SET)
+                && message.ends_with("yt-dlp also said: [soundcloud] 293: Something new"),
+            "{message}"
+        );
     }
 }

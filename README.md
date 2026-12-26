@@ -178,7 +178,8 @@ album, and a playlist is not.
   long YouTube playlist does.
 - A track that needs SoundCloud Go+ is refused, rather than downloaded as
   the 30-second preview SoundCloud puts in its place. In a set, such tracks
-  are listed with the reason and the rest are downloaded.
+  are listed with the reason and the rest are downloaded; a set none of whose
+  tracks can be had is refused as a whole, with the reason.
 - SoundCloud keeps count of the requests made from a machine, and refuses
   them all for some minutes after about six hundred in ten. Ritsu then says
   so; a pause is all it needs. Reading a set costs three requests a track,
@@ -460,6 +461,15 @@ except the buttons on the right; a double-click maximizes.
 that it registers itself, then reopen the popup. If it still fails, this
 copy of the extension has an id the app does not know: its id is shown in
 the message, and belongs in Settings → Browser extension.
+
+**A YouTube link is refused with "YouTube refuses this network's
+address".** YouTube puts that check on an address it does not trust to
+answer without a sign-in, and usually lifts it by itself after a while.
+Ritsu signs in to nobody and keeps no cookies, so it cannot pass it: try
+again later, or from another network. A link pasted into the app has to be
+pasted again. A track in the queue has **Try again** on its row, and an
+album's or playlist's name has **Try again (n)**, which queues its failed
+tracks again.
 
 **An update is not found, or stops with "Could not update Ritsu".** Settings →
 About says what went wrong. Most often the manifest could not be fetched:

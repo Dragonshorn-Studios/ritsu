@@ -409,6 +409,171 @@ pub const SET_TRACKS_READ: usize = 50;
 const UNREADABLE: &str =
     "SoundCloud would not say what this track is: it may need Go+, be hidden, or be asked for too often.";
 
+/// Said when SoundCloud answers 403 or 429, which it does once a machine has
+/// asked too much of it; yt-dlp says no more than the error's number.
+pub const ASKED_TOO_OFTEN: &str = "SoundCloud has been asked too often from this machine: it takes about six hundred requests in ten minutes. Give it a few minutes, then try again.";
+/// Said when yt-dlp reports a geo restriction or DRM, which is how SoundCloud
+/// keeps a track that needs Go+ from anyone without it.
+pub const NEEDS_GO_PLUS: &str = "SoundCloud does not let this track be heard whole from here: it may need SoundCloud Go+, or be kept from this country.";
+pub const NOTHING_THERE: &str =
+    "SoundCloud has nothing at this address: the track may have been removed, or it is private and needs its secret link.";
+pub const PLAYER_CHANGED: &str =
+    "This yt-dlp can no longer read SoundCloud, which changed its player. Update yt-dlp in Settings, then try again.";
+
+/// Said of a set SoundCloud keeps whole from a listener who is not signed in.
+pub const GO_PLUS_SET: &str = "SoundCloud does not let any of this set's tracks be heard whole from here: they may need SoundCloud Go+, or be kept from this country.";
+/// Said when SoundCloud answers 403 or 429 for the tracks of a set.
+pub const ASKED_TOO_OFTEN_SET: &str = "SoundCloud has been asked too often from this machine and refuses this set's tracks too: it takes about six hundred requests in ten minutes. Give it a few minutes, then try again.";
+/// Said when a set's own address answers 404.
+pub const NOTHING_THERE_ADDRESS: &str =
+    "SoundCloud has nothing at this address: the set may have been removed, or it is private and needs its secret link.";
+/// Said when SoundCloud answers 404 for the tracks of a set.
+pub const NOTHING_THERE_SET: &str = "SoundCloud has nothing at the addresses of this set's tracks: they may have been removed, or be private and need their secret links.";
+pub const PLAYER_CHANGED_SET: &str =
+    "This yt-dlp says nothing of this set's tracks, and can no longer read SoundCloud, which changed its player. Update yt-dlp in Settings, then try again.";
+
+/// Why a track on SoundCloud cannot be had, as yt-dlp's report of it names
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// SoundCloud offers nothing but a 30-second preview of it.
+    Preview,
+    /// yt-dlp reports DRM or a geo restriction, which is how SoundCloud keeps
+    /// a track that needs Go+.
+    GoPlus,
+    /// The machine has asked SoundCloud for too much.
+    AskedTooOften,
+    /// SoundCloud answers 404 for it.
+    NothingThere,
+    /// yt-dlp can no longer read SoundCloud's player.
+    PlayerChanged,
+}
+
+impl Refusal {
+    /// What a form says of one track, refused for this.
+    pub fn of_track(self) -> &'static str {
+        match self {
+            Self::Preview => PREVIEW_TRACK,
+            Self::GoPlus => NEEDS_GO_PLUS,
+            Self::AskedTooOften => ASKED_TOO_OFTEN,
+            Self::NothingThere => NOTHING_THERE,
+            Self::PlayerChanged => PLAYER_CHANGED,
+        }
+    }
+
+    /// What is said of a set, none of whose tracks can be had for this.
+    pub fn of_set(self) -> &'static str {
+        match self {
+            Self::Preview => PREVIEW_SET,
+            Self::GoPlus => GO_PLUS_SET,
+            Self::AskedTooOften => ASKED_TOO_OFTEN_SET,
+            Self::NothingThere => NOTHING_THERE_SET,
+            Self::PlayerChanged => PLAYER_CHANGED_SET,
+        }
+    }
+}
+
+/// The refusal yt-dlp names in what it said of a track it could not read or
+/// download: the first of the phrases below that its words have in them.
+pub fn refusal_of(detail: &str) -> Option<Refusal> {
+    [
+        ("Requested format is not available", Refusal::Preview),
+        ("Unable to extract client id", Refusal::PlayerChanged),
+        ("DRM protected", Refusal::GoPlus),
+        ("HTTP Error 403", Refusal::AskedTooOften),
+        ("HTTP Error 429", Refusal::AskedTooOften),
+        ("geo restriction", Refusal::GoPlus),
+        ("HTTP Error 404", Refusal::NothingThere),
+    ]
+    .into_iter()
+    .find_map(|(yt_dlp_says, refusal)| detail.contains(yt_dlp_says).then_some(refusal))
+}
+
+/// What is said of a set none of whose tracks yt-dlp could say anything
+/// about, when it named no reason Ritsu has words for.
+const UNREADABLE_SET: &str =
+    "SoundCloud would not say what any of this set's tracks is: they may need Go+, be hidden, or be asked for too often.";
+
+/// Ritsu's words, said of a set, for what yt-dlp reports when it cannot read
+/// the set at all: the reason in the words it has for a set. `None` where
+/// Ritsu has no words, and yt-dlp's are passed on.
+pub fn set_refusal(detail: &str) -> Option<String> {
+    match refusal_of(detail)? {
+        Refusal::NothingThere => Some(NOTHING_THERE_ADDRESS.to_string()),
+        refusal => Some(refusal.of_set().to_string()),
+    }
+}
+
+/// What yt-dlp said, line by line, of the tracks of a set it could not read:
+/// the reasons it gives, each once, and the last line it gives none for.
+#[derive(Debug, Default)]
+pub struct Unsaid {
+    reasons: Vec<Refusal>,
+    other: Option<String>,
+}
+
+impl Unsaid {
+    /// What yt-dlp's error lines say.
+    pub fn of(lines: &[String]) -> Self {
+        let mut unsaid = Unsaid::default();
+        for line in lines {
+            match refusal_of(line) {
+                Some(reason) => {
+                    if !unsaid.reasons.contains(&reason) {
+                        unsaid.reasons.push(reason);
+                    }
+                }
+                None => unsaid.other = Some(line.clone()),
+            }
+        }
+        unsaid
+    }
+
+    /// The one reason for them all, when yt-dlp gave one and nothing else.
+    fn the_one(&self) -> Option<Refusal> {
+        match (self.reasons.as_slice(), &self.other) {
+            ([reason], None) => Some(*reason),
+            _ => None,
+        }
+    }
+
+    /// What a form says of one track yt-dlp could not read. One reason given
+    /// for them all is that track's; otherwise the track says no more than
+    /// that it cannot be had.
+    fn of_track(&self) -> &'static str {
+        self.the_one().map_or(UNREADABLE, Refusal::of_track)
+    }
+
+    /// What is said of the whole set when none of its tracks can be had;
+    /// `previews` says whether SoundCloud offered only a preview of any of
+    /// them, which is a need of Go+ too.
+    fn of_set(&self, previews: bool) -> String {
+        let mut reasons = self.reasons.clone();
+        if previews {
+            // The preview's own sentence says the set needs Go+, which is what a
+            // DRM refusal says too: one of the two is enough.
+            reasons.retain(|reason| *reason != Refusal::GoPlus);
+            reasons.push(Refusal::Preview);
+        }
+        let mut said = match (reasons.is_empty(), &self.other) {
+            (true, Some(other)) => format!("{UNREADABLE_SET} yt-dlp said: {other}"),
+            (true, None) => UNREADABLE_SET.to_string(),
+            (false, _) => reasons
+                .iter()
+                .map(|reason| reason.of_set())
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        if !reasons.is_empty() {
+            if let Some(other) = &self.other {
+                said.push_str(" yt-dlp also said: ");
+                said.push_str(other);
+            }
+        }
+        said
+    }
+}
+
 /// Builds the probe answer for a single track.
 pub fn track_probe(info: &Value, url: &str) -> ProbeResult {
     let title = text(info, "title").unwrap_or_default().to_string();
@@ -443,23 +608,25 @@ pub fn check_soundcloud_track(info: &Value) -> Result<()> {
 /// which has looked each track up, so that the review has every track's
 /// name, artist, length and genre. A track SoundCloud offers only a preview
 /// of is listed with that said, and left out of a download; so is one yt-dlp
-/// could not say anything about, which comes back as nothing at all. A set
-/// whose every track is one of those is refused as a whole.
-pub fn set_from_info(info: &Value, url: &str, max_entries: usize) -> Result<PlaylistInfo> {
+/// could not say anything about, which comes back as nothing at all, saying
+/// what `unsaid` does of it. A set whose every track is one of those is
+/// refused as a whole, with the reason.
+pub fn set_from_info(
+    info: &Value,
+    url: &str,
+    max_entries: usize,
+    unsaid: &Unsaid,
+) -> Result<PlaylistInfo> {
     let mut entries: Vec<PlaylistEntry> = info
         .get("entries")
         .and_then(Value::as_array)
-        .map(|list| list.iter().map(set_entry).collect())
+        .map(|list| list.iter().map(|entry| set_entry(entry, unsaid)).collect())
         .unwrap_or_default();
-    let refused = entries
+    let previews = entries
         .iter()
         .any(|entry| entry.unavailable_reason.as_deref() == Some(PREVIEW_TRACK));
     if !entries.is_empty() && entries.iter().all(|entry| !entry.is_available()) {
-        return Err(Error::probe_failed(if refused {
-            PREVIEW_SET.to_string()
-        } else {
-            UNREADABLE.to_string()
-        }));
+        return Err(Error::probe_failed(unsaid.of_set(previews)));
     }
     let count = number(info, "playlist_count")
         .map(|c| c as u32)
@@ -484,17 +651,24 @@ fn album_type_of(info: &Value) -> Option<&'static str> {
         .find(|known| text(info, "album_type") == Some(known))
 }
 
-/// One track of a set as yt-dlp listed it, or the entry that says it could
-/// not be read.
-fn set_entry(entry: &Value) -> PlaylistEntry {
+/// One track of a set as yt-dlp listed it; for one it could not read, the
+/// entry that says so with what yt-dlp said of it; for one it read but gave
+/// no page for, the entry that only says it cannot be had.
+fn set_entry(entry: &Value, unsaid: &Unsaid) -> PlaylistEntry {
+    // A track yt-dlp could not read at all comes back as nothing at all, and
+    // takes what yt-dlp said of it.
+    if !entry.is_object() {
+        return unreadable(unsaid);
+    }
     // Its own address on the site, which a listing that has looked the track
     // up names; anything else, a stream or SoundCloud's API, is no page to
-    // come back to, and is not kept in its place.
+    // come back to, and is not kept in its place. What yt-dlp said was said
+    // of the tracks it could not read, not of this one.
     let Some(url) = text(entry, "webpage_url")
         .and_then(|page| Url::parse(page).ok())
         .and_then(|page| soundcloud_address(&page))
     else {
-        return unreadable();
+        return unreadable(&Unsaid::default());
     };
     let mut listed = PlaylistEntry {
         url,
@@ -514,7 +688,7 @@ fn set_entry(entry: &Value) -> PlaylistEntry {
     listed
 }
 
-fn unreadable() -> PlaylistEntry {
+fn unreadable(unsaid: &Unsaid) -> PlaylistEntry {
     PlaylistEntry {
         url: String::new(),
         title: String::new(),
@@ -523,7 +697,7 @@ fn unreadable() -> PlaylistEntry {
         track: TrackMeta::pending(),
         cover: None,
         thumbnail: None,
-        unavailable_reason: Some(UNREADABLE.to_string()),
+        unavailable_reason: Some(unsaid.of_track().to_string()),
     }
 }
 
@@ -1646,6 +1820,7 @@ mod tests {
             &soundcloud_set(),
             "https://m.soundcloud.com/forss/sets/soulhack/",
             500,
+            &Unsaid::default(),
         )
         .unwrap();
         assert_eq!(set.url, "https://soundcloud.com/forss/sets/soulhack");
@@ -1664,8 +1839,13 @@ mod tests {
         ] {
             let mut other = soundcloud_set();
             other["album_type"] = json!(said);
-            let other =
-                set_from_info(&other, "https://soundcloud.com/forss/sets/soulhack", 500).unwrap();
+            let other = set_from_info(
+                &other,
+                "https://soundcloud.com/forss/sets/soulhack",
+                500,
+                &Unsaid::default(),
+            )
+            .unwrap();
             assert_eq!(other.album_type.as_deref(), known, "{said}");
         }
         let flickermood = &set.entries[0];
@@ -1687,10 +1867,13 @@ mod tests {
         );
         assert!(flickermood.is_available());
         // A track yt-dlp could not read keeps its place, and says so.
-        let unsaid = &set.entries[1];
-        assert!(!unsaid.is_available());
-        assert_eq!(unsaid.unavailable_reason.as_deref(), Some(UNREADABLE));
-        assert!(unsaid.url.is_empty());
+        let unreadable_entry = &set.entries[1];
+        assert!(!unreadable_entry.is_available());
+        assert_eq!(
+            unreadable_entry.unavailable_reason.as_deref(),
+            Some(UNREADABLE)
+        );
+        assert!(unreadable_entry.url.is_empty());
         assert_eq!(set.entries[2].title, "City Ports");
 
         // A listing that says nothing of where a track's page is, as one
@@ -1704,13 +1887,21 @@ mod tests {
             "url": "https://api.soundcloud.com/tracks/290?secret_token=s-VnXgH",
             "title": "City Ports"
         });
-        let listed =
-            set_from_info(&bare, "https://soundcloud.com/forss/sets/soulhack", 500).unwrap();
+        let listed = set_from_info(
+            &bare,
+            "https://soundcloud.com/forss/sets/soulhack",
+            500,
+            &Unsaid::default(),
+        )
+        .unwrap();
         assert!(listed.entries[0].is_available());
-        for unsaid in &listed.entries[1..] {
-            assert!(!unsaid.is_available());
-            assert_eq!(unsaid.unavailable_reason.as_deref(), Some(UNREADABLE));
-            assert!(unsaid.url.is_empty());
+        for unreadable_entry in &listed.entries[1..] {
+            assert!(!unreadable_entry.is_available());
+            assert_eq!(
+                unreadable_entry.unavailable_reason.as_deref(),
+                Some(UNREADABLE)
+            );
+            assert!(unreadable_entry.url.is_empty());
         }
     }
 
@@ -1718,8 +1909,13 @@ mod tests {
     fn a_preview_among_a_set_s_tracks_is_marked_and_the_rest_kept() {
         let mut listed = soundcloud_set();
         listed["entries"][1] = preview();
-        let set =
-            set_from_info(&listed, "https://soundcloud.com/forss/sets/soulhack", 500).unwrap();
+        let set = set_from_info(
+            &listed,
+            "https://soundcloud.com/forss/sets/soulhack",
+            500,
+            &Unsaid::default(),
+        )
+        .unwrap();
         assert_eq!(set.entries.len(), 3);
         assert!(set.entries[0].is_available());
         assert_eq!(
@@ -1735,23 +1931,146 @@ mod tests {
         let url = "https://soundcloud.com/gorillaz/sets/the-mountain-442495695";
         let mut listed = soundcloud_set();
         listed["entries"] = json!([preview(), preview()]);
-        let error = set_from_info(&listed, url, 500).unwrap_err();
+        let error = set_from_info(&listed, url, 500, &Unsaid::default()).unwrap_err();
         assert_eq!(error.message, PREVIEW_SET);
 
+        // Of tracks yt-dlp said nothing about, and gave no reason for.
         listed["entries"] = json!([null, null]);
-        let error = set_from_info(&listed, url, 500).unwrap_err();
-        assert_eq!(error.message, UNREADABLE);
+        let error = set_from_info(&listed, url, 500, &Unsaid::default()).unwrap_err();
+        assert_eq!(error.message, UNREADABLE_SET);
 
         // Of those, a preview is the more helpful thing to say.
         listed["entries"] = json!([preview(), null]);
         assert_eq!(
-            set_from_info(&listed, url, 500).unwrap_err().message,
+            set_from_info(&listed, url, 500, &Unsaid::default())
+                .unwrap_err()
+                .message,
             PREVIEW_SET
         );
 
         // A set with nothing in it is not one that could not be read.
         listed["entries"] = json!([]);
-        assert!(set_from_info(&listed, url, 500).is_ok());
+        assert!(set_from_info(&listed, url, 500, &Unsaid::default()).is_ok());
+    }
+
+    /// Two of the lines yt-dlp wrote on 2026-12-26, one for each track of
+    /// the soundtrack of Clair Obscur: Expedition 33, which SoundCloud keeps
+    /// whole behind Go+. Each names its track by id, which `refusal_of`
+    /// takes no notice of.
+    fn drm() -> Vec<String> {
+        vec![
+            "[soundcloud] 2127804126: This video is DRM protected".to_string(),
+            "[soundcloud] 2125882413: This video is DRM protected".to_string(),
+        ]
+    }
+
+    #[test]
+    fn a_set_refused_whole_says_what_yt_dlp_said_of_its_tracks() {
+        let url = "https://soundcloud.com/lorientestard/sets/clair-obscur-expedition-33-nos";
+        let mut listed = soundcloud_set();
+        listed["entries"] = json!([null, null]);
+        let refused = |listed: &Value, unsaid: &Unsaid| {
+            set_from_info(listed, url, 500, unsaid).unwrap_err().message
+        };
+
+        let go_plus = Unsaid::of(&drm());
+        assert_eq!(refused(&listed, &go_plus), GO_PLUS_SET);
+
+        // Asked too often, which reading sets track by track brings about.
+        let often = Unsaid::of(&[
+            "[soundcloud] 293: Unable to download JSON metadata: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)".to_string(),
+        ]);
+        assert_eq!(refused(&listed, &often), ASKED_TOO_OFTEN_SET);
+
+        let gone = Unsaid::of(&[
+            "[soundcloud] 293: Unable to download JSON metadata: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)".to_string(),
+        ]);
+        assert_eq!(refused(&listed, &gone), NOTHING_THERE_SET);
+
+        // A reason Ritsu has no words for is passed on as yt-dlp said it.
+        let other = Unsaid::of(&[
+            "[soundcloud] 293: Unable to download JSON metadata: HTTP Error 500: Internal Server Error".to_string(),
+        ]);
+        assert_eq!(
+            refused(&listed, &other),
+            format!(
+                "{UNREADABLE_SET} yt-dlp said: [soundcloud] 293: Unable to download JSON metadata: HTTP Error 500: Internal Server Error"
+            )
+        );
+
+        // Two reasons, and one beside them: each is said, and the last line
+        // yt-dlp gave none for goes after.
+        let mut lines = drm();
+        lines.push("[soundcloud] 293: HTTP Error 403: Forbidden".to_string());
+        assert_eq!(
+            refused(&listed, &Unsaid::of(&lines)),
+            format!("{GO_PLUS_SET} {ASKED_TOO_OFTEN_SET}")
+        );
+        lines.push("[soundcloud] 290: Something new".to_string());
+        lines.push("[soundcloud] 289: Still something new".to_string());
+        assert_eq!(
+            refused(&listed, &Unsaid::of(&lines)),
+            format!(
+                "{GO_PLUS_SET} {ASKED_TOO_OFTEN_SET} yt-dlp also said: [soundcloud] 289: Still something new"
+            )
+        );
+
+        // A yt-dlp too old for SoundCloud's player, said of the set.
+        let changed = Unsaid::of(&["[soundcloud] 293: Unable to extract client id".to_string()]);
+        assert_eq!(refused(&listed, &changed), PLAYER_CHANGED_SET);
+
+        // Previews and DRM both: the preview's sentence, which says Go+.
+        listed["entries"] = json!([preview(), null]);
+        assert_eq!(refused(&listed, &go_plus), PREVIEW_SET);
+        // A preview beside another reason: what yt-dlp said first, and the
+        // preview's sentence after it.
+        let often = Unsaid::of(&["[soundcloud] 293: HTTP Error 403: Forbidden".to_string()]);
+        assert_eq!(
+            refused(&listed, &often),
+            format!("{ASKED_TOO_OFTEN_SET} {PREVIEW_SET}")
+        );
+    }
+
+    #[test]
+    fn a_track_of_a_set_that_could_not_be_read_says_what_yt_dlp_said_of_it() {
+        let url = "https://soundcloud.com/lorientestard/sets/clair-obscur-expedition-33-nos";
+        let mut listed = soundcloud_set();
+        listed["entries"][1] = Value::Null;
+        // An entry yt-dlp read but gave no page for is left out too, and
+        // does not take a reason said of the tracks it could not read.
+        listed["entries"][2] = json!({ "id": "290", "title": "City Ports" });
+        let set = set_from_info(&listed, url, 500, &Unsaid::of(&drm())).unwrap();
+        assert_eq!(
+            set.entries[2].unavailable_reason.as_deref(),
+            Some(UNREADABLE)
+        );
+        listed["entries"][2] = soundcloud_set()["entries"][2].clone();
+
+        // One reason for the tracks yt-dlp could not read is the reason of
+        // each of them; the rest of the set is had.
+        let set = set_from_info(&listed, url, 500, &Unsaid::of(&drm())).unwrap();
+        assert_eq!(
+            set.entries[1].unavailable_reason.as_deref(),
+            Some(NEEDS_GO_PLUS)
+        );
+        assert!(!set.entries[1].is_available());
+        assert!(set.entries[0].is_available());
+        assert!(set.entries[2].is_available());
+
+        // Several reasons, a reason beside one Ritsu has no words for, or
+        // none: the track says no more than that it cannot be had.
+        let mut lines = drm();
+        lines.push("[soundcloud] 293: HTTP Error 403: Forbidden".to_string());
+        let mut beside = drm();
+        beside.truncate(1);
+        beside.push("[soundcloud] 290: Something new".to_string());
+        for unsaid in [Unsaid::default(), Unsaid::of(&lines), Unsaid::of(&beside)] {
+            let set = set_from_info(&listed, url, 500, &unsaid).unwrap();
+            assert_eq!(
+                set.entries[1].unavailable_reason.as_deref(),
+                Some(UNREADABLE)
+            );
+        }
     }
 
     #[test]
@@ -1759,12 +2078,12 @@ mod tests {
         let url = "https://soundcloud.com/forss/sets/soulhack";
         let mut listed = soundcloud_set();
         listed["playlist_count"] = json!(73);
-        let set = set_from_info(&listed, url, 500).unwrap();
+        let set = set_from_info(&listed, url, 500, &Unsaid::default()).unwrap();
         assert_eq!(set.count, 73);
         assert!(set.truncated);
 
         // Read only in part, the rest are still counted.
-        let part = set_from_info(&soundcloud_set(), url, 2).unwrap();
+        let part = set_from_info(&soundcloud_set(), url, 2, &Unsaid::default()).unwrap();
         assert_eq!(part.entries.len(), 2);
         assert_eq!(part.count, 3);
         assert!(part.truncated);
@@ -1773,7 +2092,7 @@ mod tests {
         // to have the ones it lists.
         let mut unsaid = soundcloud_set();
         unsaid.as_object_mut().unwrap().remove("playlist_count");
-        let whole = set_from_info(&unsaid, url, 500).unwrap();
+        let whole = set_from_info(&unsaid, url, 500, &Unsaid::default()).unwrap();
         assert_eq!(whole.count, 3);
         assert!(!whole.truncated);
     }

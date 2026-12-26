@@ -453,7 +453,10 @@ pub struct PlaylistEntry {
     pub thumbnail: Option<String>,
     /// Why the track cannot be downloaded, when it cannot: SoundCloud offers
     /// only a preview of a track that needs Go+, and cannot always say what a
-    /// track of a set is. Such an entry is shown and left out of a download.
+    /// track of a set is, or says that it needs Go+, that the machine has
+    /// asked too often, that SoundCloud has nothing at its address, or that
+    /// yt-dlp is too old for it. Such an entry is shown and left out of a
+    /// download.
     /// Left out when the track can be had, and by an app that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,

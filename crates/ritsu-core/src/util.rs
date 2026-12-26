@@ -382,6 +382,11 @@ pub fn is_soundcloud_link(address: &str) -> bool {
     Url::parse(address).is_ok_and(|parsed| site_of(&parsed) == Some(Site::SoundCloud))
 }
 
+/// Whether a link leads to YouTube, as far as its address says.
+pub fn is_youtube_link(address: &str) -> bool {
+    Url::parse(address).is_ok_and(|parsed| site_of(&parsed) == Some(Site::YouTube))
+}
+
 /// The playlist a link to a track names besides the track, at the address the
 /// site keeps for playlists. YouTube puts a `list` on most links to videos
 /// opened from a playlist, an album or an "up next" mix, and SoundCloud an
