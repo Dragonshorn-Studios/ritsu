@@ -299,7 +299,7 @@ Music folder → "Cover files" makes Ritsu also keep each album's cover as
 ### Settings
 
 <details>
-<summary>Music folder, folder layout, audio quality, covers, notifications, appearance, the engine, the browser extension, updates</summary>
+<summary>Music folder, folder layout, audio quality, covers, notifications, appearance, the engine, YouTube access, the browser extension, updates</summary>
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/settings-light.webp">
@@ -308,6 +308,26 @@ Music folder → "Cover files" makes Ritsu also keep each album's cover as
 
 </details>
 
+### YouTube access (slow mode, cookies and PO tokens)
+
+Everything under **Settings → YouTube** applies only to YouTube and never
+affects SoundCloud. Open **Open setup wizard…** for a guided walkthrough with a
+live extraction test at the end, or change any option directly in Settings:
+
+- **Slow mode** waits 10–25 seconds between consecutive YouTube tracks in the
+  queue (with a live countdown and instant cancel) and spaces out lookups and
+  searches, so full albums are less likely to trip YouTube's rate limits.
+- **Cookies** lets you pass cookies from a detected Firefox profile (works
+  while Firefox is open) or from an exported Netscape `cookies.txt` file. On
+  Windows, Chrome 127+ and recent Edge encrypt cookies with App-Bound
+  Encryption, so `cookies.txt` is the reliable option there.
+- **PO Token generator** integrates `Brainicism/bgutil-ytdlp-pot-provider`:
+  Ritsu can download and manage the local Node.js server (bound to `127.0.0.1`,
+  stopped when Ritsu exits) and the matching yt-dlp plugin, or connect to an
+  external `bgutil` server such as Docker or another machine on your LAN. When
+  Deno 2.3+ or Node.js 22+ is installed on your `PATH`, Ritsu also passes it to
+  `yt-dlp` automatically on YouTube.
+
 ### Updates
 
 A few seconds after it starts, Ritsu looks for a newer version. When there is
@@ -315,7 +335,9 @@ one, Settings gets a dot, and its About section offers "Download and
 install". Nothing is downloaded before that. The installer that comes down is
 checked against a signature first, then replaces the app and starts the new
 version; a progress bar shows while it installs. The look can be turned off
-in the same place.
+in the same place. On the first launch after updating, a **What's new** dialog
+summarises what changed since your previous version; you can also open it
+anytime from **Settings → About → What's new**.
 
 ## 🧩 Browser extension
 

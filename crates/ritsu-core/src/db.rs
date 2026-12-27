@@ -132,6 +132,7 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Job> {
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         finished_at: row.get("finished_at")?,
+        wait_sec: None,
         probe_pending: row.get::<_, i64>("probe_pending")? != 0,
         cover_mark: None,
         file_location: None,

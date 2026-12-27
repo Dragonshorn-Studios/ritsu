@@ -51,6 +51,19 @@ describe('what became of a finished download', () => {
     expect(probing('https://on.soundcloud.com/qdzBWHKcafdYwHWW7')).toBe('Looking up the track');
     expect(probing('https://youtu.be/abc')).toBe('Looking up the video');
   });
+
+  it('describes a queued slow-mode wait countdown and validates waitSec bounds', () => {
+    expect(describeJob({ ...done, status: 'queued', waitSec: undefined })).toBe('Waiting in the queue');
+    expect(describeJob({ ...done, status: 'queued', waitSec: 0 })).toBe('Waiting in the queue');
+    expect(describeJob({ ...done, status: 'queued', waitSec: 14 })).toBe('Slowing down for YouTube · 14s left');
+    expect(describeJob({ ...done, status: 'probing', waitSec: 14 })).toBe('Looking up the video');
+
+    expect(jobSchema.safeParse({ ...done, status: 'queued', waitSec: 14 }).success).toBe(true);
+    expect(jobSchema.safeParse({ ...done, status: 'queued', waitSec: 0 }).success).toBe(true);
+    expect(jobSchema.safeParse({ ...done, status: 'queued', waitSec: -1 }).success).toBe(false);
+    expect(jobSchema.safeParse({ ...done, status: 'queued', waitSec: 1.5 }).success).toBe(false);
+    expect(jobSchema.safeParse({ ...done, status: 'queued', waitSec: 3601 }).success).toBe(false);
+  });
 });
 
 describe('trackWord', () => {

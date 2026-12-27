@@ -8,8 +8,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,15 +17,18 @@ use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::config::AudioQuality;
+use crate::config::{AudioQuality, CookieMode, YouTubeCookies};
 use crate::error::{Error, Result};
 use crate::metadata;
 use crate::model::{OriginalArtistCandidate, PlaylistInfo, ProbeResult};
+use crate::pacer;
+use crate::pot;
 use crate::process;
 use crate::util::{
     classify_url, is_soundcloud_artwork, is_soundcloud_link, is_youtube_link, playlist_in_link,
     site_of, Site, UrlKind,
 };
+use crate::youtube_auth::{format_cookies_from_browser, JsRuntimeInfo};
 
 /// Marks the progress lines asked for with `--progress-template`, so they
 /// cannot be confused with yt-dlp's ordinary output.
@@ -37,13 +39,65 @@ const PROGRESS_TEMPLATE: &str =
 static ANSI: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid regex"));
 
-/// The two tools a download needs.
+/// Per-command options passed to `yt-dlp` for YouTube links only. SoundCloud
+/// commands never receive cookies, PO token settings, or YouTube slow-mode
+/// sleep flags.
+#[derive(Debug, Clone, Default)]
+pub struct YouTubeOptions {
+    pub cookies: YouTubeCookies,
+    pub slow_mode: bool,
+    pub js_runtime: Option<JsRuntimeInfo>,
+    pub plugins_dir: Option<PathBuf>,
+    pub po_token_url: Option<String>,
+}
+
+/// The tools a download needs, plus optional YouTube access settings.
 #[derive(Debug, Clone)]
 pub struct YtDlp {
     pub exe: PathBuf,
     /// The folder holding `ffmpeg.exe` and its DLLs, handed to yt-dlp with
     /// `--ffmpeg-location` so the process PATH does not matter.
     pub ffmpeg_dir: PathBuf,
+    /// Optional YouTube cookies, JS runtime, PO Token server, and slow-mode flags.
+    pub youtube: YouTubeOptions,
+}
+
+/// The first yt-dlp that takes `--js-runtimes`: the release that made a
+/// JavaScript runtime a requirement. One older refuses the option.
+const JS_RUNTIMES_SINCE: (u32, u32, u32) = (2025, 11, 12);
+
+/// Whether a yt-dlp at `version`, as `--version` prints it, takes
+/// `--js-runtimes`. One whose version is not known does not get the option.
+pub fn takes_js_runtimes(version: &str) -> bool {
+    let mut numbers = version.trim().split('.').map(|part| {
+        part.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+    });
+    let parsed = (
+        numbers.next().and_then(|n| n.parse().ok()),
+        numbers.next().and_then(|n| n.parse().ok()),
+        numbers.next().and_then(|n| n.parse().ok()),
+    );
+    match parsed {
+        (Some(a), Some(b), Some(c)) => (a, b, c) >= JS_RUNTIMES_SINCE,
+        _ => false,
+    }
+}
+
+impl YtDlp {
+    pub fn new(exe: PathBuf, ffmpeg_dir: PathBuf) -> Self {
+        Self {
+            exe,
+            ffmpeg_dir,
+            youtube: YouTubeOptions::default(),
+        }
+    }
+
+    pub fn with_youtube_options(mut self, youtube: YouTubeOptions) -> Self {
+        self.youtube = youtube;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -64,9 +118,10 @@ pub struct DownloadProgress {
     pub stage: Stage,
 }
 
-/// A flag the worker sets to make a running download kill its child process.
+/// A flag the worker sets to make a running download (or slow-mode wait)
+/// stop immediately.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<(Mutex<bool>, Condvar)>);
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -74,11 +129,26 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (lock, cvar) = &*self.0;
+        *lock.lock().expect("cancel lock") = true;
+        cvar.notify_all();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        *self.0 .0.lock().expect("cancel lock")
+    }
+
+    /// Waits up to `timeout` or until cancelled. Returns `true` if cancelled.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.0;
+        let guard = lock.lock().expect("cancel lock");
+        if *guard {
+            return true;
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |cancelled| !*cancelled)
+            .expect("cancel lock");
+        *guard
     }
 }
 
@@ -191,14 +261,73 @@ fn pick_output(dir: &Path) -> Result<DownloadOutput> {
 }
 
 impl YtDlp {
-    /// A ready-to-run yt-dlp with its standard options. It is asked to write
-    /// UTF-8, whatever the machine's code page: writing in that, it drops
-    /// every character the page has no byte for, and says nothing of it.
+    /// A ready-to-run yt-dlp with its standard options (no site-specific
+    /// YouTube options — use [`command_for`] for probes and downloads). It is
+    /// asked to write UTF-8, whatever the machine's code page: writing in
+    /// that, it drops every character the page has no byte for, and says
+    /// nothing of it.
     pub fn command(&self) -> std::process::Command {
         let mut command = process::base_command(&self.exe);
         command
             .args(["--no-warnings", "--encoding", "utf-8", "--ffmpeg-location"])
             .arg(&self.ffmpeg_dir);
+        command
+    }
+
+    /// A ready-to-run yt-dlp configured for `url`: adds YouTube cookies, JS
+    /// runtime, PO Token plugin/server, and slow-mode sleep flags only for
+    /// YouTube (and non-SoundCloud) links.
+    pub fn command_for(&self, url: &str) -> std::process::Command {
+        let mut command = self.command();
+        if leads_to_soundcloud(url) {
+            return command;
+        }
+        let opts = &self.youtube;
+        if let Some(rt) = opts.js_runtime.as_ref().filter(|rt| rt.supported) {
+            command
+                .arg("--js-runtimes")
+                .arg(format!("{}:{}", rt.kind.yt_dlp_name(), rt.path));
+        }
+        match opts.cookies.mode {
+            CookieMode::Off => {}
+            CookieMode::Browser => {
+                if let Some(browser) = opts.cookies.browser {
+                    let spec = format_cookies_from_browser(
+                        browser,
+                        opts.cookies.profile.as_deref(),
+                        opts.cookies.container.as_deref(),
+                    );
+                    command.arg("--cookies-from-browser").arg(spec);
+                }
+            }
+            CookieMode::File => {
+                if let Some(path) = opts
+                    .cookies
+                    .file_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    command.arg("--cookies").arg(path);
+                }
+            }
+        }
+        if let Some(base_url) = opts
+            .po_token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(plugins_dir) = opts.plugins_dir.as_ref() {
+                command.arg("--plugin-dirs").arg(plugins_dir);
+            }
+            command
+                .arg("--extractor-args")
+                .arg(format!("youtubepot-bgutilhttp:base_url={base_url}"));
+        }
+        if opts.slow_mode {
+            command.args(pacer::YTDLP_SLEEP_ARGS);
+        }
         command
     }
 
@@ -209,6 +338,21 @@ impl YtDlp {
             Duration::from_secs(60),
             "Reading the yt-dlp version",
         )?;
+        Ok(out.trim().to_string())
+    }
+
+    /// Lightweight extraction test (`--simulate --no-playlist`) for verifying
+    /// that cookies, PO token server, and YouTube access succeed for `url`.
+    pub fn simulate_youtube(&self, url: &str) -> Result<String> {
+        let mut command = self.command_for(url);
+        command.args(["--no-playlist", "--simulate", "--print", "%(id)s"]);
+        command.arg(url);
+        let out = process::capture(
+            &mut command,
+            Duration::from_secs(45),
+            "Testing YouTube access",
+        )
+        .map_err(|error| refused(url, error))?;
         Ok(out.trim().to_string())
     }
 
@@ -227,7 +371,7 @@ impl YtDlp {
 
     /// What asks yt-dlp to describe a link: the link itself goes last.
     fn description(&self, url: &str, shallow: bool) -> std::process::Command {
-        let mut command = self.command();
+        let mut command = self.command_for(url);
         command.args(["--no-playlist", "--dump-single-json"]);
         if shallow {
             command.arg("--flat-playlist");
@@ -239,7 +383,7 @@ impl YtDlp {
     /// What asks yt-dlp to list a SoundCloud set, each track looked up, up
     /// to `limit` of them.
     fn set_description(&self, url: &str, limit: usize) -> std::process::Command {
-        let mut command = self.command();
+        let mut command = self.command_for(url);
         command.args(["--playlist-end", &limit.to_string(), "--dump-single-json"]);
         command.arg(url);
         command
@@ -272,7 +416,7 @@ impl YtDlp {
         playlist_listed(
             url,
             process::capture(
-                self.command()
+                self.command_for(url)
                     .args([
                         "--flat-playlist",
                         "--playlist-end",
@@ -455,7 +599,7 @@ impl YtDlp {
     ) -> std::process::Command {
         let temp_path = format!("temp:{}", into_dir.display());
         let output = format!("{}/%(id)s.%(ext)s", into_dir.display());
-        let mut command = self.command();
+        let mut command = self.command_for(url);
         command
             .args([
                 "--no-playlist",
@@ -489,7 +633,40 @@ impl YtDlp {
 
     /// Downloads the best audio of one track, converts it to MP3 and writes
     /// both into `into_dir`. Progress is reported through `on_progress`.
+    /// When a PO Token server is configured and YouTube returns HTTP 403,
+    /// invalidates the cached integrity token once and retries.
     pub fn download(
+        &self,
+        url: &str,
+        into_dir: &Path,
+        quality: AudioQuality,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(DownloadProgress),
+    ) -> Result<DownloadOutput> {
+        match self.download_once(url, into_dir, quality, cancel, on_progress) {
+            Ok(output) => Ok(output),
+            Err(error)
+                if !leads_to_soundcloud(url)
+                    && !cancel.is_cancelled()
+                    && pot::is_youtube_403(&error.message)
+                    && self.youtube.po_token_url.is_some() =>
+            {
+                if let Some(base_url) = self.youtube.po_token_url.as_deref() {
+                    log::info!("YouTube returned 403 with a PO Token; invalidating token and retrying once");
+                    pot::invalidate_integrity_token(base_url);
+                }
+                if cancel.is_cancelled() {
+                    return Err(Error::cancelled());
+                }
+                let _ = fs::remove_dir_all(into_dir);
+                fs::create_dir_all(into_dir)?;
+                self.download_once(url, into_dir, quality, cancel, on_progress)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn download_once(
         &self,
         url: &str,
         into_dir: &Path,
@@ -744,9 +921,8 @@ fn refused(url: &str, error: Error) -> Error {
 }
 
 /// Said when YouTube asks for a sign-in to show that the one asking is not
-/// a bot. YouTube does not say how long it keeps the check; Ritsu does not
-/// sign in to YouTube, so it cannot pass it.
-const YOUTUBE_ASKS_TO_SIGN_IN: &str = "YouTube refuses this network's address until someone signs in to show that it is not a bot asking. Ritsu does not sign in to YouTube. The check usually lifts by itself after a while: try again later.";
+/// a bot. Points the user directly at Ritsu's YouTube setup options.
+const YOUTUBE_ASKS_TO_SIGN_IN: &str = "YouTube asked to confirm this network is not a bot. Open Settings → YouTube (or the YouTube setup wizard) to enable slow mode, browser cookies, or a PO Token generator, then try again.";
 
 /// Ritsu's words for what yt-dlp reports of a link to YouTube. Its message
 /// carries YouTube's own reason, "Sign in to confirm you're not a bot", with
@@ -850,10 +1026,98 @@ mod tests {
 
     /// A yt-dlp that is never run: only for what it would be asked.
     fn described() -> YtDlp {
-        YtDlp {
-            exe: PathBuf::from("C:/engine/yt-dlp.exe"),
-            ffmpeg_dir: PathBuf::from("C:/engine/ffmpeg"),
+        YtDlp::new(
+            PathBuf::from("C:/engine/yt-dlp.exe"),
+            PathBuf::from("C:/engine/ffmpeg"),
+        )
+    }
+
+    #[test]
+    fn youtube_options_apply_only_to_youtube_never_soundcloud() {
+        let ytdlp = described().with_youtube_options(YouTubeOptions {
+            cookies: YouTubeCookies {
+                mode: CookieMode::Browser,
+                browser: Some(crate::config::CookieBrowser::Firefox),
+                profile: Some("abc.default-release".into()),
+                container: None,
+                file_path: None,
+            },
+            slow_mode: true,
+            js_runtime: Some(JsRuntimeInfo {
+                kind: crate::youtube_auth::JsRuntimeKind::Node,
+                path: "C:\\Program Files\\nodejs\\node.exe".into(),
+                version: "v24.14.1".into(),
+                supported: true,
+                problem: None,
+            }),
+            plugins_dir: Some(PathBuf::from("C:/engine/plugins")),
+            po_token_url: Some("http://127.0.0.1:4416".into()),
+        });
+
+        let yt_args = words(&ytdlp.command_for("https://www.youtube.com/watch?v=abc"));
+        assert!(
+            yt_args
+                .windows(2)
+                .any(|p| p[0] == "--js-runtimes"
+                    && p[1] == "node:C:\\Program Files\\nodejs\\node.exe")
+        );
+        assert!(yt_args
+            .windows(2)
+            .any(|p| p[0] == "--cookies-from-browser" && p[1] == "firefox:abc.default-release"));
+        assert!(yt_args
+            .windows(2)
+            .any(|p| p[0] == "--plugin-dirs" && p[1] == "C:/engine/plugins"));
+        assert!(yt_args.windows(2).any(|p| p[0] == "--extractor-args"
+            && p[1] == "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"));
+        assert!(yt_args
+            .windows(2)
+            .any(|p| p[0] == "--sleep-requests" && p[1] == "1.5"));
+
+        let sc_args = words(&ytdlp.command_for("https://soundcloud.com/forss/flickermood"));
+        for forbidden in [
+            "--js-runtimes",
+            "--cookies-from-browser",
+            "--cookies",
+            "--plugin-dirs",
+            "--extractor-args",
+            "--sleep-requests",
+            "--sleep-interval",
+        ] {
+            assert!(
+                !sc_args.contains(&forbidden.to_string()),
+                "SoundCloud command must not contain {forbidden}: {sc_args:?}"
+            );
         }
+    }
+
+    #[test]
+    fn only_a_yt_dlp_new_enough_is_offered_a_js_runtime() {
+        assert!(!takes_js_runtimes("2025.11.05"));
+        assert!(takes_js_runtimes("2025.11.12"));
+        assert!(takes_js_runtimes("2026.11.23"));
+        // A nightly build names its release first.
+        assert!(takes_js_runtimes("2026.11.24.101010-gabcdef0"));
+        // Not a version at all: the option is kept back.
+        assert!(!takes_js_runtimes("garbage"));
+        assert!(!takes_js_runtimes(""));
+    }
+
+    #[test]
+    fn cancel_token_wakes_wait_timeout_immediately() {
+        let token = CancelToken::new();
+        let clone = token.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            clone.cancel();
+        });
+        let start = Instant::now();
+        let cancelled = token.wait_timeout(Duration::from_secs(10));
+        handle.join().unwrap();
+        assert!(cancelled);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancel should wake slow-mode sleep immediately"
+        );
     }
 
     /// That a command asks yt-dlp for UTF-8, in which it keeps every

@@ -6,6 +6,32 @@ export type AudioQuality = 'vbr0' | 'k320' | 'k192' | 'k128';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
+export type CookieMode = 'off' | 'browser' | 'file';
+
+export type CookieBrowser =
+  | 'firefox'
+  | 'chrome'
+  | 'edge'
+  | 'brave'
+  | 'vivaldi'
+  | 'opera'
+  | 'chromium';
+
+export interface YouTubeCookies {
+  mode: CookieMode;
+  browser: CookieBrowser | null;
+  profile: string | null;
+  container: string | null;
+  filePath: string | null;
+}
+
+export type PoTokenMode = 'off' | 'managedNode' | 'external';
+
+export interface PoTokenSettings {
+  mode: PoTokenMode;
+  externalUrl: string;
+}
+
 export interface Settings {
   /** The music library folder, or `null` until the user picks one. */
   libraryDir: string | null;
@@ -23,6 +49,12 @@ export interface Settings {
   saveAlbumArtFile: boolean;
   /** Look for a newer version of Ritsu shortly after the app starts. */
   checkForUpdates: boolean;
+  /** Pace YouTube requests and pause between consecutive tracks in an album. */
+  youtubeSlowMode: boolean;
+  /** Optional browser or cookies.txt sign-in for YouTube. */
+  youtubeCookies: YouTubeCookies;
+  /** Optional PO Token generator for YouTube. */
+  youtubePoToken: PoTokenSettings;
 }
 
 /** What taking downloads off the list came to. */
@@ -226,4 +258,86 @@ export interface AlbumEdit {
   files: number;
   /** The album's folder afterwards, in case its tracks were re-filed. */
   albumPath: string;
+}
+
+// -- YouTube access & What's New ---------------------------------------------
+
+export type JsRuntimeKind = 'deno' | 'node';
+
+export interface JsRuntimeInfo {
+  kind: JsRuntimeKind;
+  path: string;
+  version: string;
+  /** True when the runtime meets yt-dlp's minimum version (Deno >= 2.3, Node >= 22). */
+  supported: boolean;
+  /** Why it is on PATH but could not be asked for its version: it is installed and does not run. */
+  problem: string | null;
+}
+
+export interface BrowserProfile {
+  browser: CookieBrowser;
+  /** Directory or profile name passed to yt-dlp `--cookies-from-browser`. */
+  id: string;
+  /** Human-friendly profile name for display. */
+  label: string;
+  isDefault: boolean;
+}
+
+export interface PoPingResult {
+  reachable: boolean;
+  version: string | null;
+  uptimeSec: number | null;
+  error: string | null;
+}
+
+export interface PoTokenStatus {
+  pinnedVersion: string;
+  pluginInstalled: boolean;
+  pluginPath: string;
+  serverInstalled: boolean;
+  serverDir: string;
+  managedRunning: boolean;
+  managedUrl: string | null;
+  busy: boolean;
+  lastError: string | null;
+}
+
+export type PotPhase = 'download' | 'verify' | 'extract' | 'npm' | 'build' | 'done' | 'failed';
+
+export interface PotProgress {
+  target: 'plugin' | 'server';
+  phase: PotPhase;
+  message: string | null;
+}
+
+export interface YouTubeDiagnostics {
+  node: JsRuntimeInfo | null;
+  deno: JsRuntimeInfo | null;
+  npmAvailable: boolean;
+  jsRuntime: JsRuntimeInfo | null;
+  profiles: BrowserProfile[];
+  pot: PoTokenStatus;
+}
+
+export interface CookiesFileCheck {
+  ok: boolean;
+  youtubeCookies: number;
+  message: string;
+}
+
+export interface YouTubeCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface YouTubeTestResult {
+  ok: boolean;
+  checks: YouTubeCheckItem[];
+}
+
+export interface WhatsNewStatus {
+  currentVersion: string;
+  lastSeenVersion: string | null;
 }

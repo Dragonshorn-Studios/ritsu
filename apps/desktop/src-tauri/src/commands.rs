@@ -15,9 +15,11 @@ use ritsu_core::model::{
     TrackMeta,
 };
 use ritsu_core::musicbrainz::{AlbumMatch, AlbumRelease, ReleaseDetails, TrackMatch};
+use ritsu_core::pot::{PoPingResult, PoTokenStatus};
 use ritsu_core::registration::RegistrationStatus;
-use ritsu_core::service::{AlbumEdit, PlayerStatus, Service, Snapshot};
+use ritsu_core::service::{AlbumEdit, PlayerStatus, Service, Snapshot, WhatsNewStatus};
 use ritsu_core::tags::CoverMark;
+use ritsu_core::youtube_auth::{CookiesFileCheck, YouTubeDiagnostics, YouTubeTestResult};
 use tauri::{Theme, WebviewWindow};
 
 type Core<'a> = tauri::State<'a, Arc<Service>>;
@@ -253,6 +255,77 @@ pub async fn engine_install(kind: String, service: Core<'_>) -> Result<()> {
 #[tauri::command]
 pub async fn engine_check_updates(service: Core<'_>) -> Result<Option<String>> {
     blocking(service.inner(), |service| service.engine_check_updates()).await
+}
+
+#[tauri::command]
+pub async fn youtube_diagnostics(service: Core<'_>) -> Result<YouTubeDiagnostics> {
+    blocking(service.inner(), |service| Ok(service.youtube_diagnostics())).await
+}
+
+#[tauri::command]
+pub async fn pot_status(service: Core<'_>) -> Result<PoTokenStatus> {
+    blocking(service.inner(), |service| Ok(service.pot_status())).await
+}
+
+#[tauri::command]
+pub async fn pot_install_plugin(service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), |service| service.pot_install_plugin()).await
+}
+
+#[tauri::command]
+pub async fn pot_install_server(service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), |service| service.pot_install_server()).await
+}
+
+#[tauri::command]
+pub async fn pot_start(service: Core<'_>) -> Result<PoPingResult> {
+    blocking(service.inner(), |service| service.pot_start()).await
+}
+
+#[tauri::command]
+pub async fn pot_stop(service: Core<'_>) -> Result<PoTokenStatus> {
+    blocking(service.inner(), |service| Ok(service.pot_stop())).await
+}
+
+#[tauri::command]
+pub async fn pot_ping(url: Option<String>, service: Core<'_>) -> Result<PoPingResult> {
+    blocking(service.inner(), move |service| {
+        service.pot_ping(url.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn youtube_check_cookies_file(
+    path: String,
+    service: Core<'_>,
+) -> Result<CookiesFileCheck> {
+    blocking(service.inner(), move |service| {
+        service.youtube_check_cookies_file(&path)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn youtube_test_setup(
+    settings: Settings,
+    test_url: Option<String>,
+    service: Core<'_>,
+) -> Result<YouTubeTestResult> {
+    blocking(service.inner(), move |service| {
+        service.youtube_test_setup(settings, test_url.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn whats_new_status(service: Core<'_>) -> Result<WhatsNewStatus> {
+    blocking(service.inner(), |service| Ok(service.whats_new_status())).await
+}
+
+#[tauri::command]
+pub async fn whats_new_mark_seen(service: Core<'_>) -> Result<()> {
+    blocking(service.inner(), |service| service.whats_new_mark_seen()).await
 }
 
 #[tauri::command]

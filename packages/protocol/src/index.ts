@@ -144,6 +144,11 @@ export const jobSchema = z.object({
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
   finishedAt: z.number().int().nullable(),
+  /**
+   * Seconds left in a YouTube slow-mode pause before this queued job starts.
+   * Absent otherwise, and from an app that predates slow mode.
+   */
+  waitSec: z.number().int().nonnegative().max(3600).optional(),
 });
 export type Job = z.infer<typeof jobSchema>;
 

@@ -19,12 +19,15 @@ import type {
   AlbumDetail,
   AlbumEdit,
   AlbumPatch,
+  CookiesFileCheck,
   CoverSource,
   CoverSweep,
   CoverTarget,
   EngineStatus,
   LibraryTree,
   PlayerStatus,
+  PoPingResult,
+  PoTokenStatus,
   RegistrationStatus,
   Removed,
   Rewritten,
@@ -32,6 +35,9 @@ import type {
   Snapshot,
   ThemeMode,
   UpdateInfo,
+  WhatsNewStatus,
+  YouTubeDiagnostics,
+  YouTubeTestResult,
 } from './types';
 
 export type JobList = 'active' | 'finished';
@@ -98,6 +104,21 @@ export const api = {
   engineStatus: () => invoke<EngineStatus>('get_engine_status'),
   engineInstall: (kind: 'ytdlp' | 'ffmpeg') => invoke<void>('engine_install', { kind }),
   engineCheckUpdates: () => invoke<string | null>('engine_check_updates'),
+
+  youtubeDiagnostics: () => invoke<YouTubeDiagnostics>('youtube_diagnostics'),
+  potStatus: () => invoke<PoTokenStatus>('pot_status'),
+  potInstallPlugin: () => invoke<void>('pot_install_plugin'),
+  potInstallServer: () => invoke<void>('pot_install_server'),
+  potStart: () => invoke<PoPingResult>('pot_start'),
+  potStop: () => invoke<PoTokenStatus>('pot_stop'),
+  potPing: (url?: string) => invoke<PoPingResult>('pot_ping', { url: url ?? null }),
+  youtubeCheckCookiesFile: (path: string) =>
+    invoke<CookiesFileCheck>('youtube_check_cookies_file', { path }),
+  youtubeTestSetup: (settings: Settings, testUrl?: string) =>
+    invoke<YouTubeTestResult>('youtube_test_setup', { settings, testUrl: testUrl ?? null }),
+
+  whatsNewStatus: () => invoke<WhatsNewStatus>('whats_new_status'),
+  whatsNewMarkSeen: () => invoke<void>('whats_new_mark_seen'),
 
   libraryScan: () => invoke<LibraryTree>('library_scan'),
   libraryAlbum: (path: string) => invoke<AlbumDetail>('library_album', { path }),

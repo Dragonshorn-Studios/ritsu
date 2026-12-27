@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 use time::OffsetDateTime;
 
 use ritsu_core::error::{Error, Result};
+use ritsu_core::service::Service;
 
 /// Carries a `DownloadProgress` while the installer is downloaded, and once
 /// more when the download is complete.
@@ -191,6 +192,7 @@ pub async fn update_install(app: AppHandle) -> Result<()> {
     }));
     let seen = Arc::clone(&progress);
     let emitter = app.clone();
+    let survivor = app.clone();
     let mut throttle = Throttle::new(PROGRESS_INTERVAL);
 
     update
@@ -202,12 +204,24 @@ pub async fn update_install(app: AppHandle) -> Result<()> {
             },
             move || {
                 // Runs when the download is complete; the signature is
-                // checked and the installer started right after.
+                // checked and the installer started right after. The
+                // installer ends this process without an exit event, so
+                // what Ritsu owns is stopped here, while it still can be.
+                if let Some(service) = app.try_state::<Arc<Service>>() {
+                    service.shutdown();
+                }
                 let _ = app.emit(PROGRESS_EVENT, completed(last_progress(&progress)));
             },
         )
         .await
         .map_err(update_failed)
+        .inspect_err(|_| {
+            // The installer did not take over after all: Ritsu goes on, and
+            // what was stopped for its sake may start again.
+            if let Some(service) = survivor.try_state::<Arc<Service>>() {
+                service.update_aborted();
+            }
+        })
 }
 
 #[cfg(test)]

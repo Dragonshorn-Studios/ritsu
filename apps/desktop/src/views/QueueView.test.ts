@@ -272,3 +272,22 @@ describe('removing downloads from the list', () => {
     expect(dialog(null)).not.toContain('role="dialog"');
   });
 });
+
+describe('YouTube slow-mode waiting and bot-check recovery in the queue', () => {
+  it('shows the slow-mode countdown on a queued job and offers YouTube setup on a bot-check failure', () => {
+    state.jobs = [
+      job(1, 'queued', { url: 'https://youtu.be/abc', waitSec: 14 }),
+      job(2, 'failed', {
+        url: 'https://youtu.be/def',
+        error: 'YouTube asked to confirm this network is not a bot.',
+      }),
+      job(3, 'failed', {
+        url: 'https://soundcloud.com/forss/gone',
+        error: 'SoundCloud refused this request (403).',
+      }),
+    ];
+    const html = queue();
+    expect(html).toContain('Slowing down for YouTube · 14s left');
+    expect(html.match(/YouTube setup/g)).toHaveLength(1);
+  });
+});
