@@ -281,6 +281,8 @@ export interface BrowserProfile {
   /** Human-friendly profile name for display. */
   label: string;
   isDefault: boolean;
+  /** Whether the profile holds a cookie database. One that does not was never used. */
+  hasCookies: boolean;
 }
 
 export interface PoPingResult {

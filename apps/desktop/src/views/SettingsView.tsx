@@ -39,8 +39,10 @@ import { LAYOUT_TOKENS, renderLayout, validateLayout } from '../lib/layout';
 import { useRitsu, DEFAULT_SETTINGS } from '../lib/ritsu';
 import {
   OPERA_SINGLE_PROFILE,
+  firstProfile,
   needsCookiesFile,
   normalizeServerUrl,
+  profileLabel,
 } from '../lib/youtubeSettings';
 import type {
   AudioQuality,
@@ -860,7 +862,7 @@ function YouTubeSection() {
                 void pickCookiesFile();
                 return;
               }
-              const firstFirefox = diag?.profiles.find((p) => p.browser === 'firefox');
+              const firstFirefox = firstProfile(diag?.profiles ?? [], 'firefox');
               void change({
                 youtubeCookies: {
                   ...yt,
@@ -888,7 +890,7 @@ function YouTubeSection() {
                   value={yt.browser ?? 'firefox'}
                   onChange={(_, data) => {
                     const browser = data.value as CookieBrowser;
-                    const first = diag?.profiles.find((p) => p.browser === browser)?.id ?? null;
+                    const first = firstProfile(diag?.profiles ?? [], browser)?.id ?? null;
                     void change({
                       youtubeCookies: {
                         ...yt,
@@ -920,8 +922,7 @@ function YouTubeSection() {
                   >
                     {browserProfiles.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.label}
-                        {p.isDefault ? ' (default)' : ''}
+                        {profileLabel(p)}
                       </option>
                     ))}
                   </Select>

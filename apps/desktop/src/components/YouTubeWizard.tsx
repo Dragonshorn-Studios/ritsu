@@ -54,7 +54,12 @@ import type {
   YouTubeDiagnostics,
   YouTubeTestResult,
 } from '../lib/types';
-import { OPERA_SINGLE_PROFILE, stopServerOnWizardClose } from '../lib/youtubeSettings';
+import {
+  OPERA_SINGLE_PROFILE,
+  firstProfile,
+  profileLabel,
+  stopServerOnWizardClose,
+} from '../lib/youtubeSettings';
 import { useCommonStyles } from './styles';
 
 const STEPS = [
@@ -560,8 +565,8 @@ export function YouTubeWizard({ open: isOpen, onClose }: YouTubeWizardProps) {
       let browser = cur.youtubeCookies.browser;
       let profile = cur.youtubeCookies.profile;
       if (mode === 'browser' && !browser) {
-        const firstFirefox = profiles.find((p) => p.browser === 'firefox');
-        const firstAny = profiles[0];
+        const firstFirefox = firstProfile(profiles, 'firefox');
+        const firstAny = profiles.find((p) => p.hasCookies) ?? profiles[0];
         if (firstFirefox) {
           browser = 'firefox';
           profile = firstFirefox.id;
@@ -708,7 +713,7 @@ export function YouTubeWizard({ open: isOpen, onClose }: YouTubeWizardProps) {
                         <Body2>
                           {loadingDiag
                             ? '…'
-                            : `${diagnostics?.profiles.filter((p) => p.browser === 'firefox').length ?? 0} Firefox · ${diagnostics?.profiles.filter((p) => p.browser !== 'firefox').length ?? 0} other`}
+                            : `${diagnostics?.profiles.filter((p) => p.browser === 'firefox' && p.hasCookies).length ?? 0} Firefox · ${diagnostics?.profiles.filter((p) => p.browser !== 'firefox' && p.hasCookies).length ?? 0} other`}
                         </Body2>
                         <Caption1 className={common.muted}>
                           Firefox works even while open.
@@ -860,8 +865,7 @@ export function YouTubeWizard({ open: isOpen, onClose }: YouTubeWizardProps) {
                             onChange={(_, data) => {
                               const nextBrowser = data.value as CookieBrowser;
                               const first =
-                                diagnostics?.profiles.find((p) => p.browser === nextBrowser)?.id ??
-                                null;
+                                firstProfile(diagnostics?.profiles ?? [], nextBrowser)?.id ?? null;
                               setDraft((cur) => ({
                                 ...cur,
                                 youtubeCookies: {
@@ -900,8 +904,7 @@ export function YouTubeWizard({ open: isOpen, onClose }: YouTubeWizardProps) {
                                 >
                                   {browserProfiles.map((p) => (
                                     <option key={p.id} value={p.id}>
-                                      {p.label}
-                                      {p.isDefault ? ' (default)' : ''}
+                                      {profileLabel(p)}
                                     </option>
                                   ))}
                                 </Select>
