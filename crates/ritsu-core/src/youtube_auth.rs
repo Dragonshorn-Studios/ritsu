@@ -65,6 +65,9 @@ pub struct BrowserProfile {
     /// Friendly display label.
     pub label: String,
     pub is_default: bool,
+    /// Whether the profile holds a cookie database, where yt-dlp looks for
+    /// one. One that does not was never used, and can be no source of cookies.
+    pub has_cookies: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -247,10 +250,24 @@ pub fn preferred_js_runtime(
     node.filter(|r| r.supported).cloned()
 }
 
+/// The last folder of a path: how `profiles.ini` and yt-dlp name a profile.
+fn last_folder(path: &str) -> Option<&str> {
+    Path::new(path).file_name().and_then(|name| name.to_str())
+}
+
 /// Parses Firefox's `profiles.ini`, returning `(directory_or_path, display_name, is_default)`.
+///
+/// The default is the profile an `[Install...]` section names, which is the
+/// one Firefox opens with. The `Default=1` flag of a `[Profile...]` section
+/// decides only when no install names one: on a PC where Firefox made a
+/// profile and never used it, that one carries the flag, and the other is the
+/// one in use.
 pub fn parse_firefox_profiles_ini(ini: &str) -> Vec<(String, String, bool)> {
     let mut profiles = Vec::new();
+    // What the `[Install...]` sections say Firefox opens with.
+    let mut opened_with = Vec::new();
     let mut in_profile = false;
+    let mut in_install = false;
     let mut name = String::new();
     let mut path = String::new();
     let mut is_relative = true;
@@ -298,10 +315,19 @@ pub fn parse_firefox_profiles_ini(ini: &str) -> Vec<(String, String, bool)> {
             );
             let section = &line[1..line.len() - 1];
             in_profile = section.starts_with("Profile");
+            in_install = section.starts_with("Install");
             name.clear();
             path.clear();
             is_relative = true;
             is_default = false;
+            continue;
+        }
+        if in_install {
+            if let Some((key, val)) = line.split_once('=') {
+                if key.trim() == "Default" {
+                    opened_with.push(val.trim().to_string());
+                }
+            }
             continue;
         }
         if !in_profile {
@@ -325,24 +351,211 @@ pub fn parse_firefox_profiles_ini(ini: &str) -> Vec<(String, String, bool)> {
         is_relative,
         is_default,
     );
+
+    // Whichever an install opens with is the default, flag or no flag.
+    let names = |id: &str, opened: &str| id == opened || last_folder(opened) == Some(id);
+    let in_use = opened_with
+        .iter()
+        .find(|opened| profiles.iter().any(|(id, _, _)| names(id, opened)));
+    if let Some(opened) = in_use {
+        for (id, _, default) in &mut profiles {
+            *default = names(id, opened);
+        }
+    }
     profiles
 }
 
-/// Discovers Firefox profiles from `<roaming>/Mozilla/Firefox`.
-pub fn discover_firefox_profiles_in(roaming_dir: &Path) -> Vec<BrowserProfile> {
-    let base = roaming_dir.join("Mozilla").join("Firefox");
-    let profiles_dir = base.join("Profiles");
-    let ini_path = base.join("profiles.ini");
+/// Whether a folder holds a Firefox cookie database, where yt-dlp looks for
+/// one: in the folder, or in a folder of its own inside it.
+fn holds_firefox_cookies(dir: &Path) -> bool {
+    let holds = |dir: &Path| dir.join("cookies.sqlite").is_file();
+    holds(dir) || a_subfolder_holds(dir, &holds) || a_subfolder_holds(&dir.join("Profiles"), &holds)
+}
+
+/// Whether a folder holds the cookie database of a Chromium browser: in its
+/// `Network` folder, and before that beside its other files.
+fn holds_chromium_cookies(dir: &Path) -> bool {
+    dir.join("Network").join("Cookies").is_file() || dir.join("Cookies").is_file()
+}
+
+/// Whether a folder directly under `dir` is one `holds` says yes of.
+fn a_subfolder_holds(dir: &Path, holds: &dyn Fn(&Path) -> bool) -> bool {
+    fs::read_dir(dir)
+        .map(|entries| entries.flatten().any(|entry| holds(&entry.path())))
+        .unwrap_or(false)
+}
+
+/// Firefox's folders on this PC, each holding `profiles.ini` and `Profiles`:
+/// of a normal install, and of the Microsoft Store's, which yt-dlp reads as well.
+fn firefox_folders() -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    if let Some(roaming) = env::var_os("APPDATA") {
+        folders.push(PathBuf::from(roaming).join("Mozilla").join("Firefox"));
+    }
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        folders.push(
+            PathBuf::from(local)
+                .join("Packages")
+                .join("Mozilla.Firefox_n80bbvh6b1yt2")
+                .join("LocalCache")
+                .join("Roaming")
+                .join("Mozilla")
+                .join("Firefox"),
+        );
+    }
+    folders
+}
+
+/// Where a Chromium browser keeps its profiles on this PC. Opera's is the one
+/// folder yt-dlp reads, as it has no profiles.
+fn chromium_dir(browser: CookieBrowser) -> Option<PathBuf> {
+    match browser {
+        CookieBrowser::Firefox => None,
+        CookieBrowser::Opera => Some(
+            PathBuf::from(env::var_os("APPDATA")?)
+                .join("Opera Software")
+                .join("Opera Stable"),
+        ),
+        other => {
+            let local = PathBuf::from(env::var_os("LOCALAPPDATA")?);
+            let dir = match other {
+                CookieBrowser::Chrome => local.join("Google").join("Chrome").join("User Data"),
+                CookieBrowser::Edge => local.join("Microsoft").join("Edge").join("User Data"),
+                CookieBrowser::Brave => local
+                    .join("BraveSoftware")
+                    .join("Brave-Browser")
+                    .join("User Data"),
+                CookieBrowser::Vivaldi => local.join("Vivaldi").join("User Data"),
+                CookieBrowser::Chromium => local.join("Chromium").join("User Data"),
+                _ => return None,
+            };
+            Some(dir)
+        }
+    }
+}
+
+/// Whether `profile` of `browser` holds a cookie database, looked for where
+/// yt-dlp looks for it (`yt_dlp/cookies.py` at 2026.11.23): Firefox keeps
+/// `cookies.sqlite` in the profile's folder, the Chromium family a file named
+/// `Cookies` in the profile's `Network` folder, and before that beside its
+/// other files. Only whether the file is there is asked; nothing of it is
+/// read. With no profile named, whether any of the browser's does.
+pub fn profile_has_cookies(browser: CookieBrowser, profile: Option<&str>) -> bool {
+    holds_cookies(
+        browser,
+        profile,
+        &firefox_folders(),
+        chromium_dir(browser).as_deref(),
+    )
+}
+
+/// [`profile_has_cookies`] on folders given, so that it can be run by a test.
+fn holds_cookies(
+    browser: CookieBrowser,
+    profile: Option<&str>,
+    firefox_folders: &[PathBuf],
+    chromium_dir: Option<&Path>,
+) -> bool {
+    let named = profile.map(str::trim).filter(|p| !p.is_empty());
+    if browser == CookieBrowser::Firefox {
+        if let Some(own) = named.filter(|p| Path::new(p).is_absolute()) {
+            return holds_firefox_cookies(Path::new(own));
+        }
+        let folders: Vec<PathBuf> = match named {
+            // Looked for in each install's, as yt-dlp does.
+            Some(profile) => firefox_folders
+                .iter()
+                .map(|folder| folder.join("Profiles").join(profile))
+                .collect(),
+            None => firefox_folders
+                .iter()
+                .map(|folder| folder.join("Profiles"))
+                .collect(),
+        };
+        return folders.iter().any(|dir| holds_firefox_cookies(dir));
+    }
+    let Some(root) = chromium_dir else {
+        return false;
+    };
+    if browser == CookieBrowser::Opera {
+        return holds_chromium_cookies(root);
+    }
+    let Some(profile) = named else {
+        return holds_chromium_cookies(root) || a_subfolder_holds(root, &holds_chromium_cookies);
+    };
+    let own = Path::new(profile);
+    let dir = if own.is_absolute() {
+        own.to_path_buf()
+    } else {
+        root.join(profile)
+    };
+    holds_chromium_cookies(&dir)
+}
+
+/// Discovers Firefox's profiles in `folders` (its `Mozilla/Firefox` folders):
+/// from `profiles.ini` where there is one, from the folders otherwise. Each
+/// says whether it holds cookies ([`BrowserProfile::has_cookies`]). Those
+/// with cookies come first, the default among them first of all.
+pub fn discover_firefox_profiles_in(folders: &[PathBuf]) -> Vec<BrowserProfile> {
+    let profile_roots = || folders.iter().map(|folder| folder.join("Profiles"));
+    let directory_of = |id: &str| {
+        let own = Path::new(id).to_path_buf();
+        if own.is_dir() {
+            return Some(own);
+        }
+        profile_roots()
+            .map(|root| root.join(id))
+            .find(|dir| dir.is_dir())
+    };
 
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-
-    if let Ok(ini) = fs::read_to_string(&ini_path) {
+    for folder in folders {
+        let Ok(ini) = fs::read_to_string(folder.join("profiles.ini")) else {
+            continue;
+        };
         for (id, label, is_default) in parse_firefox_profiles_ini(&ini) {
-            let exists = profiles_dir.join(&id).is_dir() || Path::new(&id).is_dir();
-            if exists && seen.insert(id.clone()) {
+            let Some(dir) = directory_of(&id) else {
+                continue;
+            };
+            if seen.insert(id.clone()) {
                 out.push(BrowserProfile {
                     browser: CookieBrowser::Firefox,
+                    id,
+                    label,
+                    is_default,
+                    has_cookies: holds_firefox_cookies(&dir),
+                });
+            }
+        }
+    }
+
+    if out.is_empty() {
+        let mut dirs = Vec::new();
+        for root in profile_roots() {
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        if let Ok(id) = entry.file_name().into_string() {
+                            dirs.push((root.clone(), id));
+                        }
+                    }
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.1.cmp(&b.1));
+        for (root, id) in dirs {
+            if seen.insert(id.clone()) {
+                let label = id
+                    .split_once('.')
+                    .map(|(_, rest)| rest)
+                    .filter(|rest| !rest.is_empty())
+                    .unwrap_or(&id)
+                    .to_string();
+                let is_default = id.to_ascii_lowercase().contains("default-release");
+                out.push(BrowserProfile {
+                    browser: CookieBrowser::Firefox,
+                    has_cookies: holds_firefox_cookies(&root.join(&id)),
                     id,
                     label,
                     is_default,
@@ -351,40 +564,17 @@ pub fn discover_firefox_profiles_in(roaming_dir: &Path) -> Vec<BrowserProfile> {
         }
     }
 
-    if out.is_empty() && profiles_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&profiles_dir) {
-            let mut dirs: Vec<String> = entries
-                .flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect();
-            dirs.sort();
-            for id in dirs {
-                if seen.insert(id.clone()) {
-                    let label = id
-                        .split_once('.')
-                        .map(|(_, rest)| rest)
-                        .filter(|rest| !rest.is_empty())
-                        .unwrap_or(&id)
-                        .to_string();
-                    let is_default = id.to_ascii_lowercase().contains("default-release");
-                    out.push(BrowserProfile {
-                        browser: CookieBrowser::Firefox,
-                        id,
-                        label,
-                        is_default,
-                    });
-                }
-            }
-        }
-    }
-
-    // Put the default profile first.
-    out.sort_by(|a, b| b.is_default.cmp(&a.is_default).then(a.label.cmp(&b.label)));
+    out.sort_by(|a, b| {
+        b.has_cookies
+            .cmp(&a.has_cookies)
+            .then(b.is_default.cmp(&a.is_default))
+            .then(a.label.cmp(&b.label))
+    });
     out
 }
 
-/// Discovers Chromium-family profiles inside a browser's User Data directory.
+/// Discovers Chromium-family profiles inside a browser's User Data directory,
+/// each saying whether it holds cookies, those that do coming first.
 pub fn discover_chromium_profiles_in(
     browser: CookieBrowser,
     user_data_dir: &Path,
@@ -406,7 +596,8 @@ pub fn discover_chromium_profiles_in(
         let b_def = b == "Default";
         b_def.cmp(&a_def).then(a.cmp(b))
     });
-    dirs.into_iter()
+    let mut out: Vec<BrowserProfile> = dirs
+        .into_iter()
         .map(|id| {
             let is_default = id == "Default";
             let label = if is_default {
@@ -416,48 +607,34 @@ pub fn discover_chromium_profiles_in(
             };
             BrowserProfile {
                 browser,
+                has_cookies: holds_chromium_cookies(&user_data_dir.join(&id)),
                 id,
                 label,
                 is_default,
             }
         })
-        .collect()
+        .collect();
+    out.sort_by(|a, b| {
+        b.has_cookies
+            .cmp(&a.has_cookies)
+            .then(b.is_default.cmp(&a.is_default))
+            .then(a.label.cmp(&b.label))
+    });
+    out
 }
 
-/// Discovers installed browser profiles across Firefox and Chromium browsers.
+/// Discovers the browser profiles on this PC that can be a source of cookies,
+/// for the setup wizard and Settings to offer.
 pub fn discover_browser_profiles() -> Vec<BrowserProfile> {
-    let mut profiles = Vec::new();
-    if let Some(roaming) = env::var_os("APPDATA") {
-        profiles.extend(discover_firefox_profiles_in(Path::new(&roaming)));
-    }
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        let local = Path::new(&local);
-        let chromium_dirs = [
-            (
-                CookieBrowser::Chrome,
-                local.join("Google").join("Chrome").join("User Data"),
-            ),
-            (
-                CookieBrowser::Edge,
-                local.join("Microsoft").join("Edge").join("User Data"),
-            ),
-            (
-                CookieBrowser::Brave,
-                local
-                    .join("BraveSoftware")
-                    .join("Brave-Browser")
-                    .join("User Data"),
-            ),
-            (
-                CookieBrowser::Vivaldi,
-                local.join("Vivaldi").join("User Data"),
-            ),
-            (
-                CookieBrowser::Chromium,
-                local.join("Chromium").join("User Data"),
-            ),
-        ];
-        for (browser, dir) in chromium_dirs {
+    let mut profiles = discover_firefox_profiles_in(&firefox_folders());
+    for browser in [
+        CookieBrowser::Chrome,
+        CookieBrowser::Edge,
+        CookieBrowser::Brave,
+        CookieBrowser::Vivaldi,
+        CookieBrowser::Chromium,
+    ] {
+        if let Some(dir) = chromium_dir(browser) {
             profiles.extend(discover_chromium_profiles_in(browser, &dir));
         }
     }
@@ -657,6 +834,12 @@ mod tests {
         assert_eq!(preferred_js_runtime(None, Some(&old_node)), None);
     }
 
+    fn firefox_folder(root: &Path) -> PathBuf {
+        let folder = root.join("Mozilla").join("Firefox");
+        fs::create_dir_all(folder.join("Profiles")).unwrap();
+        folder
+    }
+
     #[test]
     fn parses_firefox_profiles_ini_and_discovers_directories() {
         let ini = "\
@@ -689,15 +872,247 @@ Path=Profiles/xyz789.music
         );
 
         let dir = tempfile::TempDir::new().unwrap();
-        let ff = dir.path().join("Mozilla").join("Firefox");
-        fs::create_dir_all(ff.join("Profiles").join("abc123.default-release")).unwrap();
-        fs::write(ff.join("profiles.ini"), ini).unwrap();
+        let firefox = firefox_folder(dir.path());
+        fs::create_dir_all(firefox.join("Profiles").join("abc123.default-release")).unwrap();
+        fs::write(firefox.join("profiles.ini"), ini).unwrap();
 
-        let found = discover_firefox_profiles_in(dir.path());
+        let found = discover_firefox_profiles_in(&[firefox]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].browser, CookieBrowser::Firefox);
         assert_eq!(found[0].id, "abc123.default-release");
         assert!(found[0].is_default);
+        // Its folder was made here and holds no cookie database: so it is said.
+        assert!(!found[0].has_cookies);
+    }
+
+    #[test]
+    fn the_profile_firefox_opens_with_is_the_default_not_one_it_never_used() {
+        // As a PC has it after a while: a profile Firefox made and never used,
+        // which carries the Default flag, and the one it opens with.
+        let ini = "\
+[Install308046B0AF4A39CB]
+Default=Profiles/jy6e5ydt.default-release
+Locked=1
+
+[Profile1]
+Name=default
+IsRelative=1
+Path=Profiles/eeitq2bu.default
+Default=1
+
+[Profile0]
+Name=default-release
+IsRelative=1
+Path=Profiles/jy6e5ydt.default-release
+";
+        let parsed = parse_firefox_profiles_ini(ini);
+        let is_default = |id: &str| {
+            parsed
+                .iter()
+                .find(|(profile, _, _)| profile == id)
+                .map(|(_, _, default)| *default)
+        };
+        assert_eq!(is_default("jy6e5ydt.default-release"), Some(true));
+        assert_eq!(is_default("eeitq2bu.default"), Some(false));
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let firefox = firefox_folder(dir.path());
+        let folders = [firefox.clone()];
+        let profiles = firefox.join("Profiles");
+        fs::create_dir_all(profiles.join("eeitq2bu.default")).unwrap();
+        fs::create_dir_all(profiles.join("jy6e5ydt.default-release")).unwrap();
+        fs::write(firefox.join("profiles.ini"), ini).unwrap();
+        // Whether it is there is all that is asked of a cookie database.
+        fs::write(
+            profiles
+                .join("jy6e5ydt.default-release")
+                .join("cookies.sqlite"),
+            b"",
+        )
+        .unwrap();
+
+        let found = discover_firefox_profiles_in(&folders);
+        // The one in use comes first, and is the default.
+        assert_eq!(found[0].id, "jy6e5ydt.default-release");
+        assert!(found[0].is_default && found[0].has_cookies);
+        // The other is still said, as what it is.
+        assert_eq!(found[1].id, "eeitq2bu.default");
+        assert!(!found[1].is_default && !found[1].has_cookies);
+        assert!(!holds_cookies(
+            CookieBrowser::Firefox,
+            Some("eeitq2bu.default"),
+            &folders,
+            None
+        ));
+        assert!(holds_cookies(
+            CookieBrowser::Firefox,
+            Some("jy6e5ydt.default-release"),
+            &folders,
+            None
+        ));
+        // Named by no one, any profile of Firefox's will do.
+        assert!(holds_cookies(CookieBrowser::Firefox, None, &folders, None));
+
+        // With no install saying so, the flag decides.
+        let flagged = ini.replace("Default=Profiles/jy6e5ydt.default-release\n", "");
+        let parsed = parse_firefox_profiles_ini(&flagged);
+        let is_default = |id: &str| {
+            parsed
+                .iter()
+                .find(|(profile, _, _)| profile == id)
+                .map(|(_, _, default)| *default)
+        };
+        assert_eq!(is_default("eeitq2bu.default"), Some(true));
+        assert_eq!(is_default("jy6e5ydt.default-release"), Some(false));
+    }
+
+    #[test]
+    fn without_a_profiles_ini_the_folders_are_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let firefox = firefox_folder(dir.path());
+        let profiles = firefox.join("Profiles");
+        for id in ["aaa.first", "bbb.second", "ccc.default-release"] {
+            fs::create_dir_all(profiles.join(id)).unwrap();
+        }
+        fs::write(profiles.join("bbb.second").join("cookies.sqlite"), b"").unwrap();
+        fs::write(
+            profiles.join("ccc.default-release").join("cookies.sqlite"),
+            b"",
+        )
+        .unwrap();
+
+        let found = discover_firefox_profiles_in(&[firefox]);
+        let ids: Vec<&str> = found.iter().map(|p| p.id.as_str()).collect();
+        // Those with cookies first, and among them the one named as Firefox's.
+        assert_eq!(ids, vec!["ccc.default-release", "bbb.second", "aaa.first"]);
+        assert_eq!(found[0].label, "default-release");
+        assert!(found[0].is_default && found[0].has_cookies);
+        assert!(!found[1].is_default && found[1].has_cookies);
+        assert!(!found[2].is_default && !found[2].has_cookies);
+    }
+
+    #[test]
+    fn a_cookie_database_is_looked_for_where_yt_dlp_looks_for_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Two installs' folders: the Store's, after the other.
+        let normal = firefox_folder(dir.path());
+        let store = dir
+            .path()
+            .join("Packages")
+            .join("Mozilla.Firefox_n80bbvh6b1yt2")
+            .join("LocalCache")
+            .join("Roaming")
+            .join("Mozilla")
+            .join("Firefox");
+        fs::create_dir_all(store.join("Profiles").join("abc.default-release")).unwrap();
+        let folders = vec![normal.clone(), store.clone()];
+        assert!(!holds_cookies(
+            CookieBrowser::Firefox,
+            Some("abc.default-release"),
+            &folders,
+            None
+        ));
+        // In a folder of the profile's own is one place yt-dlp looks.
+        fs::create_dir_all(
+            store
+                .join("Profiles")
+                .join("abc.default-release")
+                .join("Profiles")
+                .join("inner"),
+        )
+        .unwrap();
+        fs::write(
+            store
+                .join("Profiles")
+                .join("abc.default-release")
+                .join("Profiles")
+                .join("inner")
+                .join("cookies.sqlite"),
+            b"",
+        )
+        .unwrap();
+        assert!(holds_cookies(
+            CookieBrowser::Firefox,
+            Some("abc.default-release"),
+            &folders,
+            None
+        ));
+        // So deep a one is found only when the profile is named, as with
+        // yt-dlp; with none named, a profile's own file will do.
+        assert!(!holds_cookies(CookieBrowser::Firefox, None, &folders, None));
+        fs::write(
+            store
+                .join("Profiles")
+                .join("abc.default-release")
+                .join("cookies.sqlite"),
+            b"",
+        )
+        .unwrap();
+        assert!(holds_cookies(CookieBrowser::Firefox, None, &folders, None));
+        // Another profile of the first install's has none.
+        assert!(!holds_cookies(
+            CookieBrowser::Firefox,
+            Some("xyz.music"),
+            &folders,
+            None
+        ));
+        // A profile named by its own folder is taken as that.
+        let own = store.join("Profiles").join("abc.default-release");
+        assert!(holds_cookies(
+            CookieBrowser::Firefox,
+            Some(&own.to_string_lossy()),
+            &[],
+            None
+        ));
+
+        // Chromium: the database is in the profile's Network folder, or beside its files.
+        let user_data = dir.path().join("User Data");
+        fs::create_dir_all(user_data.join("Default").join("Network")).unwrap();
+        fs::create_dir_all(user_data.join("Profile 1")).unwrap();
+        let chromium = Some(user_data.as_path());
+        assert!(!holds_cookies(
+            CookieBrowser::Chrome,
+            Some("Default"),
+            &[],
+            chromium
+        ));
+        fs::write(user_data.join("Profile 1").join("Cookies"), b"").unwrap();
+        assert!(!holds_cookies(
+            CookieBrowser::Chrome,
+            Some("Default"),
+            &[],
+            chromium
+        ));
+        assert!(holds_cookies(
+            CookieBrowser::Chrome,
+            Some("Profile 1"),
+            &[],
+            chromium
+        ));
+        assert!(holds_cookies(CookieBrowser::Chrome, None, &[], chromium));
+        // With none of the browser's folders known, nothing can be found.
+        assert!(!holds_cookies(
+            CookieBrowser::Chrome,
+            Some("Profile 1"),
+            &[],
+            None
+        ));
+        // Opera has the one folder, whatever profile is named.
+        let opera = dir.path().join("Opera Stable");
+        fs::create_dir_all(opera.join("Network")).unwrap();
+        fs::write(opera.join("Network").join("Cookies"), b"").unwrap();
+        assert!(holds_cookies(
+            CookieBrowser::Opera,
+            Some("Default"),
+            &[],
+            Some(opera.as_path())
+        ));
+        assert!(holds_cookies(
+            CookieBrowser::Opera,
+            None,
+            &[],
+            Some(opera.as_path())
+        ));
     }
 
     #[test]
@@ -809,16 +1224,25 @@ Path=Profiles/xyz789.music
     }
 
     #[test]
-    fn discovers_chromium_profiles_sorted_default_first() {
+    fn discovers_chromium_profiles_those_with_cookies_first() {
         let dir = tempfile::TempDir::new().unwrap();
         fs::create_dir_all(dir.path().join("Profile 2")).unwrap();
         fs::create_dir_all(dir.path().join("Default")).unwrap();
-        fs::create_dir_all(dir.path().join("Profile 1")).unwrap();
+        fs::create_dir_all(dir.path().join("Profile 1").join("Network")).unwrap();
         fs::create_dir_all(dir.path().join("Crashpad")).unwrap();
+        fs::write(
+            dir.path().join("Profile 1").join("Network").join("Cookies"),
+            b"",
+        )
+        .unwrap();
 
         let found = discover_chromium_profiles_in(CookieBrowser::Chrome, dir.path());
         let ids: Vec<&str> = found.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, vec!["Default", "Profile 1", "Profile 2"]);
-        assert!(found[0].is_default);
+        // The one with cookies first; then the default, then by name.
+        assert_eq!(ids, vec!["Profile 1", "Default", "Profile 2"]);
+        assert!(found[0].has_cookies);
+        // The default is still said to be that, though it holds none.
+        assert!(found[1].is_default && !found[1].has_cookies);
+        assert!(!found[2].is_default && !found[2].has_cookies);
     }
 }

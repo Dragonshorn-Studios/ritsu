@@ -46,8 +46,8 @@ use crate::util::{
 };
 use crate::youtube_auth::{
     check_cookies_file, discover_browser_profiles, find_npm_cli_beside, find_npm_cmd,
-    preferred_js_runtime, CookiesFileCheck, YouTubeCheckItem, YouTubeDiagnostics,
-    YouTubeTestResult,
+    preferred_js_runtime, profile_has_cookies, CookiesFileCheck, YouTubeCheckItem,
+    YouTubeDiagnostics, YouTubeTestResult,
 };
 use crate::ytdlp::YouTubeOptions;
 
@@ -1765,17 +1765,42 @@ impl Service {
                     .youtube_cookies
                     .browser
                     .unwrap_or(CookieBrowser::Firefox);
-                let note = if browser == CookieBrowser::Firefox {
-                    "Firefox selected (works while Firefox is open)."
+                let profile = candidate.youtube_cookies.profile.as_deref();
+                if profile_has_cookies(browser, profile) {
+                    let note = if browser == CookieBrowser::Firefox {
+                        "Firefox selected (works while Firefox is open)."
+                    } else {
+                        "Chromium browser selected: close it completely before downloading; on Chrome 127+ / Edge, Windows App-Bound Encryption may block direct reads (use cookies.txt instead)."
+                    };
+                    checks.push(YouTubeCheckItem {
+                        id: "cookies".into(),
+                        label: "YouTube cookies".into(),
+                        ok: true,
+                        detail: note.into(),
+                    });
                 } else {
-                    "Chromium browser selected: close it completely before downloading; on Chrome 127+ / Edge, Windows App-Bound Encryption may block direct reads (use cookies.txt instead)."
-                };
-                checks.push(YouTubeCheckItem {
-                    id: "cookies".into(),
-                    label: "YouTube cookies".into(),
-                    ok: true,
-                    detail: note.into(),
-                });
+                    // Said here, before yt-dlp is run: for this it only names
+                    // the folders it looked in.
+                    cookies_ok = false;
+                    let profile = profile.map(str::trim).filter(|p| !p.is_empty());
+                    checks.push(YouTubeCheckItem {
+                        id: "cookies".into(),
+                        label: "YouTube cookies".into(),
+                        ok: false,
+                        detail: match profile {
+                            Some(profile) => format!(
+                                "The {} profile \"{}\" holds no cookies yet, so there is nothing for yt-dlp to read: it was never used. Choose another profile, or a cookies.txt file.",
+                                browser.label(),
+                                profile
+                            ),
+                            None => format!(
+                                "No {} profile on this PC holds cookies yet. Sign in to YouTube in {} first, or choose a cookies.txt file.",
+                                browser.label(),
+                                browser.label()
+                            ),
+                        },
+                    });
+                }
             }
             CookieMode::File => {
                 let path = candidate
@@ -3798,6 +3823,27 @@ mod tests {
                 .unwrap_or_else(|| panic!("no check named {id}"))
         };
         let mut candidate = service.settings.get();
+
+        // A browser profile that was never used: said before anything is run.
+        candidate.youtube_cookies = YouTubeCookies {
+            mode: CookieMode::Browser,
+            browser: Some(CookieBrowser::Firefox),
+            profile: Some("nowhere.no-cookies".into()),
+            container: None,
+            file_path: None,
+        };
+        let result = service.youtube_test_setup(candidate.clone(), None).unwrap();
+        let cookies = check(&result, "cookies");
+        assert!(!result.ok);
+        assert!(!cookies.ok, "{cookies:?}");
+        assert!(
+            cookies.detail.contains("holds no cookies"),
+            "{}",
+            cookies.detail
+        );
+        assert!(check(&result, "youtube")
+            .detail
+            .contains("Fix the failed check above"));
 
         // A cookies file that is not there: said, and the live test is not started.
         candidate.youtube_cookies = YouTubeCookies {

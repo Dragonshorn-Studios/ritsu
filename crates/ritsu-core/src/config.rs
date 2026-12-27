@@ -74,6 +74,19 @@ pub enum CookieBrowser {
 }
 
 impl CookieBrowser {
+    /// The name a person knows the browser by.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Firefox => "Firefox",
+            Self::Chrome => "Chrome",
+            Self::Edge => "Edge",
+            Self::Brave => "Brave",
+            Self::Vivaldi => "Vivaldi",
+            Self::Opera => "Opera",
+            Self::Chromium => "Chromium",
+        }
+    }
+
     /// The name passed to yt-dlp's `--cookies-from-browser`.
     pub fn yt_dlp_name(self) -> &'static str {
         match self {
