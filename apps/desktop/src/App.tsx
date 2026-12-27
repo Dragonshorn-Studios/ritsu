@@ -8,6 +8,8 @@ import {
 } from '@fluentui/react-components';
 
 import { ToastHost } from './components/ToastHost';
+import { WhatsNewDialog } from './components/WhatsNewDialog';
+import { YouTubeWizard } from './components/YouTubeWizard';
 import { useCommonStyles } from './components/styles';
 import { RitsuProvider, useRitsu } from './lib/ritsu';
 import { Nav } from './shell/Nav';
@@ -32,7 +34,20 @@ const useStyles = makeStyles({
 function Shell() {
   const styles = useStyles();
   const common = useCommonStyles();
-  const { ready, failure, theme, view, settings, snapshot } = useRitsu();
+  const {
+    ready,
+    failure,
+    theme,
+    view,
+    settings,
+    snapshot,
+    youtubeWizardOpen,
+    setYoutubeWizardOpen,
+    whatsNewOpen,
+    whatsNewReleases,
+    whatsNewPreviousVersion,
+    closeWhatsNew,
+  } = useRitsu();
 
   // A file or a link let go anywhere but on a row that takes it must come to
   // nothing: left to the browser, a file is opened in place of the app. A row
@@ -90,6 +105,13 @@ function Shell() {
           </main>
         </div>
         <ToastHost />
+        <YouTubeWizard open={youtubeWizardOpen} onClose={() => setYoutubeWizardOpen(false)} />
+        <WhatsNewDialog
+          open={whatsNewOpen && !needsSetup}
+          releases={whatsNewReleases}
+          previousVersion={whatsNewPreviousVersion}
+          onClose={closeWhatsNew}
+        />
         {needsSetup && <SetupDialog />}
       </div>
     </AppProvider>

@@ -19,7 +19,9 @@ pub mod metadata;
 pub mod model;
 pub mod musicbrainz;
 pub mod native_host;
+pub mod pacer;
 pub mod paths;
+pub mod pot;
 pub mod process;
 pub mod queue;
 pub mod registration;
@@ -29,6 +31,7 @@ pub mod shell;
 mod stand_in;
 pub mod tags;
 pub mod util;
+pub mod youtube_auth;
 pub mod ytdlp;
 
 pub use error::{Error, ErrorCode, Result};

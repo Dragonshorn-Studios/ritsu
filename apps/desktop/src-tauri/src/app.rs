@@ -70,6 +70,17 @@ pub fn run() {
             commands::get_engine_status,
             commands::engine_install,
             commands::engine_check_updates,
+            commands::youtube_diagnostics,
+            commands::pot_status,
+            commands::pot_install_plugin,
+            commands::pot_install_server,
+            commands::pot_start,
+            commands::pot_stop,
+            commands::pot_ping,
+            commands::youtube_check_cookies_file,
+            commands::youtube_test_setup,
+            commands::whats_new_status,
+            commands::whats_new_mark_seen,
             commands::library_scan,
             commands::library_album,
             commands::library_cover,
@@ -89,8 +100,15 @@ pub fn run() {
             updater::update_install,
         ])
         .setup(move |app| setup(app, service))
-        .run(tauri::generate_context!())
-        .expect("error while running Ritsu");
+        .build(tauri::generate_context!())
+        .expect("error while building Ritsu")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(service) = app_handle.try_state::<Arc<Service>>() {
+                    service.shutdown();
+                }
+            }
+        });
 }
 
 fn setup(app: &mut tauri::App, service: Arc<Service>) -> Result<(), Box<dyn std::error::Error>> {

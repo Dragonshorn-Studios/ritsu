@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 use crate::paths::{ensure_parent, AppPaths};
 use crate::process;
-use crate::ytdlp::YtDlp;
+use crate::ytdlp::{YouTubeOptions, YtDlp};
 
 const YT_DLP_REPO: &str = "yt-dlp/yt-dlp";
 const YT_DLP_ASSET: &str = "yt-dlp.exe";
@@ -383,6 +383,12 @@ impl EngineManager {
 
     /// The tools a download needs, or an error naming the missing one.
     pub fn resolve(&self) -> Result<YtDlp> {
+        self.resolve_with(YouTubeOptions::default())
+    }
+
+    /// The tools a download needs, configured with YouTube options (cookies,
+    /// JS runtime, PO token server, slow mode).
+    pub fn resolve_with(&self, youtube: YouTubeOptions) -> Result<YtDlp> {
         let status = self.status();
         let ytdlp = status.ytdlp.ok_or_else(|| {
             Error::engine_missing("yt-dlp is not set up yet. Open Ritsu to finish setup.")
@@ -390,13 +396,23 @@ impl EngineManager {
         let ffmpeg = status.ffmpeg.ok_or_else(|| {
             Error::engine_missing("ffmpeg is not set up yet. Open Ritsu to finish setup.")
         })?;
-        Ok(YtDlp {
-            exe: PathBuf::from(ytdlp.path),
-            ffmpeg_dir: PathBuf::from(ffmpeg.path)
+        Ok(YtDlp::new(
+            PathBuf::from(ytdlp.path),
+            PathBuf::from(ffmpeg.path)
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.paths.ffmpeg_dir()),
-        })
+        )
+        .with_youtube_options(youtube))
+    }
+
+    /// Whether the yt-dlp in use is new enough to take `--js-runtimes`
+    /// (2025.11.12 on). An older one refuses the option, and with it every
+    /// command it is given; such a yt-dlp is run without a runtime instead.
+    pub fn ytdlp_takes_js_runtimes(&self) -> bool {
+        self.find_yt_dlp()
+            .and_then(|(path, _)| self.version_of(&path, &["--version"]))
+            .is_some_and(|version| crate::ytdlp::takes_js_runtimes(&version))
     }
 
     /// Asks GitHub whether a yt-dlp release newer than the installed one

@@ -156,7 +156,9 @@ export function formatEta(seconds: number | null): string {
 export function describeJob(job: Job): string {
   switch (job.status) {
     case 'queued':
-      return 'Waiting in the queue';
+      return job.waitSec && job.waitSec > 0
+        ? `Slowing down for YouTube · ${job.waitSec}s left`
+        : 'Waiting in the queue';
     case 'probing':
       return `Looking up the ${trackWord(job.url)}`;
     case 'downloading':

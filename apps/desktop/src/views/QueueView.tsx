@@ -30,6 +30,7 @@ import {
   CheckmarkCircle16Filled,
   ChevronDown20Regular,
   ChevronRight20Regular,
+  Clock16Regular,
   Delete20Regular,
   DismissCircle16Filled,
   FolderOpen20Regular,
@@ -104,7 +105,7 @@ const useStyles = makeStyles({
 });
 
 /** A small mark saying what became of a job. */
-function StatusIcon({ status }: { status: Job['status'] }) {
+function StatusIcon({ status, waiting = false }: { status: Job['status']; waiting?: boolean }) {
   const styles = useStyles();
   switch (status) {
     case 'done':
@@ -112,7 +113,11 @@ function StatusIcon({ status }: { status: Job['status'] }) {
     case 'failed':
       return <DismissCircle16Filled className={styles.failed} />;
     case 'queued':
-      return <ArrowSync16Filled className={styles.waiting} />;
+      return waiting ? (
+        <Clock16Regular className={styles.waiting} />
+      ) : (
+        <ArrowSync16Filled className={styles.waiting} />
+      );
     case 'probing':
     case 'downloading':
     case 'tagging':
@@ -125,13 +130,17 @@ function StatusIcon({ status }: { status: Job['status'] }) {
 function JobRow({ job, onRemove }: { job: Job; onRemove: (job: Job) => void }) {
   const styles = useStyles();
   const common = useCommonStyles();
-  const { report } = useRitsu();
+  const { report, setYoutubeWizardOpen } = useRitsu();
   const active = isActive(job.status);
   // A file that was looked for and not found cannot be played or shown; one
   // that was not looked for is taken to be where it was filed.
   const found = job.fileLocation !== 'missing';
   const canOpen = job.status === 'done' && found && Boolean(job.filePath || job.movedTo);
   const where = job.movedTo ?? job.filePath ?? '';
+  const needsYoutubeSetup =
+    job.status === 'failed' &&
+    /youtube\.com|youtu\.be/i.test(job.url) &&
+    Boolean(job.error && /not a bot|403/i.test(job.error));
 
   const run = async (action: () => Promise<unknown>) => {
     try {
@@ -144,7 +153,7 @@ function JobRow({ job, onRemove }: { job: Job; onRemove: (job: Job) => void }) {
   return (
     <div className={common.item}>
       <span className={styles.status}>
-        <StatusIcon status={job.status} />
+        <StatusIcon status={job.status} waiting={Boolean(job.waitSec && job.waitSec > 0)} />
       </span>
       <div className={styles.body}>
         <div className={styles.title} title={trackLabel(job.track.artist, job.track.title)}>
@@ -183,6 +192,15 @@ function JobRow({ job, onRemove }: { job: Job; onRemove: (job: Job) => void }) {
               />
             </Tooltip>
           </>
+        )}
+        {needsYoutubeSetup && (
+          <Button
+            appearance="secondary"
+            size="small"
+            onClick={() => setYoutubeWizardOpen(true)}
+          >
+            YouTube setup
+          </Button>
         )}
         {(job.status === 'failed' || job.status === 'cancelled') && (
           <Tooltip content="Try again" relationship="label">

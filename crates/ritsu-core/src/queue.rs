@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
 
-use crate::config::ConfigStore;
+use crate::config::{validate_pot_url, ConfigStore, PoTokenMode, Settings};
 use crate::db::Db;
 use crate::engine::EngineManager;
 use crate::error::{Error, ErrorCode, Result};
@@ -23,16 +23,151 @@ use crate::events::{EventSink, JOBS_UPDATED};
 use crate::library::Library;
 use crate::metadata;
 use crate::model::{Job, JobStatus, ProbeResult};
-use crate::util::youtube_video_id;
-use crate::ytdlp::{picture, CancelToken, DownloadProgress, Stage};
+use crate::pacer::{RequestGate, StreakTracker};
+use crate::pot::PoTokenManager;
+use crate::util::{is_youtube_link, youtube_video_id};
+use crate::youtube_auth::{detect_deno, detect_node, preferred_js_runtime, JsRuntimeInfo};
+use crate::ytdlp::{picture, CancelToken, DownloadProgress, Stage, YouTubeOptions, YtDlp};
 
 /// How often progress is written to the database and broadcast.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
+
+/// How long a runtime that was not found is not looked for again.
+const MISS_KEPT_FOR: Duration = Duration::from_secs(30);
+
+/// One runtime's last answer to "is it on PATH". A find is kept for good; a
+/// miss only for [`MISS_KEPT_FOR`], so `node --version` is not spawned on
+/// every track while a Node.js installed later is still picked up: the setup
+/// wizard has someone do exactly that while Ritsu is running.
+#[derive(Debug, Default)]
+struct RuntimeSlot(Mutex<Option<(Option<JsRuntimeInfo>, Instant)>>);
+
+impl RuntimeSlot {
+    fn get(&self, detect: impl FnOnce() -> Option<JsRuntimeInfo>) -> Option<JsRuntimeInfo> {
+        {
+            // Held only to read the slot: asking a runtime its version can
+            // take seconds, and the wizard need not wait behind a job for it.
+            let guard = self.0.lock().expect("runtime cache lock");
+            if let Some((found, checked)) = guard.as_ref() {
+                if found.is_some()
+                    || Instant::now().saturating_duration_since(*checked) < MISS_KEPT_FOR
+                {
+                    return found.clone();
+                }
+            }
+        }
+        // Two asks at once may both look; they are told the same.
+        let found = detect();
+        *self.0.lock().expect("runtime cache lock") = Some((found.clone(), Instant::now()));
+        found
+    }
+
+    fn clear(&self) {
+        *self.0.lock().expect("runtime cache lock") = None;
+    }
+}
+
+/// Cached JS runtime discovery shared between `Service` and `Worker` so
+/// `node --version` / `deno --version` is not spawned on every track.
+#[derive(Debug, Default)]
+pub struct JsRuntimeCache {
+    deno: RuntimeSlot,
+    node: RuntimeSlot,
+}
+
+impl JsRuntimeCache {
+    pub fn get(&self) -> (Option<JsRuntimeInfo>, Option<JsRuntimeInfo>) {
+        (self.deno.get(detect_deno), self.node.get(detect_node))
+    }
+
+    pub fn preferred(&self) -> Option<JsRuntimeInfo> {
+        let (deno, node) = self.get();
+        preferred_js_runtime(deno.as_ref(), node.as_ref())
+    }
+
+    /// Forgets what was found, for a look that must show the machine as it is now.
+    pub fn refresh(&self) {
+        self.deno.clear();
+        self.node.clear();
+    }
+}
+
+/// The PO Token server yt-dlp should be pointed at, if settings name one.
+///
+/// The server helps YouTube downloads along; it is not needed for them. When
+/// the built-in one cannot run, the download goes on without it and the
+/// reason is kept for the setup wizard and Settings to show.
+fn po_token_url_for(pot: &PoTokenManager, settings: &Settings) -> Result<Option<String>> {
+    match settings.youtube_po_token.mode {
+        PoTokenMode::Off => Ok(None),
+        PoTokenMode::ManagedNode => Ok(pot.ensure_running().map(Some).unwrap_or_else(|error| {
+            log::warn!("Continuing without a PO Token server: {}", error.message);
+            None
+        })),
+        PoTokenMode::External => {
+            validate_pot_url(&settings.youtube_po_token.external_url).map(Some)
+        }
+    }
+}
+
+/// Resolves `YtDlp` with current settings (cookies, JS runtime, PO Token server,
+/// slow mode) and applies the shared YouTube request gate when slow mode is on.
+/// A `cancel` given here ends the wait for that gate; `Err` says it did.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_ytdlp_for(
+    engine: &EngineManager,
+    pot: &PoTokenManager,
+    gate: &RequestGate,
+    runtimes: &JsRuntimeCache,
+    paths: &crate::paths::AppPaths,
+    settings: &Settings,
+    is_youtube: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<YtDlp> {
+    let mut youtube = YouTubeOptions::default();
+    if is_youtube {
+        youtube.cookies = settings.youtube_cookies.clone();
+        youtube.slow_mode = settings.youtube_slow_mode;
+        youtube.js_runtime = runtimes
+            .preferred()
+            .filter(|_| engine.ytdlp_takes_js_runtimes());
+        youtube.po_token_url = po_token_url_for(pot, settings)?;
+        if youtube.po_token_url.is_some() && pot.plugin_installed() {
+            youtube.plugins_dir = Some(paths.plugins_dir());
+        }
+        if gate.wait_turn(settings.youtube_slow_mode, cancel) {
+            return Err(Error::cancelled());
+        }
+    }
+    engine.resolve_with(youtube)
+}
+
+/// Waits for the job's turn once more before the download, now that it is
+/// known where `url` leads (a short link may have led to YouTube). A job
+/// cancelled while it waits for that turn ends here.
+fn hold_turn_again(
+    gate: &RequestGate,
+    slow_mode: bool,
+    url: &str,
+    cancel: &CancelToken,
+) -> Result<()> {
+    if is_youtube_link(url) && gate.wait_turn(slow_mode, Some(cancel)) {
+        return Err(Error::cancelled());
+    }
+    Ok(())
+}
 
 struct Worker {
     db: Arc<Db>,
     settings: Arc<ConfigStore>,
     engine: Arc<EngineManager>,
+    pot: Arc<PoTokenManager>,
+    youtube_gate: Arc<RequestGate>,
+    runtimes: Arc<JsRuntimeCache>,
+    paths: crate::paths::AppPaths,
+    streak: StreakTracker,
+    /// `(job_id, remaining_secs)` while a queued job is sleeping in slow mode.
+    waiting: Mutex<Option<(i64, u32)>>,
     /// Held while a download is filed into the library, so that a
     /// reordering cannot rename files around it.
     library_write_lock: Arc<Mutex<()>>,
@@ -167,27 +302,90 @@ impl Worker {
     /// Persists a job and tells everyone about it.
     fn save(&self, job: &Job) -> Result<()> {
         self.db.update(job)?;
+        self.emit_only(job);
+        Ok(())
+    }
+
+    /// Broadcasts a transient job update without writing SQLite (used for
+    /// per-second slow-mode countdown ticks).
+    fn emit_only(&self, job: &Job) {
         self.emit(
             JOBS_UPDATED,
             &serde_json::to_string(job).unwrap_or_default(),
         );
-        Ok(())
     }
 
-    fn run_job(&self, job: &mut Job, cancel: &CancelToken) -> Result<()> {
+    fn resolve_ytdlp(
+        &self,
+        settings: &Settings,
+        is_youtube: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<YtDlp> {
+        resolve_ytdlp_for(
+            &self.engine,
+            &self.pot,
+            &self.youtube_gate,
+            &self.runtimes,
+            &self.paths,
+            settings,
+            is_youtube,
+            cancel,
+        )
+    }
+
+    /// Sleeps for a slow-mode pause between consecutive YouTube tracks,
+    /// updating `job.wait_sec` once per second and waking immediately on cancel.
+    /// Returns `true` if cancelled during the pause.
+    fn wait_slow_mode(&self, job: &mut Job, delay: Duration, cancel: &CancelToken) -> bool {
+        let deadline = Instant::now() + delay;
+        loop {
+            if cancel.is_cancelled() {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let secs = remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+                .clamp(1, 3600) as u32;
+            job.wait_sec = Some(secs);
+            *self.waiting.lock().expect("waiting lock") = Some((job.id, secs));
+            self.emit_only(job);
+
+            let step = remaining.min(Duration::from_secs(1));
+            if cancel.wait_timeout(step) {
+                return true;
+            }
+        }
+    }
+
+    /// Runs one job from its first look to its place in the library, and
+    /// says in `reached_youtube` whether it got as far as asking YouTube for
+    /// something, whatever came of it.
+    fn run_job(
+        &self,
+        job: &mut Job,
+        cancel: &CancelToken,
+        reached_youtube: &mut bool,
+    ) -> Result<()> {
+        let settings = self.settings.get();
+        let initial_is_yt = is_youtube_link(&job.url);
         job.set_status(JobStatus::Probing);
         self.save(job)?;
 
-        let ytdlp = self.engine.resolve()?;
+        let ytdlp = self.resolve_ytdlp(&settings, initial_is_yt, Some(cancel))?;
         if job.probe_pending {
             // Asked about shallowly: a link queued from the browser's menu
             // may lead to a playlist, which is not read track by track to be
             // found so.
+            *reached_youtube |= is_youtube_link(&job.url);
             let info = ytdlp.probe_shallow(&job.url)?;
             adopt_probe(job, &info)?;
         }
 
-        let settings = self.settings.get();
         let library = Library::new(
             settings
                 .library_dir
@@ -197,10 +395,15 @@ impl Worker {
         let track = job.track.clone();
         let url = job.url.clone();
 
+        // If probe moved a short link or the job moved to a different site,
+        // re-check pacing before downloading.
+        hold_turn_again(&self.youtube_gate, settings.youtube_slow_mode, &url, cancel)?;
+
         job.set_status(JobStatus::Downloading);
         self.save(job)?;
         let staging = library.staging_dir(job.id);
         let mut last_save = Instant::now() - PROGRESS_INTERVAL;
+        *reached_youtube |= is_youtube_link(&url);
         let output = ytdlp.download(
             &url,
             &staging,
@@ -259,8 +462,36 @@ impl Worker {
             .expect("lock")
             .insert(job.id, cancel.clone());
         self.current.store(job.id, Ordering::SeqCst);
+
+        let is_yt = is_youtube_link(&job.url);
+        let settings_now = self.settings.get();
+        let cancelled_in_wait = if is_yt && settings_now.youtube_slow_mode {
+            if let Some(delay) = self.streak.next_delay(Instant::now()) {
+                self.wait_slow_mode(&mut job, delay, &cancel)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        *self.waiting.lock().expect("waiting lock") = None;
+        job.wait_sec = None;
+
         let staging = self.staging_dir(&job);
-        let outcome = self.run_job(&mut job, &cancel);
+        let mut reached_youtube = false;
+        let outcome = if cancelled_in_wait {
+            Err(Error::cancelled())
+        } else {
+            self.run_job(&mut job, &cancel, &mut reached_youtube)
+        };
+        // The cooldown is counted from a request YouTube really had. A job
+        // that ended before it got that far (cancelled while it paused or
+        // waited for its turn, or failed first) leaves it counted from the
+        // request before.
+        if reached_youtube {
+            self.streak.record_finished(Instant::now());
+        }
+
         self.running.lock().expect("lock").remove(&job.id);
         self.current.store(0, Ordering::SeqCst);
 
@@ -322,31 +553,66 @@ pub struct Queue {
 
 impl Queue {
     /// Starts the worker thread.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         db: Arc<Db>,
         settings: Arc<ConfigStore>,
         engine: Arc<EngineManager>,
+        pot: Arc<PoTokenManager>,
+        youtube_gate: Arc<RequestGate>,
+        runtimes: Arc<JsRuntimeCache>,
+        paths: crate::paths::AppPaths,
         library_write_lock: Arc<Mutex<()>>,
     ) -> Self {
-        Self::build(db, settings, engine, library_write_lock, true)
+        Self::build(
+            db,
+            settings,
+            engine,
+            pot,
+            youtube_gate,
+            runtimes,
+            paths,
+            library_write_lock,
+            true,
+        )
     }
 
     /// The same queue with no worker thread, so nothing is ever processed.
     /// Only tests want that, but the constructor is compiled everywhere.
+    #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn dormant(
         db: Arc<Db>,
         settings: Arc<ConfigStore>,
         engine: Arc<EngineManager>,
+        pot: Arc<PoTokenManager>,
+        youtube_gate: Arc<RequestGate>,
+        runtimes: Arc<JsRuntimeCache>,
+        paths: crate::paths::AppPaths,
         library_write_lock: Arc<Mutex<()>>,
     ) -> Self {
-        Self::build(db, settings, engine, library_write_lock, false)
+        Self::build(
+            db,
+            settings,
+            engine,
+            pot,
+            youtube_gate,
+            runtimes,
+            paths,
+            library_write_lock,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         db: Arc<Db>,
         settings: Arc<ConfigStore>,
         engine: Arc<EngineManager>,
+        pot: Arc<PoTokenManager>,
+        youtube_gate: Arc<RequestGate>,
+        runtimes: Arc<JsRuntimeCache>,
+        paths: crate::paths::AppPaths,
         library_write_lock: Arc<Mutex<()>>,
         run: bool,
     ) -> Self {
@@ -354,6 +620,12 @@ impl Queue {
             db,
             settings,
             engine,
+            pot,
+            youtube_gate,
+            runtimes,
+            paths,
+            streak: StreakTracker::default(),
+            waiting: Mutex::new(None),
             library_write_lock,
             sink: OnceLock::new(),
             running: Mutex::new(HashMap::new()),
@@ -381,8 +653,15 @@ impl Queue {
         let _ = self.wakeups.send(());
     }
 
-    /// Asks the worker to abort a job that is running right now. Returns
-    /// `false` when the job is not the one being worked on.
+    /// For tests: what the worker does once a YouTube job has ended, which
+    /// makes the next YouTube job pause in slow mode.
+    #[cfg(test)]
+    pub(crate) fn as_if_a_youtube_job_just_finished(&self) {
+        self.worker.streak.record_finished(Instant::now());
+    }
+
+    /// Asks the worker to abort a job that is running or waiting in slow mode.
+    /// Returns `false` when the job is not the one being worked on.
     pub fn cancel_running(&self, id: i64) -> bool {
         match self.worker.running.lock().expect("lock").get(&id) {
             Some(token) => {
@@ -391,6 +670,16 @@ impl Queue {
             }
             None => false,
         }
+    }
+
+    /// Remaining slow-mode wait seconds for `id`, if it is the job currently
+    /// pausing before YouTube.
+    pub fn wait_sec_for(&self, id: i64) -> Option<u32> {
+        self.worker
+            .waiting
+            .lock()
+            .expect("waiting lock")
+            .and_then(|(waiting_id, secs)| (waiting_id == id).then_some(secs))
     }
 
     /// The job being worked on, if any.
@@ -406,6 +695,83 @@ impl Queue {
 mod tests {
     use super::*;
     use crate::model::JobSource;
+    use crate::youtube_auth::JsRuntimeKind;
+
+    fn found_node() -> JsRuntimeInfo {
+        JsRuntimeInfo {
+            kind: JsRuntimeKind::Node,
+            path: "C:/node/node.exe".into(),
+            version: "v24.0.0".into(),
+            supported: true,
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn a_runtime_that_was_missing_is_looked_for_again() {
+        let slot = RuntimeSlot::default();
+        assert_eq!(slot.get(|| None), None);
+        // Not on every ask: a miss is kept for a while.
+        assert_eq!(slot.get(|| Some(found_node())), None);
+        // But not for good: one installed meanwhile is found without a restart.
+        *slot.0.lock().unwrap() = Some((None, Instant::now() - MISS_KEPT_FOR));
+        assert_eq!(slot.get(|| Some(found_node())), Some(found_node()));
+        // A find is kept, even once it would be asked for anew.
+        *slot.0.lock().unwrap() = Some((Some(found_node()), Instant::now() - MISS_KEPT_FOR));
+        assert_eq!(slot.get(|| None), Some(found_node()));
+        // Until a look that must show the machine as it is now.
+        slot.clear();
+        assert_eq!(slot.get(|| None), None);
+    }
+
+    #[test]
+    fn a_turn_asked_again_holds_a_youtube_link_alone_and_ends_at_once_for_a_cancelled_job() {
+        let gap = crate::pacer::REQUEST_GAP;
+        let gate = RequestGate::default();
+        let free = || gate.reserve(true, gap, Instant::now());
+        // A link that is not YouTube's takes no turn.
+        hold_turn_again(
+            &gate,
+            true,
+            "https://soundcloud.com/forss/flickermood",
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(free(), Duration::ZERO);
+        // A turn was taken just now: a YouTube link waits for the next one.
+        let began = Instant::now();
+        hold_turn_again(
+            &gate,
+            true,
+            "https://www.youtube.com/watch?v=abc",
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(began.elapsed() >= gap);
+        // For a job that was cancelled, that wait is where it ends, at once.
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let began = Instant::now();
+        let error = hold_turn_again(
+            &gate,
+            true,
+            "https://www.youtube.com/watch?v=abc",
+            &cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert!(began.elapsed() < gap);
+        // With slow mode off nobody waits, whatever the link.
+        let began = Instant::now();
+        hold_turn_again(
+            &gate,
+            false,
+            "https://www.youtube.com/watch?v=abc",
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn what_the_log_says_of_a_job_s_new_address_leaves_the_way_in_out() {

@@ -16,12 +16,14 @@ use tokio::sync::broadcast;
 use url::Url;
 
 use crate::accent;
-use crate::config::{ConfigStore, Settings};
+use crate::config::{ConfigStore, CookieBrowser, CookieMode, PoTokenMode, Settings};
 use crate::covers::{CoverSource, CoverTarget};
 use crate::db::{Db, JobFilter};
 use crate::engine::{EngineKind, EngineManager, EngineStatus};
 use crate::error::{Error, ErrorCode, Result};
-use crate::events::{EventSink, ENGINE_PROGRESS, JOBS_CHANGED, JOBS_UPDATED, SETTINGS_CHANGED};
+use crate::events::{
+    EventSink, ENGINE_PROGRESS, JOBS_CHANGED, JOBS_UPDATED, POT_PROGRESS, SETTINGS_CHANGED,
+};
 use crate::ids::{IDS, VERSION};
 use crate::library::{AlbumDetail, AlbumPatch, CoverSweep, Library, LibraryTree, Rewritten};
 use crate::mediamonkey::{self, MediaMonkey};
@@ -31,15 +33,23 @@ use crate::model::{
     PlaylistEntry, ProbeResult, Removed, TrackMeta,
 };
 use crate::musicbrainz::{self, AlbumMatch, AlbumRelease, Lookup, ReleaseDetails, TrackMatch};
+use crate::pacer::RequestGate;
 use crate::paths::{is_dev_build, AppPaths};
-use crate::queue::{Queue, A_LIST_NOT_A_TRACK};
+use crate::pot::{ping_url, PoPingResult, PoTokenManager, PoTokenStatus, PotProgress};
+use crate::queue::{resolve_ytdlp_for, JsRuntimeCache, Queue, A_LIST_NOT_A_TRACK};
 use crate::registration::{self, RegistrationStatus};
 use crate::shell;
 use crate::tags::CoverMark;
 use crate::util::{
-    collapse_ws, is_soundcloud_short_link, soundcloud_address, validate_http_url, youtube_video_id,
-    SITES,
+    collapse_ws, is_soundcloud_short_link, is_youtube_link, soundcloud_address, validate_http_url,
+    youtube_video_id, SITES,
 };
+use crate::youtube_auth::{
+    check_cookies_file, discover_browser_profiles, find_npm_cli_beside, find_npm_cmd,
+    preferred_js_runtime, CookiesFileCheck, YouTubeCheckItem, YouTubeDiagnostics,
+    YouTubeTestResult,
+};
+use crate::ytdlp::YouTubeOptions;
 
 /// Cap on how many tracks one playlist enqueue submits.
 pub const MAX_PLAYLIST_ENTRIES: usize = 500;
@@ -162,6 +172,13 @@ pub struct AppInfo {
     pub backdrop: Backdrop,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhatsNewStatus {
+    pub current_version: String,
+    pub last_seen_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -177,6 +194,9 @@ pub struct Service {
     settings: Arc<ConfigStore>,
     db: Arc<Db>,
     engine: Arc<EngineManager>,
+    pot: Arc<PoTokenManager>,
+    youtube_gate: Arc<RequestGate>,
+    runtimes: Arc<JsRuntimeCache>,
     queue: Queue,
     /// Fan-out of every event to connected native messaging clients.
     events: broadcast::Sender<(String, String)>,
@@ -331,6 +351,12 @@ impl Service {
         let settings = Arc::new(ConfigStore::load(&paths)?);
         let db = Arc::new(Db::open(&paths.db_file())?);
         let engine = Arc::new(EngineManager::new(paths.clone()));
+        let pot = Arc::new(PoTokenManager::new(
+            paths.clone(),
+            settings.get().youtube_po_token.mode == PoTokenMode::ManagedNode,
+        ));
+        let youtube_gate = Arc::new(RequestGate::default());
+        let runtimes = Arc::new(JsRuntimeCache::default());
         let (events, _) = broadcast::channel(512);
         let library_write_lock = Arc::new(Mutex::new(()));
         let queue = if start_worker {
@@ -338,6 +364,10 @@ impl Service {
                 Arc::clone(&db),
                 Arc::clone(&settings),
                 Arc::clone(&engine),
+                Arc::clone(&pot),
+                Arc::clone(&youtube_gate),
+                Arc::clone(&runtimes),
+                paths.clone(),
                 Arc::clone(&library_write_lock),
             )
         } else {
@@ -345,6 +375,10 @@ impl Service {
                 Arc::clone(&db),
                 Arc::clone(&settings),
                 Arc::clone(&engine),
+                Arc::clone(&pot),
+                Arc::clone(&youtube_gate),
+                Arc::clone(&runtimes),
+                paths.clone(),
                 Arc::clone(&library_write_lock),
             )
         };
@@ -353,6 +387,9 @@ impl Service {
             settings,
             db,
             engine,
+            pot,
+            youtube_gate,
+            runtimes,
             queue,
             events,
             adapter: Mutex::new(None),
@@ -490,11 +527,29 @@ impl Service {
 
     // -- Starting downloads --------------------------------------------------
 
+    /// Resolves a configured `YtDlp` instance for `url` (applying YouTube
+    /// cookies, JS runtime, PO Token server, and slow-mode request gating when
+    /// `is_youtube` is true).
+    fn resolve_ytdlp(&self, settings: &Settings, is_youtube: bool) -> Result<crate::ytdlp::YtDlp> {
+        resolve_ytdlp_for(
+            &self.engine,
+            &self.pot,
+            &self.youtube_gate,
+            &self.runtimes,
+            &self.paths,
+            settings,
+            is_youtube,
+            None,
+        )
+    }
+
     /// What a link is: a video, a playlist, or a video with the playlist the
     /// link names as well.
     pub fn probe(&self, url: &str) -> Result<ProbeResult> {
         let url = validate_http_url(url)?;
-        self.engine.resolve()?.lookup(&url, MAX_PLAYLIST_ENTRIES)
+        let settings = self.settings.get();
+        self.resolve_ytdlp(&settings, is_youtube_link(&url))?
+            .lookup(&url, MAX_PLAYLIST_ENTRIES)
     }
 
     /// Videos of a song, for finding whom it was originally by: what YouTube
@@ -506,8 +561,8 @@ impl Service {
                 "Name the song to look for its original artist.",
             ));
         }
-        self.engine
-            .resolve()?
+        let settings = self.settings.get();
+        self.resolve_ytdlp(&settings, true)?
             .search(&title, ORIGINAL_ARTIST_CANDIDATES)
     }
 
@@ -756,12 +811,24 @@ impl Service {
                 }
             });
         }
+        for job in &mut jobs {
+            if job.status == JobStatus::Queued {
+                job.wait_sec = self.queue.wait_sec_for(job.id);
+            }
+        }
         Ok(jobs)
     }
 
     pub fn jobs_by_ids(&self, ids: &[i64]) -> Result<Vec<Job>> {
-        self.db
-            .get_many(&ids.iter().copied().take(500).collect::<Vec<_>>())
+        let mut jobs = self
+            .db
+            .get_many(&ids.iter().copied().take(500).collect::<Vec<_>>())?;
+        for job in &mut jobs {
+            if job.status == JobStatus::Queued {
+                job.wait_sec = self.queue.wait_sec_for(job.id);
+            }
+        }
+        Ok(jobs)
     }
 
     /// What became of each of these videos, for the browser extension: the
@@ -1212,23 +1279,25 @@ impl Service {
     }
 
     pub fn job(&self, id: i64) -> Result<Job> {
-        self.db
+        let mut job = self
+            .db
             .get(id)?
-            .ok_or_else(|| Error::not_found("That download is no longer in the list."))
+            .ok_or_else(|| Error::not_found("That download is no longer in the list."))?;
+        if job.status == JobStatus::Queued {
+            job.wait_sec = self.queue.wait_sec_for(job.id);
+        }
+        Ok(job)
     }
 
     pub fn cancel(&self, id: i64) -> Result<Job> {
         let mut job = self.job(id)?;
-        match job.status {
-            JobStatus::Queued => {
-                job.set_status(JobStatus::Cancelled);
-                self.db.update(&job)?;
-                self.emit_job(&job)?;
-            }
-            status if status.is_active() => {
-                self.queue.cancel_running(id);
-            }
-            _ => {}
+        // A job pausing in slow mode still reads as queued here, and the
+        // worker wakes from its pause at once; a running one is stopped.
+        self.queue.cancel_running(id);
+        if job.status == JobStatus::Queued {
+            job.set_status(JobStatus::Cancelled);
+            self.db.update(&job)?;
+            self.emit_job(&job)?;
         }
         Ok(job)
     }
@@ -1446,6 +1515,16 @@ impl Service {
     pub fn save_settings(&self, next: Settings) -> Result<Settings> {
         let previous = self.settings.get();
         let saved = self.settings.update(next)?;
+        // Known to the server itself, so that no job holding the settings from
+        // before can start it again once it has been switched off.
+        let wanted = saved.youtube_po_token.mode == PoTokenMode::ManagedNode;
+        self.pot.set_wanted(wanted);
+        // A server runs on only while saved settings ask for it. One started
+        // by hand from the setup wizard, on a draft of its own, goes with the
+        // save that does not keep it.
+        if !wanted {
+            self.pot.shutdown();
+        }
         self.emit(
             SETTINGS_CHANGED,
             &serde_json::to_string(&saved).unwrap_or_default(),
@@ -1490,6 +1569,420 @@ impl Service {
 
     pub fn engine_check_updates(&self) -> Result<Option<String>> {
         self.engine.check_update()
+    }
+
+    // -- YouTube access & PO Token -------------------------------------------
+
+    /// Stops the managed server before the process ends. A download in
+    /// flight is left as it is: one interrupted is put back in the queue at
+    /// the next start, where one cancelled must be asked for again.
+    pub fn shutdown(&self) {
+        // Not only stopped but kept from starting again: the updater ends
+        // this process without an exit event, and no job may bring the
+        // server back in the meantime.
+        self.pot.retire();
+        self.pot.shutdown();
+    }
+
+    /// An update did not take over after all: Ritsu goes on, and the built-in
+    /// server may start again.
+    pub fn update_aborted(&self) {
+        self.pot.revive();
+    }
+
+    pub fn youtube_diagnostics(&self) -> YouTubeDiagnostics {
+        // The wizard has someone install a runtime while it is open: what it
+        // shows is looked for anew, not taken from the cache.
+        self.runtimes.refresh();
+        let (deno, node) = self.runtimes.get();
+        let js_runtime = preferred_js_runtime(deno.as_ref(), node.as_ref())
+            .filter(|_| self.engine.ytdlp_takes_js_runtimes());
+        let npm_available = node.as_ref().is_some_and(|n| {
+            let path = Path::new(&n.path);
+            find_npm_cli_beside(path).is_some() || find_npm_cmd(Some(path)).is_some()
+        });
+        let profiles = discover_browser_profiles();
+        YouTubeDiagnostics {
+            node,
+            deno,
+            npm_available,
+            js_runtime,
+            profiles,
+            pot: self.pot.status(),
+        }
+    }
+
+    pub fn pot_status(&self) -> PoTokenStatus {
+        self.pot.status()
+    }
+
+    pub fn pot_install_plugin(&self) -> Result<()> {
+        if self.pot.status().busy {
+            return Err(Error::unavailable(
+                "Another PO Token setup task is already running.",
+            ));
+        }
+        let pot = Arc::clone(&self.pot);
+        let relay = self.event_relay();
+        thread::Builder::new()
+            .name("ritsu-pot-plugin".into())
+            .spawn(move || {
+                let outcome = pot.install_plugin(&|progress: PotProgress| {
+                    if let Ok(json) = serde_json::to_string(&progress) {
+                        relay(POT_PROGRESS, &json);
+                    }
+                });
+                if let Err(error) = outcome {
+                    log::error!("installing PO Token plugin failed: {}", error.message);
+                }
+            })
+            .map_err(|error| Error::internal(format!("Could not start plugin install: {error}")))?;
+        Ok(())
+    }
+
+    pub fn pot_install_server(&self) -> Result<()> {
+        if self.pot.status().busy {
+            return Err(Error::unavailable(
+                "Another PO Token setup task is already running.",
+            ));
+        }
+        let pot = Arc::clone(&self.pot);
+        let relay = self.event_relay();
+        thread::Builder::new()
+            .name("ritsu-pot-server".into())
+            .spawn(move || {
+                let outcome = pot.install_server(&|progress: PotProgress| {
+                    if let Ok(json) = serde_json::to_string(&progress) {
+                        relay(POT_PROGRESS, &json);
+                    }
+                });
+                if let Err(error) = outcome {
+                    log::error!("installing PO Token server failed: {}", error.message);
+                }
+            })
+            .map_err(|error| Error::internal(format!("Could not start server install: {error}")))?;
+        Ok(())
+    }
+
+    pub fn pot_start(&self) -> Result<PoPingResult> {
+        let url = self.pot.start_now()?;
+        Ok(ping_url(&url))
+    }
+
+    pub fn pot_stop(&self) -> PoTokenStatus {
+        self.pot.shutdown();
+        self.pot.status()
+    }
+
+    pub fn pot_ping(&self, url: Option<&str>) -> Result<PoPingResult> {
+        if let Some(explicit) = url.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(ping_url(explicit));
+        }
+        let status = self.pot.status();
+        if let Some(managed_url) = status.managed_url {
+            return Ok(ping_url(&managed_url));
+        }
+        let settings = self.settings.get();
+        if settings.youtube_po_token.mode == PoTokenMode::External {
+            return Ok(ping_url(&settings.youtube_po_token.external_url));
+        }
+        Ok(PoPingResult {
+            reachable: false,
+            version: None,
+            uptime_sec: None,
+            error: Some("No PO Token server URL is configured or running.".into()),
+        })
+    }
+
+    pub fn youtube_check_cookies_file(&self, path: &str) -> Result<CookiesFileCheck> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(Error::invalid_request("Choose a cookies.txt file first."));
+        }
+        check_cookies_file(Path::new(trimmed))
+    }
+
+    /// Runs live diagnostic checks against a candidate (possibly unsaved)
+    /// `Settings` configuration and a sample (or user-supplied) YouTube URL.
+    pub fn youtube_test_setup(
+        &self,
+        candidate: Settings,
+        test_url: Option<&str>,
+    ) -> Result<YouTubeTestResult> {
+        crate::config::validate(&candidate)?;
+        let mut checks = Vec::new();
+
+        // 1. JS runtime check. Without one yt-dlp still works, in a way it
+        // has deprecated; one that is installed and does not run is a fault.
+        self.runtimes.refresh();
+        let (deno, node) = self.runtimes.get();
+        let js_runtime = preferred_js_runtime(deno.as_ref(), node.as_ref())
+            .filter(|_| self.engine.ytdlp_takes_js_runtimes());
+        if let Some(rt) = &js_runtime {
+            checks.push(YouTubeCheckItem {
+                id: "js-runtime".into(),
+                label: "JavaScript runtime".into(),
+                ok: true,
+                detail: format!("{} {} detected", rt.kind.label(), rt.version),
+            });
+        } else if let Some(broken) = [deno.as_ref(), node.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|rt| rt.problem.is_some())
+        {
+            checks.push(YouTubeCheckItem {
+                id: "js-runtime".into(),
+                label: "JavaScript runtime".into(),
+                ok: false,
+                detail: format!(
+                    "{} is on PATH but {}.",
+                    broken.kind.label(),
+                    broken.problem.as_deref().unwrap_or("does not run")
+                ),
+            });
+        } else {
+            checks.push(YouTubeCheckItem {
+                id: "js-runtime".into(),
+                label: "JavaScript runtime".into(),
+                ok: true,
+                detail: "No Deno 2.3+ or Node 22+ found on PATH. yt-dlp runs without a JavaScript runtime, which it has deprecated: some formats may be missing.".into(),
+            });
+        }
+
+        // 2. Cookies check.
+        let mut cookies_ok = true;
+        match candidate.youtube_cookies.mode {
+            CookieMode::Off => {
+                checks.push(YouTubeCheckItem {
+                    id: "cookies".into(),
+                    label: "YouTube cookies".into(),
+                    ok: true,
+                    detail: "Off (anonymous downloads)".into(),
+                });
+            }
+            CookieMode::Browser => {
+                let browser = candidate
+                    .youtube_cookies
+                    .browser
+                    .unwrap_or(CookieBrowser::Firefox);
+                let note = if browser == CookieBrowser::Firefox {
+                    "Firefox selected (works while Firefox is open)."
+                } else {
+                    "Chromium browser selected: close it completely before downloading; on Chrome 127+ / Edge, Windows App-Bound Encryption may block direct reads (use cookies.txt instead)."
+                };
+                checks.push(YouTubeCheckItem {
+                    id: "cookies".into(),
+                    label: "YouTube cookies".into(),
+                    ok: true,
+                    detail: note.into(),
+                });
+            }
+            CookieMode::File => {
+                let path = candidate
+                    .youtube_cookies
+                    .file_path
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("");
+                match check_cookies_file(Path::new(path)) {
+                    Ok(check) => {
+                        cookies_ok = check.ok;
+                        checks.push(YouTubeCheckItem {
+                            id: "cookies".into(),
+                            label: "YouTube cookies file".into(),
+                            ok: check.ok,
+                            detail: check.message,
+                        });
+                    }
+                    Err(error) => {
+                        cookies_ok = false;
+                        checks.push(YouTubeCheckItem {
+                            id: "cookies".into(),
+                            label: "YouTube cookies file".into(),
+                            ok: false,
+                            detail: error.message,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. PO Token server check (when enabled).
+        let mut pot_ok = true;
+        let mut resolved_pot_url: Option<String> = None;
+        match candidate.youtube_po_token.mode {
+            PoTokenMode::Off => {}
+            PoTokenMode::ManagedNode => {
+                if !self.pot.server_installed() {
+                    pot_ok = false;
+                    checks.push(YouTubeCheckItem {
+                        id: "pot".into(),
+                        label: "PO Token server".into(),
+                        ok: false,
+                        detail: "Built-in Node server is not installed yet. Click Install & start on the previous step.".into(),
+                    });
+                } else {
+                    match self.pot.start_now() {
+                        Ok(url) => {
+                            let ping = ping_url(&url);
+                            pot_ok = ping.reachable;
+                            resolved_pot_url = Some(url.clone());
+                            checks.push(YouTubeCheckItem {
+                                id: "pot".into(),
+                                label: "Built-in PO Token server".into(),
+                                ok: ping.reachable,
+                                detail: if ping.reachable {
+                                    format!(
+                                        "Running at {url} (bgutil {})",
+                                        ping.version.as_deref().unwrap_or("ready")
+                                    )
+                                } else {
+                                    ping.error.unwrap_or_else(|| "Did not answer /ping.".into())
+                                },
+                            });
+                        }
+                        Err(error) => {
+                            pot_ok = false;
+                            checks.push(YouTubeCheckItem {
+                                id: "pot".into(),
+                                label: "Built-in PO Token server".into(),
+                                ok: false,
+                                detail: error.message,
+                            });
+                        }
+                    }
+                }
+            }
+            PoTokenMode::External => {
+                let ping = ping_url(&candidate.youtube_po_token.external_url);
+                pot_ok = ping.reachable;
+                if ping.reachable {
+                    let url =
+                        crate::config::validate_pot_url(&candidate.youtube_po_token.external_url)?;
+                    resolved_pot_url = Some(url.clone());
+                    checks.push(YouTubeCheckItem {
+                        id: "pot".into(),
+                        label: "External PO Token server".into(),
+                        ok: true,
+                        detail: format!(
+                            "Connected to {url} (bgutil {})",
+                            ping.version.as_deref().unwrap_or("ready")
+                        ),
+                    });
+                } else {
+                    checks.push(YouTubeCheckItem {
+                        id: "pot".into(),
+                        label: "External PO Token server".into(),
+                        ok: false,
+                        detail: ping
+                            .error
+                            .unwrap_or_else(|| "Could not reach external PO Token server.".into()),
+                    });
+                }
+            }
+        }
+
+        // Whichever server answers, yt-dlp reaches it only through the plugin.
+        if resolved_pot_url.is_some() && !self.pot.plugin_installed() {
+            pot_ok = false;
+            checks.push(YouTubeCheckItem {
+                id: "pot-plugin".into(),
+                label: "yt-dlp PO Token plugin".into(),
+                ok: false,
+                detail: "The server answers, but the yt-dlp plugin that connects yt-dlp to it is not installed. Install it on the PO Token step.".into(),
+            });
+        }
+
+        // 4. Live YouTube yt-dlp --simulate test.
+        let target = match test_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(given) => {
+                let url = validate_http_url(given)?;
+                if !is_youtube_link(&url) {
+                    return Err(Error::invalid_request(
+                        "Enter a YouTube link to test, or leave the field empty to test a sample video.",
+                    ));
+                }
+                url
+            }
+            None => "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+        };
+        let mut yt_ok = false;
+        if !cookies_ok || !pot_ok {
+            checks.push(YouTubeCheckItem {
+                id: "youtube".into(),
+                label: "YouTube extraction test".into(),
+                ok: false,
+                detail: "Fix the failed check above before testing YouTube.".into(),
+            });
+        } else {
+            let opts = YouTubeOptions {
+                cookies: candidate.youtube_cookies.clone(),
+                slow_mode: false, // Don't make the Test button sit on sleep flags.
+                js_runtime,
+                plugins_dir: self
+                    .pot
+                    .plugin_installed()
+                    .then(|| self.paths.plugins_dir()),
+                po_token_url: resolved_pot_url,
+            };
+            match self.engine.resolve_with(opts) {
+                Ok(ytdlp) => match ytdlp.simulate_youtube(&target) {
+                    Ok(video_id) => {
+                        yt_ok = true;
+                        checks.push(YouTubeCheckItem {
+                            id: "youtube".into(),
+                            label: "YouTube extraction test".into(),
+                            ok: true,
+                            detail: format!("Success — yt-dlp read video {video_id}."),
+                        });
+                    }
+                    Err(error) => {
+                        checks.push(YouTubeCheckItem {
+                            id: "youtube".into(),
+                            label: "YouTube extraction test".into(),
+                            ok: false,
+                            detail: error.message,
+                        });
+                    }
+                },
+                Err(error) => {
+                    checks.push(YouTubeCheckItem {
+                        id: "youtube".into(),
+                        label: "YouTube extraction test".into(),
+                        ok: false,
+                        detail: error.message,
+                    });
+                }
+            }
+        }
+
+        Ok(YouTubeTestResult {
+            ok: cookies_ok && pot_ok && yt_ok,
+            checks,
+        })
+    }
+
+    // -- What's New ------------------------------------------------------------
+
+    pub fn whats_new_status(&self) -> WhatsNewStatus {
+        let last_seen_version = fs::read_to_string(self.paths.last_seen_version_file())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        WhatsNewStatus {
+            current_version: self.version.lock().expect("lock").clone(),
+            last_seen_version,
+        }
+    }
+
+    pub fn whats_new_mark_seen(&self) -> Result<()> {
+        let current = self.version.lock().expect("lock").clone();
+        let path = self.paths.last_seen_version_file();
+        crate::paths::ensure_parent(&path)?;
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, format!("{current}\n"))?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
     }
 
     // -- Library ----------------------------------------------------------------
@@ -2809,6 +3302,581 @@ mod tests {
         fs::remove_file(music.join("Artist/Album/01 - Song.mp3")).unwrap();
         let listed = service.jobs(JobFilter::Active, 200).unwrap();
         assert_eq!(old_file(&listed), Some(FileLocation::Missing));
+    }
+
+    #[test]
+    fn whats_new_status_and_mark_seen_round_trip() {
+        let service = service();
+        service.set_version("0.1.15".into());
+        let before = service.whats_new_status();
+        assert_eq!(before.current_version, "0.1.15");
+        assert_eq!(before.last_seen_version, None);
+
+        service.whats_new_mark_seen().unwrap();
+        let after = service.whats_new_status();
+        assert_eq!(after.current_version, "0.1.15");
+        assert_eq!(after.last_seen_version.as_deref(), Some("0.1.15"));
+    }
+
+    /// The same as [`ready`], with its worker running: for a test that needs
+    /// the queue to move.
+    fn working() -> Arc<Service> {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        };
+        std::mem::forget(dir);
+        let service = Service::build(paths, true).unwrap();
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let engine = service.paths().engine_dir();
+        fs::create_dir_all(engine.join("ffmpeg")).unwrap();
+        fs::write(engine.join("yt-dlp.exe"), b"").unwrap();
+        fs::write(engine.join("ffmpeg").join("ffmpeg.exe"), b"").unwrap();
+        service
+    }
+
+    /// Waits until `what` holds, or fails saying what was waited for.
+    fn soon(what: impl Fn() -> bool, waited_for: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !what() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {waited_for}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+
+    /// The seconds left that the worker has told of job `id`, among the events not read yet.
+    fn countdown_ticks(events: &mut broadcast::Receiver<(String, String)>, id: i64) -> Vec<u32> {
+        let mut seen = Vec::new();
+        while let Ok((topic, payload)) = events.try_recv() {
+            if topic != JOBS_UPDATED {
+                continue;
+            }
+            let Ok(job) = serde_json::from_str::<Job>(&payload) else {
+                continue;
+            };
+            if job.id == id {
+                if let Some(secs) = job.wait_sec {
+                    seen.push(secs);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_job_pausing_in_slow_mode_counts_down_and_a_cancel_ends_it_at_once() {
+        let service = working();
+        service
+            .save_settings(Settings {
+                youtube_slow_mode: true,
+                ..service.settings.get()
+            })
+            .unwrap();
+        let mut events = service.subscribe();
+        // As after a YouTube job that has just ended: the next one pauses.
+        service.queue.as_if_a_youtube_job_just_finished();
+        let first = service
+            .enqueue(
+                &[item("https://www.youtube.com/watch?v=aaaaaaaaaa1")],
+                JobSource::App,
+            )
+            .unwrap()[0]
+            .id;
+
+        soon(
+            || service.job(first).unwrap().wait_sec.is_some(),
+            "the job to pause before YouTube",
+        );
+        // It is still queued while it waits, and says how long for.
+        assert_eq!(service.job(first).unwrap().status, JobStatus::Queued);
+        assert_eq!(
+            service.queue.wait_sec_for(first),
+            service.job(first).unwrap().wait_sec
+        );
+        // A job that is not pausing is told no wait, whoever asks.
+        assert_eq!(service.queue.wait_sec_for(first + 1000), None);
+
+        // It is told once a second, going down, within the pause's bounds.
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while seen.len() < 3 && std::time::Instant::now() < deadline {
+            seen.extend(countdown_ticks(&mut events, first));
+            if seen.len() < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(
+            seen.len() >= 3,
+            "the pause was not told once a second: {seen:?}"
+        );
+        assert!(
+            seen.windows(2).all(|pair| pair[0] > pair[1]),
+            "the countdown does not go down: {seen:?}"
+        );
+        assert!((1..=25).contains(&seen[0]), "{seen:?}");
+
+        // Closing Ritsu leaves the pausing download as it is: it is put back in
+        // the queue at the next start, which a cancelled one would not be.
+        service.shutdown();
+        let job = service.job(first).unwrap();
+        assert_eq!(
+            job.status,
+            JobStatus::Queued,
+            "closing cancelled the download"
+        );
+        assert!(job.wait_sec.is_some(), "the pause was no longer told");
+        let told = seen.len();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while seen.len() <= told && std::time::Instant::now() < deadline {
+            seen.extend(countdown_ticks(&mut events, first));
+            if seen.len() <= told {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(
+            seen.len() > told,
+            "the countdown stopped when Ritsu began closing: {seen:?}"
+        );
+
+        // A cancel ends the pause at once, and the job ends cancelled, not failed.
+        let began = std::time::Instant::now();
+        service.cancel(first).unwrap();
+        soon(
+            || {
+                let job = service.job(first).unwrap();
+                job.status == JobStatus::Cancelled && job.wait_sec.is_none()
+            },
+            "the cancelled job to be recorded as cancelled",
+        );
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(3),
+            "the cancel sat out the pause: {:?}",
+            began.elapsed()
+        );
+        let job = service.job(first).unwrap();
+        assert!(job.error.is_none(), "{:?}", job.error);
+        // Nothing of the pause outlives it: with no other job to overwrite it.
+        assert_eq!(service.queue.wait_sec_for(first), None);
+        assert_eq!(countdown_ticks(&mut events, first).last(), None);
+    }
+
+    #[test]
+    fn a_job_cancelled_while_it_paused_does_not_hold_the_next_one_back_for_a_new_cooldown() {
+        let service = working();
+        service
+            .save_settings(Settings {
+                youtube_slow_mode: true,
+                ..service.settings.get()
+            })
+            .unwrap();
+        let mut events = service.subscribe();
+        service.queue.as_if_a_youtube_job_just_finished();
+        let jobs = service
+            .enqueue(
+                &[
+                    item("https://www.youtube.com/watch?v=aaaaaaaaaa1"),
+                    item("https://www.youtube.com/watch?v=bbbbbbbbbb2"),
+                ],
+                JobSource::App,
+            )
+            .unwrap();
+        let (first, second) = (jobs[0].id, jobs[1].id);
+
+        // The first pauses, and is cancelled a few seconds in, before it reaches YouTube.
+        soon(
+            || service.job(first).unwrap().wait_sec.is_some(),
+            "the first job to pause before YouTube",
+        );
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while seen.len() < 3 && std::time::Instant::now() < deadline {
+            seen.extend(countdown_ticks(&mut events, first));
+            if seen.len() < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(
+            seen.len() >= 3,
+            "the pause was not told once a second: {seen:?}"
+        );
+        service.cancel(first).unwrap();
+        soon(
+            || service.job(first).unwrap().status == JobStatus::Cancelled,
+            "the first job to end cancelled",
+        );
+
+        // The second pauses for what is left of the cooldown counted from the
+        // request before the first: those seconds are gone already. Counted
+        // anew from the cancelled job, it would be told the whole pause.
+        let mut told = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while told.is_empty() && std::time::Instant::now() < deadline {
+            told = countdown_ticks(&mut events, second);
+            if told.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let first_told = told[0];
+        let whole = crate::pacer::streak_target(1).as_secs();
+        assert!(
+            u64::from(first_told) + 2 <= whole,
+            "the cooldown began anew at the cancelled job: told {first_told}s of a whole {whole}s"
+        );
+        service.cancel(second).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_reached_youtube_holds_the_next_one_back_for_a_cooldown() {
+        let service = working();
+        service
+            .save_settings(Settings {
+                youtube_slow_mode: true,
+                ..service.settings.get()
+            })
+            .unwrap();
+        let jobs = service
+            .enqueue(
+                &[
+                    // Its tags are known, so nothing is probed: it goes straight
+                    // to the download.
+                    EnqueueItem {
+                        track: Some(TrackMeta {
+                            title: "Alicia".into(),
+                            artist: "Lorien Testard".into(),
+                            album: "Clair Obscur: Expedition 33".into(),
+                            album_artist: "Lorien Testard".into(),
+                            track_number: Some(1),
+                            year: Some(2025),
+                            genre: String::new(),
+                        }),
+                        ..item("https://www.youtube.com/watch?v=aaaaaaaaaa1")
+                    },
+                    item("https://www.youtube.com/watch?v=bbbbbbbbbb2"),
+                ],
+                JobSource::App,
+            )
+            .unwrap();
+        assert!(!jobs[0].probe_pending);
+        let (first, second) = (jobs[0].id, jobs[1].id);
+        // The first gets as far as asking YouTube, and fails there on an
+        // engine that cannot run.
+        soon(
+            || service.job(first).unwrap().status == JobStatus::Failed,
+            "the first job to fail on YouTube",
+        );
+        // So the next pauses before YouTube, as a queued job that says for how long.
+        soon(
+            || service.job(second).unwrap().wait_sec.is_some(),
+            "the second job to pause after one that reached YouTube",
+        );
+        assert_eq!(service.job(second).unwrap().status, JobStatus::Queued);
+        service.cancel(second).unwrap();
+    }
+
+    #[test]
+    fn a_job_cancelled_while_it_waits_for_its_turn_does_not_hold_the_next_one_back() {
+        let service = working();
+        service
+            .save_settings(Settings {
+                youtube_slow_mode: true,
+                ..service.settings.get()
+            })
+            .unwrap();
+        let mut events = service.subscribe();
+        // YouTube's turn is taken for the next moments, as by a lookup.
+        service.youtube_gate.reserve(
+            true,
+            std::time::Duration::from_millis(1500),
+            std::time::Instant::now(),
+        );
+        let jobs = service
+            .enqueue(
+                &[
+                    item("https://www.youtube.com/watch?v=aaaaaaaaaa1"),
+                    item("https://www.youtube.com/watch?v=bbbbbbbbbb2"),
+                ],
+                JobSource::App,
+            )
+            .unwrap();
+        let (first, second) = (jobs[0].id, jobs[1].id);
+
+        // The first does not pause (nothing went before it) but waits for its
+        // turn, and is cancelled while it does: YouTube was never asked.
+        soon(
+            || service.job(first).unwrap().status == JobStatus::Probing,
+            "the first job to wait for its turn",
+        );
+        service.cancel(first).unwrap();
+        soon(
+            || service.job(first).unwrap().status == JobStatus::Cancelled,
+            "the first job to end cancelled",
+        );
+
+        // So the next one is not held for a cooldown. It waits for its turn
+        // as any job does, and that wait is never told as a pause.
+        let began = std::time::Instant::now();
+        loop {
+            let told = countdown_ticks(&mut events, second);
+            assert!(
+                told.is_empty(),
+                "the second job was told a pause after one that never reached YouTube: {told:?}"
+            );
+            let job = service.job(second).unwrap();
+            if !matches!(job.status, JobStatus::Queued | JobStatus::Probing) {
+                break;
+            }
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(8),
+                "the second job never got past its turn: {:?}",
+                job.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    #[test]
+    fn switching_the_built_in_server_off_stops_the_one_running() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if crate::youtube_auth::detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = crate::pot::hold_default_port();
+        let service = service();
+        crate::pot::install_fake_server(service.paths(), crate::pot::ANSWERING_SERVER);
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        let ping = service.pot_start().unwrap();
+        assert!(ping.reachable, "{ping:?}");
+        assert!(service.pot_status().managed_running);
+
+        // Switched off, it is stopped; and no job still holding the settings
+        // from before can bring it back.
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::Off;
+        service.save_settings(settings).unwrap();
+        assert!(!service.pot_status().managed_running);
+        let refused = service.pot.ensure_running().unwrap_err();
+        assert!(
+            refused.message.contains("switched off"),
+            "{}",
+            refused.message
+        );
+        assert!(!service.pot_status().managed_running);
+    }
+
+    #[test]
+    fn a_save_that_does_not_ask_for_the_server_stops_one_started_by_hand() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if crate::youtube_auth::detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = crate::pot::hold_default_port();
+        let service = service();
+        crate::pot::install_fake_server(service.paths(), crate::pot::ANSWERING_SERVER);
+        // Saved settings say Off; the wizard started the server on a draft of its own.
+        assert!(service.pot_start().unwrap().reachable);
+        assert!(service.pot_status().managed_running);
+
+        // The wizard ends with a draft that keeps Off: the server goes with it.
+        let mut settings = service.settings.get();
+        settings.youtube_slow_mode = true;
+        service.save_settings(settings).unwrap();
+        assert!(!service.pot_status().managed_running);
+    }
+
+    #[test]
+    fn the_wizard_starts_and_tests_a_server_that_saved_settings_do_not_ask_for() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if crate::youtube_auth::detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = crate::pot::hold_default_port();
+        let service = service();
+        crate::pot::install_fake_server(service.paths(), crate::pot::ANSWERING_SERVER);
+        // Saved settings say Off, and go on saying it: the wizard works on
+        // settings of its own that are not saved until its last step.
+        assert_eq!(
+            service.settings.get().youtube_po_token.mode,
+            PoTokenMode::Off
+        );
+
+        let started = service.pot_start().unwrap();
+        assert!(started.reachable, "{started:?}");
+        assert!(service.pot_status().managed_running);
+
+        let mut candidate = service.settings.get();
+        candidate.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        let result = service.youtube_test_setup(candidate, None).unwrap();
+        let pot = result
+            .checks
+            .iter()
+            .find(|check| check.id == "pot")
+            .expect("a PO Token check");
+        assert!(pot.ok, "{pot:?}");
+        assert!(
+            pot.detail.starts_with("Running at http://127.0.0.1:"),
+            "{}",
+            pot.detail
+        );
+    }
+
+    #[test]
+    fn closing_keeps_the_server_from_starting_until_an_update_is_called_off() {
+        let service = service();
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        // Nothing is installed, which is what a start says while Ritsu is not closing.
+        let idle = service.pot.start_now().unwrap_err().message;
+        assert!(idle.contains("not installed"), "{idle}");
+
+        service.shutdown();
+        let closing = service.pot.start_now().unwrap_err().message;
+        assert!(closing.contains("closing"), "{closing}");
+
+        // The update did not take over after all: the server may start again.
+        service.update_aborted();
+        assert_eq!(service.pot.start_now().unwrap_err().message, idle);
+    }
+
+    #[test]
+    fn a_download_goes_on_without_a_built_in_server_that_cannot_start() {
+        let service = ready();
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        let settings = service.settings.get();
+
+        // Nothing is installed: the download is not failed for that.
+        let gate = RequestGate::default();
+        let runtimes = JsRuntimeCache::default();
+        let ytdlp = resolve_ytdlp_for(
+            &service.engine,
+            &service.pot,
+            &gate,
+            &runtimes,
+            service.paths(),
+            &settings,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(ytdlp.youtube.po_token_url.is_none());
+        assert!(ytdlp.youtube.plugins_dir.is_none());
+        // The reason is kept for the wizard and Settings.
+        assert!(service
+            .pot_status()
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not installed")));
+    }
+
+    #[test]
+    fn a_setup_test_is_gated_by_what_it_finds() {
+        use crate::config::YouTubeCookies;
+        use crate::stand_in::{stand_in, Reply};
+
+        let service = ready();
+        let check = |result: &YouTubeTestResult, id: &str| -> YouTubeCheckItem {
+            result
+                .checks
+                .iter()
+                .find(|check| check.id == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("no check named {id}"))
+        };
+        let mut candidate = service.settings.get();
+
+        // A cookies file that is not there: said, and the live test is not started.
+        candidate.youtube_cookies = YouTubeCookies {
+            mode: CookieMode::File,
+            browser: None,
+            profile: None,
+            container: None,
+            file_path: Some("C:/nowhere/cookies.txt".into()),
+        };
+        let result = service.youtube_test_setup(candidate.clone(), None).unwrap();
+        assert!(!result.ok);
+        assert!(!check(&result, "cookies").ok);
+        assert!(check(&result, "youtube")
+            .detail
+            .contains("Fix the failed check above"));
+
+        // A server that answers, but no plugin for yt-dlp to reach it through.
+        let server = stand_in(vec![Reply::ok(r#"{"version":"2.0.2","server_uptime":1}"#)]);
+        candidate.youtube_cookies.mode = CookieMode::Off;
+        candidate.youtube_po_token.mode = PoTokenMode::External;
+        candidate.youtube_po_token.external_url = server.at.clone();
+        let result = service.youtube_test_setup(candidate.clone(), None).unwrap();
+        assert!(!result.ok);
+        assert!(check(&result, "pot").ok, "{:?}", check(&result, "pot"));
+        assert!(!check(&result, "pot-plugin").ok);
+        let live = check(&result, "youtube");
+        assert!(live.detail.contains("Fix the failed check above"));
+        // Nothing but its ping was asked of the server.
+        assert_eq!(server.asked().len(), 1, "{:?}", server.asked());
+        assert!(
+            server.asked()[0].starts_with("GET /ping "),
+            "{}",
+            server.asked()[0]
+        );
+
+        // With nothing in the way the live test is started (and here fails on its own account).
+        candidate.youtube_po_token.mode = PoTokenMode::Off;
+        let result = service.youtube_test_setup(candidate.clone(), None).unwrap();
+        let live = check(&result, "youtube");
+        assert!(
+            !live.detail.contains("Fix the failed check above"),
+            "{}",
+            live.detail
+        );
+
+        // A link that is no YouTube link is refused before anything is run.
+        assert!(service
+            .youtube_test_setup(candidate.clone(), Some("--config-location=x"))
+            .is_err());
+        assert!(service
+            .youtube_test_setup(candidate, Some("https://soundcloud.com/forss/flickermood"))
+            .is_err());
+    }
+
+    #[test]
+    fn youtube_check_cookies_file_validates_through_service() {
+        let dir = TempDir::new().unwrap();
+        let service = Service::idle(AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        })
+        .unwrap();
+
+        let good = dir.path().join("cookies.txt");
+        fs::write(
+            &good,
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tdummy\n",
+        )
+        .unwrap();
+        let ok = service
+            .youtube_check_cookies_file(&good.to_string_lossy())
+            .unwrap();
+        assert!(ok.ok);
+        assert_eq!(ok.youtube_cookies, 1);
+
+        let missing = dir.path().join("missing.txt");
+        assert!(service
+            .youtube_check_cookies_file(&missing.to_string_lossy())
+            .is_err());
     }
 
     #[test]

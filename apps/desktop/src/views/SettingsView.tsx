@@ -9,6 +9,9 @@ import {
   ErrorCircle16Filled,
   Folder20Regular,
   FolderOpen20Regular,
+  Play20Regular,
+  Sparkle20Filled,
+  Stop20Regular,
 } from '@fluentui/react-icons';
 import {
   Badge,
@@ -31,17 +34,28 @@ import {
 } from '@fluentui/react-components';
 
 import { useCommonStyles } from '../components/styles';
-import { api } from '../lib/api';
+import { api, messageOf } from '../lib/api';
 import { LAYOUT_TOKENS, renderLayout, validateLayout } from '../lib/layout';
-import { useRitsu } from '../lib/ritsu';
+import { useRitsu, DEFAULT_SETTINGS } from '../lib/ritsu';
+import {
+  OPERA_SINGLE_PROFILE,
+  needsCookiesFile,
+  normalizeServerUrl,
+} from '../lib/youtubeSettings';
 import type {
   AudioQuality,
   ComponentInfo,
+  CookieBrowser,
+  CookieMode,
   EngineKind,
   EngineProgress,
+  JsRuntimeKind,
   PlayerStatus,
+  PoPingResult,
+  PoTokenMode,
   Settings,
   ThemeMode,
+  YouTubeDiagnostics,
 } from '../lib/types';
 
 const QUALITIES: ReadonlyArray<{ value: AudioQuality; label: string }> = [
@@ -679,18 +693,424 @@ function UpdateStatus() {
   }
 }
 
+const JS_RUNTIME_LABEL: Record<JsRuntimeKind, string> = {
+  deno: 'Deno',
+  node: 'Node.js',
+};
+
+const BROWSERS: ReadonlyArray<{ value: CookieBrowser; label: string }> = [
+  { value: 'firefox', label: 'Firefox (recommended)' },
+  { value: 'chrome', label: 'Chrome' },
+  { value: 'edge', label: 'Edge' },
+  { value: 'brave', label: 'Brave' },
+  { value: 'vivaldi', label: 'Vivaldi' },
+  { value: 'opera', label: 'Opera' },
+  { value: 'chromium', label: 'Chromium' },
+];
+
+function YouTubeSection() {
+  const common = useCommonStyles();
+  const styles = useStyles();
+  const { settings, updateSettings, potProgress, setYoutubeWizardOpen, notify, report } =
+    useRitsu();
+  const change = useChange();
+  const [diag, setDiag] = useState<YouTubeDiagnostics | null>(null);
+  const yt = settings.youtubeCookies ?? DEFAULT_SETTINGS.youtubeCookies;
+  const pot = settings.youtubePoToken ?? DEFAULT_SETTINGS.youtubePoToken;
+  const [urlDraft, setUrlDraft] = useState(pot.externalUrl);
+  const [ping, setPing] = useState<PoPingResult | null>(null);
+  const [busyAction, setBusyAction] = useState<'ping' | 'start' | 'check' | null>(null);
+
+  const loadDiag = () => {
+    api
+      .youtubeDiagnostics()
+      .then(setDiag)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    setUrlDraft((settings.youtubePoToken ?? DEFAULT_SETTINGS.youtubePoToken).externalUrl);
+  }, [settings.youtubePoToken?.externalUrl]);
+
+  useEffect(() => {
+    loadDiag();
+  }, [potProgress?.phase]);
+
+  const pickCookiesFile = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        directory: false,
+        title: 'Choose a cookies.txt file',
+        filters: [{ name: 'Cookies file', extensions: ['txt'] }],
+      });
+      if (typeof picked === 'string') {
+        await updateSettings({
+          youtubeCookies: { ...yt, mode: 'file', filePath: picked },
+        });
+        const check = await api.youtubeCheckCookiesFile(picked);
+        notify(check.message, check.ok ? 'success' : 'error');
+      }
+    } catch (error) {
+      report(error);
+    }
+  };
+
+  const commitExternalUrl = async (): Promise<boolean> => {
+    const saved = settings.youtubePoToken ?? DEFAULT_SETTINGS.youtubePoToken;
+    const trimmed = normalizeServerUrl(urlDraft);
+    if (trimmed === null || trimmed === saved.externalUrl) {
+      return true;
+    }
+    try {
+      await updateSettings({
+        youtubePoToken: { ...pot, externalUrl: trimmed },
+      });
+      return true;
+    } catch (error) {
+      report(error);
+      return false;
+    }
+  };
+
+  const testPing = async (explicit?: string) => {
+    setBusyAction('ping');
+    try {
+      setPing(await api.potPing(explicit));
+    } catch (error) {
+      setPing({ reachable: false, version: null, uptimeSec: null, error: messageOf(error) });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const startPot = async () => {
+    setBusyAction('start');
+    try {
+      const res = await api.potStart();
+      setPing(res);
+      loadDiag();
+      notify(
+        res.reachable ? 'PO Token server is running' : (res.error ?? 'Could not start server.'),
+        res.reachable ? 'success' : 'error',
+      );
+    } catch (error) {
+      report(error);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const stopPot = async () => {
+    try {
+      await api.potStop();
+      setPing(null);
+      loadDiag();
+    } catch (error) {
+      report(error);
+    }
+  };
+
+  const potInfo = diag?.pot;
+  const busyPot =
+    potProgress !== null && potProgress.phase !== 'done' && potProgress.phase !== 'failed';
+  const browserProfiles = diag?.profiles.filter((p) => p.browser === (yt.browser ?? 'firefox')) ?? [];
+
+  return (
+    <Section title="YouTube">
+      <div className={common.row} style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+        <Body1 className={common.muted}>
+          Optional tools for YouTube bot checks, PO Tokens, and album pacing. SoundCloud is
+          unaffected.
+        </Body1>
+        <Button
+          appearance="primary"
+          size="small"
+          icon={<Sparkle20Filled />}
+          onClick={() => setYoutubeWizardOpen(true)}
+        >
+          Open setup wizard…
+        </Button>
+      </div>
+
+      <Setting
+        label="Slow mode"
+        hint="Wait 10–25 seconds between consecutive YouTube tracks and space out lookups so albums don't trip rate limits."
+      >
+        <Switch
+          aria-label="YouTube slow mode"
+          checked={settings.youtubeSlowMode}
+          onChange={(_, data) => void change({ youtubeSlowMode: data.checked })}
+        />
+      </Setting>
+
+      <Setting
+        label="Cookies"
+        hint="Pass browser cookies or a cookies.txt file to yt-dlp on YouTube to clear bot checks."
+      >
+        <div className={common.column} style={{ gap: '8px' }}>
+          <Select
+            aria-label="YouTube cookies mode"
+            value={yt.mode}
+            onChange={(_, data) => {
+              const mode = data.value as CookieMode;
+              // File mode is saved only with a file: none chosen yet, one is
+              // asked for first, and cancelling leaves the mode as it was.
+              if (needsCookiesFile(mode, yt.filePath)) {
+                void pickCookiesFile();
+                return;
+              }
+              const firstFirefox = diag?.profiles.find((p) => p.browser === 'firefox');
+              void change({
+                youtubeCookies: {
+                  ...yt,
+                  mode,
+                  browser: mode === 'browser' ? (yt.browser ?? 'firefox') : yt.browser,
+                  profile:
+                    mode === 'browser'
+                      ? (yt.profile ?? firstFirefox?.id ?? null)
+                      : yt.profile,
+                },
+              });
+            }}
+          >
+            <option value="off">Off (anonymous)</option>
+            <option value="browser">From browser</option>
+            <option value="file">From cookies.txt file</option>
+          </Select>
+
+          {yt.mode === 'browser' && (
+            <>
+              <div className={common.row}>
+                <Select
+                  className={common.grow}
+                  aria-label="Cookie browser"
+                  value={yt.browser ?? 'firefox'}
+                  onChange={(_, data) => {
+                    const browser = data.value as CookieBrowser;
+                    const first = diag?.profiles.find((p) => p.browser === browser)?.id ?? null;
+                    void change({
+                      youtubeCookies: {
+                        ...yt,
+                        browser,
+                        profile: first,
+                        // A container is Firefox's alone: another browser would
+                        // take the name for part of the profile.
+                        container: browser === 'firefox' ? yt.container : null,
+                      },
+                    });
+                  }}
+                >
+                  {BROWSERS.map((b) => (
+                    <option key={b.value} value={b.value}>
+                      {b.label}
+                    </option>
+                  ))}
+                </Select>
+                {browserProfiles.length > 0 && (
+                  <Select
+                    className={common.grow}
+                    aria-label="Browser profile"
+                    value={yt.profile ?? browserProfiles[0]?.id ?? ''}
+                    onChange={(_, data) =>
+                      void change({
+                        youtubeCookies: { ...yt, profile: data.value },
+                      })
+                    }
+                  >
+                    {browserProfiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                        {p.isDefault ? ' (default)' : ''}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </div>
+              {yt.browser === 'opera' && (
+                <Caption1 className={common.muted}>{OPERA_SINGLE_PROFILE}</Caption1>
+              )}
+              {(yt.browser ?? 'firefox') !== 'firefox' && (
+                <Caption1 className={common.muted}>
+                  Chrome 127+ and recent Edge use Windows App-Bound Encryption — if reading fails,
+                  use a cookies.txt file instead.
+                </Caption1>
+              )}
+            </>
+          )}
+
+          {yt.mode === 'file' && (
+            <div className={common.row}>
+              <Input
+                className={common.grow}
+                readOnly
+                aria-label="cookies.txt path"
+                placeholder="Choose a cookies.txt file"
+                value={yt.filePath ?? ''}
+              />
+              <Button icon={<Folder20Regular />} onClick={() => void pickCookiesFile()}>
+                Browse…
+              </Button>
+            </div>
+          )}
+        </div>
+      </Setting>
+
+      <Setting
+        label="PO Token generator"
+        hint={
+          diag?.jsRuntime
+            ? `JS runtime detected: ${JS_RUNTIME_LABEL[diag.jsRuntime.kind]} ${diag.jsRuntime.version}.`
+            : 'Optional bgutil provider for YouTube PO Tokens (Node 22+ or external server).'
+        }
+      >
+        <div className={common.column} style={{ gap: '8px' }}>
+          <Select
+            aria-label="PO Token mode"
+            value={pot.mode}
+            onChange={(_, data) => {
+              setPing(null);
+              void change({
+                youtubePoToken: { ...pot, mode: data.value as PoTokenMode },
+              });
+            }}
+          >
+            <option value="off">Off</option>
+            <option value="managedNode">Built-in Node server</option>
+            <option value="external">External server URL</option>
+          </Select>
+
+          {pot.mode === 'managedNode' && (
+            <>
+              <div className={common.row} style={{ flexWrap: 'wrap' }}>
+                {potInfo?.managedRunning && (
+                  <Badge appearance="tint" color="success" size="small">
+                    Running · {potInfo.managedUrl}
+                  </Badge>
+                )}
+                {(!potInfo?.serverInstalled || !potInfo.pluginInstalled) && (
+                  <Button
+                    appearance="primary"
+                    size="small"
+                    icon={<CloudArrowDown20Regular />}
+                    disabled={busyPot || !diag?.node?.supported || !diag?.npmAvailable}
+                    onClick={() => void api.potInstallServer().catch(report)}
+                  >
+                    Install server
+                  </Button>
+                )}
+                {potInfo?.serverInstalled && !potInfo.managedRunning && (
+                  <Button
+                    appearance="secondary"
+                    size="small"
+                    icon={busyAction === 'start' ? <Spinner size="tiny" /> : <Play20Regular />}
+                    disabled={busyAction !== null || busyPot}
+                    onClick={() => void startPot()}
+                  >
+                    Start server
+                  </Button>
+                )}
+                {potInfo?.managedRunning && (
+                  <Button
+                    appearance="secondary"
+                    size="small"
+                    icon={<Stop20Regular />}
+                    onClick={() => void stopPot()}
+                  >
+                    Stop server
+                  </Button>
+                )}
+              </div>
+              {busyPot && potProgress && (
+                <div className={common.column} style={{ gap: '4px' }}>
+                  <Caption1 className={common.muted}>
+                    {potProgress.message ?? 'Setting up PO Token server…'}
+                  </Caption1>
+                  <ProgressBar />
+                </div>
+              )}
+              {potInfo?.lastError && !busyPot && (
+                <Caption1 className={styles.problem}>{potInfo.lastError}</Caption1>
+              )}
+            </>
+          )}
+
+          {pot.mode === 'external' && (
+            <>
+              <div className={common.row}>
+                <Input
+                  className={common.grow}
+                  aria-label="External PO Token server URL"
+                  value={urlDraft}
+                  onChange={(_, data) => setUrlDraft(data.value)}
+                  onBlur={() => void commitExternalUrl()}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      void commitExternalUrl();
+                    }
+                  }}
+                />
+                <Button
+                  appearance="secondary"
+                  size="small"
+                  icon={busyAction === 'ping' ? <Spinner size="tiny" /> : <ArrowSync20Regular />}
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    void commitExternalUrl().then((ok) => {
+                      if (ok) {
+                        void testPing(urlDraft);
+                      }
+                    });
+                  }}
+                >
+                  Test
+                </Button>
+              </div>
+              {ping && (
+                <Caption1 className={ping.reachable ? styles.ok : styles.problem}>
+                  {ping.reachable
+                    ? `Connected · bgutil ${ping.version ?? 'ready'}`
+                    : (ping.error ?? 'Could not connect.')}
+                </Caption1>
+              )}
+              {!potInfo?.pluginInstalled && (
+                <div className={common.row}>
+                  <Button
+                    appearance="secondary"
+                    size="small"
+                    icon={<CloudArrowDown20Regular />}
+                    disabled={busyPot}
+                    onClick={() => void api.potInstallPlugin().catch(report)}
+                  >
+                    Install yt-dlp plugin
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </Setting>
+    </Section>
+  );
+}
+
 function AboutSection() {
   const common = useCommonStyles();
-  const { snapshot, settings } = useRitsu();
+  const { snapshot, settings, openWhatsNew } = useRitsu();
   const change = useChange();
   const app = snapshot!.app;
   return (
     <Section title="About">
       <Setting label="Version" hint="A newer version is installed from here.">
-        <Body1>
-          Ritsu {app.version}
-          {app.dev ? ' (development build)' : ''}
-        </Body1>
+        <div className={common.row} style={{ flexWrap: 'wrap' }}>
+          <Body1>
+            Ritsu {app.version}
+            {app.dev ? ' (development build)' : ''}
+          </Body1>
+          <Button appearance="secondary" size="small" onClick={() => openWhatsNew(true)}>
+            What&apos;s new
+          </Button>
+        </div>
         <UpdateStatus />
       </Setting>
       <Setting
@@ -724,6 +1144,7 @@ export function SettingsView() {
           <LibrarySection />
           <AppearanceSection />
           <EngineSection />
+          <YouTubeSection />
           <BrowserSection />
           <AboutSection />
         </div>

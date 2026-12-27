@@ -333,6 +333,10 @@ pub struct Job {
     pub created_at: i64,
     pub updated_at: i64,
     pub finished_at: Option<i64>,
+    /// Seconds left in a YouTube slow-mode pause before this queued job starts.
+    /// Transient: never written to the database, and left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_sec: Option<u32>,
     /// The tags are still guesses and must be looked up before downloading.
     #[serde(skip)]
     pub probe_pending: bool,
@@ -371,6 +375,7 @@ impl Job {
             created_at: now,
             updated_at: now,
             finished_at: None,
+            wait_sec: None,
             probe_pending: true,
             cover_url: None,
         }
@@ -381,6 +386,9 @@ impl Job {
     pub fn set_status(&mut self, status: JobStatus) {
         self.status = status;
         self.updated_at = now_secs();
+        if status != JobStatus::Queued {
+            self.wait_sec = None;
+        }
         if status.is_finished() {
             self.finished_at = Some(self.updated_at);
             self.speed_bps = None;

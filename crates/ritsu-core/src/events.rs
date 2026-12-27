@@ -12,6 +12,9 @@ pub const JOBS_CHANGED: &str = "jobs://changed";
 /// An engine install or update progressed, finished or failed. Payload:
 /// `EngineProgress`.
 pub const ENGINE_PROGRESS: &str = "engine://progress";
+/// A PO Token server or plugin install progressed, finished or failed.
+/// Payload: `PotProgress`.
+pub const POT_PROGRESS: &str = "pot://progress";
 /// Settings changed. Payload: `Settings`.
 pub const SETTINGS_CHANGED: &str = "settings://changed";
 

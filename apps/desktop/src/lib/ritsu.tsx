@@ -20,7 +20,14 @@ import { isActive, type Job } from '@ritsu/protocol';
 import { buildTheme, type ColorMode } from '@ritsu/ui-theme';
 
 import { api, messageOf } from './api';
-import type { EngineProgress, Settings, Snapshot, UpdateInfo, UpdateProgress } from './types';
+import type {
+  EngineProgress,
+  PotProgress,
+  Settings,
+  Snapshot,
+  UpdateInfo,
+  UpdateProgress,
+} from './types';
 import { DEFAULT_TEMPLATE } from './layout';
 import {
   AUTOMATIC_CHECK_DELAY,
@@ -32,6 +39,13 @@ import {
   withProgress,
   type UpdateState,
 } from './updateState';
+import {
+  RELEASES,
+  manualWhatsNewReleases,
+  whatsNewOnStartup,
+  type WhatsNewRelease,
+} from './whatsnew';
+import { potNotice } from './potProgress';
 
 export type { UpdateState };
 
@@ -55,6 +69,18 @@ export const DEFAULT_SETTINGS: Settings = {
   autoRegisterHost: true,
   saveAlbumArtFile: false,
   checkForUpdates: true,
+  youtubeSlowMode: false,
+  youtubeCookies: {
+    mode: 'off',
+    browser: null,
+    profile: null,
+    container: null,
+    filePath: null,
+  },
+  youtubePoToken: {
+    mode: 'off',
+    externalUrl: 'http://127.0.0.1:4416',
+  },
 };
 
 export const VIEW_TITLES: Record<View, string> = {
@@ -86,12 +112,25 @@ interface RitsuContextValue {
   jobs: Job[];
   /** Progress of the engine install or update running now, if any. */
   engineProgress: EngineProgress | null;
+  /** Progress of a PO Token plugin or server install running now, if any. */
+  potProgress: PotProgress | null;
+  /** Whether the themed YouTube setup wizard dialog is open. */
+  youtubeWizardOpen: boolean;
+  /** Whether the What's New modal is open (auto-shown on upgrade, or opened manually). */
+  whatsNewOpen: boolean;
+  /** Releases currently presented in the What's New modal (cumulative on upgrade, or recent). */
+  whatsNewReleases: readonly WhatsNewRelease[];
+  /** Version the user upgraded from when What's New opened automatically, else null. */
+  whatsNewPreviousVersion: string | null;
   colorMode: ColorMode;
   theme: Theme;
   view: View;
   toasts: ToastItem[];
   update: UpdateState;
   setView: (view: View) => void;
+  setYoutubeWizardOpen: (open: boolean) => void;
+  openWhatsNew: (manual?: boolean) => void;
+  closeWhatsNew: () => void;
   updateSettings: (patch: Partial<Settings>) => Promise<void>;
   refreshSnapshot: () => Promise<void>;
   /** Looks for a newer release; resolves with it, or with `null` when there is none or the look failed. */
@@ -114,6 +153,11 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
   const [failure, setFailure] = useState<string | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [engineProgress, setEngineProgress] = useState<EngineProgress | null>(null);
+  const [potProgress, setPotProgress] = useState<PotProgress | null>(null);
+  const [youtubeWizardOpen, setYoutubeWizardOpen] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [whatsNewReleases, setWhatsNewReleases] = useState<readonly WhatsNewRelease[]>([]);
+  const [whatsNewPreviousVersion, setWhatsNewPreviousVersion] = useState<string | null>(null);
   const [systemDark, setSystemDark] = useState(() => darkQuery().matches);
   const [view, setView] = useState<View>('queue');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -192,6 +236,23 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const openWhatsNew = useCallback((manual = true) => {
+    const app = snapshot?.app;
+    const current = app?.version ?? '0.0.0';
+    const isDev = app?.dev ?? false;
+    setWhatsNewReleases(manualWhatsNewReleases(RELEASES, current, isDev));
+    setWhatsNewPreviousVersion(null);
+    setWhatsNewOpen(true);
+    if (manual) {
+      void api.whatsNewMarkSeen().catch(() => {});
+    }
+  }, [snapshot?.app]);
+
+  const closeWhatsNew = useCallback(() => {
+    setWhatsNewOpen(false);
+    void api.whatsNewMarkSeen().catch(() => {});
+  }, []);
+
   // Start-up: load everything, subscribe to events, then show the window.
   // The window starts hidden so that it never flashes white or unthemed.
   useEffect(() => {
@@ -201,10 +262,11 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
 
     (async () => {
       try {
-        const [initial, active, finished] = await Promise.all([
+        const [initial, active, finished, whatsNew] = await Promise.all([
           api.snapshot(),
           api.listJobs('active', 200),
           api.listJobs('finished', 100),
+          api.whatsNewStatus().catch(() => null),
         ]);
         if (disposed) {
           return;
@@ -213,6 +275,22 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
         setJobs(sortJobs([...active, ...finished]));
         // Keep the window material in step with a theme choice saved earlier.
         await api.setThemeMode(initial.settings.themeMode);
+        // Decide whether to show "What's new" after this launch.
+        if (whatsNew) {
+          const decision = whatsNewOnStartup(
+            RELEASES,
+            whatsNew,
+            { isDev: initial.app.dev, freshInstall: !initial.settings.libraryDir },
+          );
+          if (decision.open) {
+            setWhatsNewReleases(decision.releases);
+            setWhatsNewPreviousVersion(decision.previousVersion);
+            setWhatsNewOpen(true);
+          } else if (decision.markSeen) {
+            // Brand-new install: record current version silently so future updates show What's New.
+            void api.whatsNewMarkSeen().catch(() => {});
+          }
+        }
         // A quiet look for a newer version, once start-up is out of the way.
         const firstRun = !initial.settings.libraryDir || !initial.engine.ready;
         const onItsOwn = checksOnItsOwn({
@@ -262,6 +340,15 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
           notify(message ?? 'The download failed.', 'error');
         }
         if (phase === 'done' || phase === 'failed') {
+          void refreshSnapshot();
+        }
+      }),
+      listen<PotProgress>('pot://progress', (event) => {
+        setPotProgress(event.payload);
+        // Only how an install ended is told here; its going is shown where it was started.
+        const notice = potNotice(event.payload);
+        if (notice) {
+          notify(notice.text, notice.intent);
           void refreshSnapshot();
         }
       }),
@@ -359,12 +446,20 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       settings,
       jobs,
       engineProgress,
+      potProgress,
+      youtubeWizardOpen,
+      whatsNewOpen,
+      whatsNewReleases,
+      whatsNewPreviousVersion,
       colorMode,
       theme,
       view,
       toasts,
       update,
       setView,
+      setYoutubeWizardOpen,
+      openWhatsNew,
+      closeWhatsNew,
       updateSettings,
       refreshSnapshot,
       checkForUpdate,
@@ -379,11 +474,18 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       settings,
       jobs,
       engineProgress,
+      potProgress,
+      youtubeWizardOpen,
+      whatsNewOpen,
+      whatsNewReleases,
+      whatsNewPreviousVersion,
       colorMode,
       theme,
       view,
       toasts,
       update,
+      openWhatsNew,
+      closeWhatsNew,
       updateSettings,
       refreshSnapshot,
       checkForUpdate,

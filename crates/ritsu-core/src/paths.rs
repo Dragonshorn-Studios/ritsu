@@ -59,6 +59,21 @@ impl AppPaths {
         self.engine_dir().join("ffmpeg")
     }
 
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.engine_dir().join("plugins")
+    }
+
+    pub fn bgutil_dir(&self) -> PathBuf {
+        self.engine_dir().join("bgutil")
+    }
+
+    /// Standalone marker beside `config.json` holding the last app version
+    /// whose "What's new" dialog the user dismissed. Kept outside `Settings`
+    /// so `deny_unknown_fields` and user preferences are unaffected.
+    pub fn last_seen_version_file(&self) -> PathBuf {
+        self.roaming.join("last-seen-version")
+    }
+
     pub fn log_dir(&self) -> PathBuf {
         self.local.join("logs")
     }
