@@ -54,6 +54,7 @@ import type {
   YouTubeDiagnostics,
   YouTubeTestResult,
 } from '../lib/types';
+import { OPERA_SINGLE_PROFILE, stopServerOnWizardClose } from '../lib/youtubeSettings';
 import { useCommonStyles } from './styles';
 
 const STEPS = [
@@ -592,14 +593,25 @@ export function YouTubeWizard({ open: isOpen, onClose }: YouTubeWizardProps) {
   const isChromium = (draft.youtubeCookies.browser ?? 'firefox') !== 'firefox';
   const pot = diagnostics?.pot;
 
+  /** Closes the wizard without saving what was chosen in it. */
+  const close = () => {
+    // A server started here for a draft that is not saved would run on with
+    // no saved setting asking for it, and no button left to stop it.
+    if (stopServerOnWizardClose(safeSettings.youtubePoToken.mode, pot?.managedRunning ?? false, busyPot)) {
+      void api.potStop().catch(report);
+    }
+    onClose();
+  };
+
   return (
     <Dialog
       open
       onOpenChange={(_, data) => {
         // An install goes on in the background and loses nothing by the wizard
-        // being closed, so only a save in flight keeps it open.
-        if (!data.open && !saving) {
-          onClose();
+        // being closed, so only a save or a test in flight keeps it open: a
+        // test may be starting the server, and a close must come after it.
+        if (!data.open && !saving && !testing) {
+          close();
         }
       }}
     >
@@ -895,6 +907,10 @@ export function YouTubeWizard({ open: isOpen, onClose }: YouTubeWizardProps) {
                                 </Select>
                               </Field>
                             )}
+
+                        {(draft.youtubeCookies.browser ?? 'firefox') === 'opera' && (
+                          <Caption1 className={common.muted}>{OPERA_SINGLE_PROFILE}</Caption1>
+                        )}
 
                         {!isChromium && (
                           <Field
@@ -1303,7 +1319,7 @@ export function YouTubeWizard({ open: isOpen, onClose }: YouTubeWizardProps) {
                 )}
               </div>
               <div className={common.row}>
-                <Button appearance="secondary" disabled={saving} onClick={onClose}>
+                <Button appearance="secondary" disabled={saving || testing} onClick={close}>
                   Cancel
                 </Button>
                 {step < STEPS.length - 1 ? (

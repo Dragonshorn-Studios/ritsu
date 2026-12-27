@@ -1517,11 +1517,12 @@ impl Service {
         let saved = self.settings.update(next)?;
         // Known to the server itself, so that no job holding the settings from
         // before can start it again once it has been switched off.
-        self.pot
-            .set_wanted(saved.youtube_po_token.mode == PoTokenMode::ManagedNode);
-        if previous.youtube_po_token.mode == PoTokenMode::ManagedNode
-            && saved.youtube_po_token.mode != PoTokenMode::ManagedNode
-        {
+        let wanted = saved.youtube_po_token.mode == PoTokenMode::ManagedNode;
+        self.pot.set_wanted(wanted);
+        // A server runs on only while saved settings ask for it. One started
+        // by hand from the setup wizard, on a draft of its own, goes with the
+        // save that does not keep it.
+        if !wanted {
             self.pot.shutdown();
         }
         self.emit(
@@ -3532,6 +3533,115 @@ mod tests {
         );
         service.cancel(second).unwrap();
     }
+
+    #[test]
+    fn a_job_that_reached_youtube_holds_the_next_one_back_for_a_cooldown() {
+        let service = working();
+        service
+            .save_settings(Settings {
+                youtube_slow_mode: true,
+                ..service.settings.get()
+            })
+            .unwrap();
+        let jobs = service
+            .enqueue(
+                &[
+                    // Its tags are known, so nothing is probed: it goes straight
+                    // to the download.
+                    EnqueueItem {
+                        track: Some(TrackMeta {
+                            title: "Alicia".into(),
+                            artist: "Lorien Testard".into(),
+                            album: "Clair Obscur: Expedition 33".into(),
+                            album_artist: "Lorien Testard".into(),
+                            track_number: Some(1),
+                            year: Some(2025),
+                            genre: String::new(),
+                        }),
+                        ..item("https://www.youtube.com/watch?v=aaaaaaaaaa1")
+                    },
+                    item("https://www.youtube.com/watch?v=bbbbbbbbbb2"),
+                ],
+                JobSource::App,
+            )
+            .unwrap();
+        assert!(!jobs[0].probe_pending);
+        let (first, second) = (jobs[0].id, jobs[1].id);
+        // The first gets as far as asking YouTube, and fails there on an
+        // engine that cannot run.
+        soon(
+            || service.job(first).unwrap().status == JobStatus::Failed,
+            "the first job to fail on YouTube",
+        );
+        // So the next pauses before YouTube, as a queued job that says for how long.
+        soon(
+            || service.job(second).unwrap().wait_sec.is_some(),
+            "the second job to pause after one that reached YouTube",
+        );
+        assert_eq!(service.job(second).unwrap().status, JobStatus::Queued);
+        service.cancel(second).unwrap();
+    }
+
+    #[test]
+    fn a_job_cancelled_while_it_waits_for_its_turn_does_not_hold_the_next_one_back() {
+        let service = working();
+        service
+            .save_settings(Settings {
+                youtube_slow_mode: true,
+                ..service.settings.get()
+            })
+            .unwrap();
+        let mut events = service.subscribe();
+        // YouTube's turn is taken for the next moments, as by a lookup.
+        service.youtube_gate.reserve(
+            true,
+            std::time::Duration::from_millis(1500),
+            std::time::Instant::now(),
+        );
+        let jobs = service
+            .enqueue(
+                &[
+                    item("https://www.youtube.com/watch?v=aaaaaaaaaa1"),
+                    item("https://www.youtube.com/watch?v=bbbbbbbbbb2"),
+                ],
+                JobSource::App,
+            )
+            .unwrap();
+        let (first, second) = (jobs[0].id, jobs[1].id);
+
+        // The first does not pause (nothing went before it) but waits for its
+        // turn, and is cancelled while it does: YouTube was never asked.
+        soon(
+            || service.job(first).unwrap().status == JobStatus::Probing,
+            "the first job to wait for its turn",
+        );
+        service.cancel(first).unwrap();
+        soon(
+            || service.job(first).unwrap().status == JobStatus::Cancelled,
+            "the first job to end cancelled",
+        );
+
+        // So the next one is not held for a cooldown. It waits for its turn
+        // as any job does, and that wait is never told as a pause.
+        let began = std::time::Instant::now();
+        loop {
+            let told = countdown_ticks(&mut events, second);
+            assert!(
+                told.is_empty(),
+                "the second job was told a pause after one that never reached YouTube: {told:?}"
+            );
+            let job = service.job(second).unwrap();
+            if !matches!(job.status, JobStatus::Queued | JobStatus::Probing) {
+                break;
+            }
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(8),
+                "the second job never got past its turn: {:?}",
+                job.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
     #[test]
     fn switching_the_built_in_server_off_stops_the_one_running() {
         // Needs the real node.exe; where there is none there is nothing to start.
@@ -3562,6 +3672,64 @@ mod tests {
             refused.message
         );
         assert!(!service.pot_status().managed_running);
+    }
+
+    #[test]
+    fn a_save_that_does_not_ask_for_the_server_stops_one_started_by_hand() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if crate::youtube_auth::detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = crate::pot::hold_default_port();
+        let service = service();
+        crate::pot::install_fake_server(service.paths(), crate::pot::ANSWERING_SERVER);
+        // Saved settings say Off; the wizard started the server on a draft of its own.
+        assert!(service.pot_start().unwrap().reachable);
+        assert!(service.pot_status().managed_running);
+
+        // The wizard ends with a draft that keeps Off: the server goes with it.
+        let mut settings = service.settings.get();
+        settings.youtube_slow_mode = true;
+        service.save_settings(settings).unwrap();
+        assert!(!service.pot_status().managed_running);
+    }
+
+    #[test]
+    fn the_wizard_starts_and_tests_a_server_that_saved_settings_do_not_ask_for() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if crate::youtube_auth::detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = crate::pot::hold_default_port();
+        let service = service();
+        crate::pot::install_fake_server(service.paths(), crate::pot::ANSWERING_SERVER);
+        // Saved settings say Off, and go on saying it: the wizard works on
+        // settings of its own that are not saved until its last step.
+        assert_eq!(
+            service.settings.get().youtube_po_token.mode,
+            PoTokenMode::Off
+        );
+
+        let started = service.pot_start().unwrap();
+        assert!(started.reachable, "{started:?}");
+        assert!(service.pot_status().managed_running);
+
+        let mut candidate = service.settings.get();
+        candidate.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        let result = service.youtube_test_setup(candidate, None).unwrap();
+        let pot = result
+            .checks
+            .iter()
+            .find(|check| check.id == "pot")
+            .expect("a PO Token check");
+        assert!(pot.ok, "{pot:?}");
+        assert!(
+            pot.detail.starts_with("Running at http://127.0.0.1:"),
+            "{}",
+            pot.detail
+        );
     }
 
     #[test]

@@ -142,6 +142,21 @@ pub(crate) fn resolve_ytdlp_for(
     engine.resolve_with(youtube)
 }
 
+/// Waits for the job's turn once more before the download, now that it is
+/// known where `url` leads (a short link may have led to YouTube). A job
+/// cancelled while it waits for that turn ends here.
+fn hold_turn_again(
+    gate: &RequestGate,
+    slow_mode: bool,
+    url: &str,
+    cancel: &CancelToken,
+) -> Result<()> {
+    if is_youtube_link(url) && gate.wait_turn(slow_mode, Some(cancel)) {
+        return Err(Error::cancelled());
+    }
+    Ok(())
+}
+
 struct Worker {
     db: Arc<Db>,
     settings: Arc<ConfigStore>,
@@ -347,7 +362,15 @@ impl Worker {
         }
     }
 
-    fn run_job(&self, job: &mut Job, cancel: &CancelToken) -> Result<()> {
+    /// Runs one job from its first look to its place in the library, and
+    /// says in `reached_youtube` whether it got as far as asking YouTube for
+    /// something, whatever came of it.
+    fn run_job(
+        &self,
+        job: &mut Job,
+        cancel: &CancelToken,
+        reached_youtube: &mut bool,
+    ) -> Result<()> {
         let settings = self.settings.get();
         let initial_is_yt = is_youtube_link(&job.url);
         job.set_status(JobStatus::Probing);
@@ -358,6 +381,7 @@ impl Worker {
             // Asked about shallowly: a link queued from the browser's menu
             // may lead to a playlist, which is not read track by track to be
             // found so.
+            *reached_youtube |= is_youtube_link(&job.url);
             let info = ytdlp.probe_shallow(&job.url)?;
             adopt_probe(job, &info)?;
         }
@@ -373,18 +397,13 @@ impl Worker {
 
         // If probe moved a short link or the job moved to a different site,
         // re-check pacing before downloading.
-        if is_youtube_link(&url)
-            && self
-                .youtube_gate
-                .wait_turn(settings.youtube_slow_mode, Some(cancel))
-        {
-            return Err(Error::cancelled());
-        }
+        hold_turn_again(&self.youtube_gate, settings.youtube_slow_mode, &url, cancel)?;
 
         job.set_status(JobStatus::Downloading);
         self.save(job)?;
         let staging = library.staging_dir(job.id);
         let mut last_save = Instant::now() - PROGRESS_INTERVAL;
+        *reached_youtube |= is_youtube_link(&url);
         let output = ytdlp.download(
             &url,
             &staging,
@@ -459,14 +478,17 @@ impl Worker {
         job.wait_sec = None;
 
         let staging = self.staging_dir(&job);
+        let mut reached_youtube = false;
         let outcome = if cancelled_in_wait {
             Err(Error::cancelled())
         } else {
-            self.run_job(&mut job, &cancel)
+            self.run_job(&mut job, &cancel, &mut reached_youtube)
         };
-        // One cancelled while it still paused never reached YouTube: the
-        // cooldown stays counted from the request before it.
-        if is_yt && !cancelled_in_wait {
+        // The cooldown is counted from a request YouTube really had. A job
+        // that ended before it got that far (cancelled while it paused or
+        // waited for its turn, or failed first) leaves it counted from the
+        // request before.
+        if reached_youtube {
             self.streak.record_finished(Instant::now());
         }
 
@@ -700,6 +722,55 @@ mod tests {
         // Until a look that must show the machine as it is now.
         slot.clear();
         assert_eq!(slot.get(|| None), None);
+    }
+
+    #[test]
+    fn a_turn_asked_again_holds_a_youtube_link_alone_and_ends_at_once_for_a_cancelled_job() {
+        let gap = crate::pacer::REQUEST_GAP;
+        let gate = RequestGate::default();
+        let free = || gate.reserve(true, gap, Instant::now());
+        // A link that is not YouTube's takes no turn.
+        hold_turn_again(
+            &gate,
+            true,
+            "https://soundcloud.com/forss/flickermood",
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(free(), Duration::ZERO);
+        // A turn was taken just now: a YouTube link waits for the next one.
+        let began = Instant::now();
+        hold_turn_again(
+            &gate,
+            true,
+            "https://www.youtube.com/watch?v=abc",
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(began.elapsed() >= gap);
+        // For a job that was cancelled, that wait is where it ends, at once.
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let began = Instant::now();
+        let error = hold_turn_again(
+            &gate,
+            true,
+            "https://www.youtube.com/watch?v=abc",
+            &cancelled,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert!(began.elapsed() < gap);
+        // With slow mode off nobody waits, whatever the link.
+        let began = Instant::now();
+        hold_turn_again(
+            &gate,
+            false,
+            "https://www.youtube.com/watch?v=abc",
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

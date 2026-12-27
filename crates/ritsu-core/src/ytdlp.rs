@@ -643,29 +643,17 @@ impl YtDlp {
         cancel: &CancelToken,
         on_progress: &mut dyn FnMut(DownloadProgress),
     ) -> Result<DownloadOutput> {
-        match self.download_once(url, into_dir, quality, cancel, on_progress) {
-            Ok(output) => Ok(output),
-            Err(error)
-                if !leads_to_soundcloud(url)
-                    && !cancel.is_cancelled()
-                    && pot::is_youtube_403(&error.message)
-                    && self.youtube.po_token_url.is_some() =>
-            {
-                if let Some(base_url) = self.youtube.po_token_url.as_deref() {
-                    log::info!("YouTube returned 403 with a PO Token; invalidating token and retrying once");
-                    pot::invalidate_integrity_token(base_url);
-                }
-                if cancel.is_cancelled() {
-                    return Err(Error::cancelled());
-                }
-                let _ = fs::remove_dir_all(into_dir);
-                fs::create_dir_all(into_dir)?;
-                self.download_once(url, into_dir, quality, cancel, on_progress)
-            }
-            Err(error) => Err(error),
-        }
+        run_with_403_retry(
+            url,
+            into_dir,
+            self.youtube.po_token_url.as_deref(),
+            cancel,
+            |dir| self.download_once(url, dir, quality, cancel, on_progress),
+        )
     }
 
+    /// Runs one `yt-dlp` download of `url` into `into_dir`, telling
+    /// `on_progress` how it goes.
     fn download_once(
         &self,
         url: &str,
@@ -942,6 +930,43 @@ fn soundcloud_refusal(detail: &str) -> Option<&'static str> {
     metadata::refusal_of(detail).map(metadata::Refusal::of_track)
 }
 
+/// Runs a download `attempt` in the staging folder. When it ends on a 403
+/// worth another try ([`pot::retry_after_403`]), the server is asked to
+/// re-roll its integrity token, the folder is emptied of what the first try
+/// left, and `attempt` is run once more. A job cancelled while the server
+/// was asked ends there.
+fn run_with_403_retry<T>(
+    url: &str,
+    into_dir: &Path,
+    po_token_url: Option<&str>,
+    cancel: &CancelToken,
+    mut attempt: impl FnMut(&Path) -> Result<T>,
+) -> Result<T> {
+    match attempt(into_dir) {
+        Ok(output) => Ok(output),
+        Err(error)
+            if pot::retry_after_403(
+                leads_to_soundcloud(url),
+                &error.message,
+                cancel.is_cancelled(),
+                po_token_url.is_some(),
+            ) =>
+        {
+            log::info!(
+                "YouTube returned 403 with a PO Token; invalidating token and retrying once"
+            );
+            pot::invalidate_integrity_token(po_token_url.unwrap_or_default());
+            if cancel.is_cancelled() {
+                return Err(Error::cancelled());
+            }
+            let _ = fs::remove_dir_all(into_dir);
+            fs::create_dir_all(into_dir)?;
+            attempt(into_dir)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -1088,6 +1113,140 @@ mod tests {
                 "SoundCloud command must not contain {forbidden}: {sc_args:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_cookies_file_and_a_server_reached_without_the_plugin_are_said_on_the_command() {
+        let from_file = described().with_youtube_options(YouTubeOptions {
+            cookies: YouTubeCookies {
+                mode: CookieMode::File,
+                browser: None,
+                profile: None,
+                container: None,
+                file_path: Some("  C:/Users/me/cookies.txt ".into()),
+            },
+            ..YouTubeOptions::default()
+        });
+        let args = words(&from_file.command_for("https://www.youtube.com/watch?v=abc"));
+        assert!(
+            args.windows(2)
+                .any(|p| p[0] == "--cookies" && p[1] == "C:/Users/me/cookies.txt"),
+            "{args:?}"
+        );
+        assert!(!args.contains(&"--cookies-from-browser".to_string()));
+
+        // No plugin folder of our own: the server is named all the same.
+        let server = described().with_youtube_options(YouTubeOptions {
+            po_token_url: Some("http://127.0.0.1:4416".into()),
+            ..YouTubeOptions::default()
+        });
+        let args = words(&server.command_for("https://www.youtube.com/watch?v=abc"));
+        assert!(
+            args.windows(2).any(|p| p[0] == "--extractor-args"
+                && p[1] == "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"),
+            "{args:?}"
+        );
+        assert!(!args.contains(&"--plugin-dirs".to_string()));
+    }
+
+    #[test]
+    fn a_403_from_youtube_with_a_server_in_use_is_run_once_more_after_the_server_was_asked() {
+        use crate::stand_in::{stand_in, Reply};
+
+        let youtube = "https://www.youtube.com/watch?v=abc";
+        let forbidden = "ERROR: unable to download video data: HTTP Error 403: Forbidden";
+        let server = stand_in(vec![Reply::status(200)]);
+        let dir = tempfile::TempDir::new().unwrap();
+        let staging = dir.path().join("staging");
+        let mut runs = 0;
+
+        // The first run fails on a 403, leaving half a file behind.
+        let outcome = run_with_403_retry(
+            youtube,
+            &staging,
+            Some(&server.at),
+            &CancelToken::new(),
+            |dir| {
+                runs += 1;
+                let half = dir.join("video.part");
+                if runs == 2 {
+                    // Before this run: the server was asked, and the folder emptied.
+                    assert_eq!(server.asked(), vec!["POST /invalidate_it HTTP/1.1"]);
+                    assert!(
+                        !half.exists(),
+                        "what the first run left was still there for the second"
+                    );
+                }
+                fs::create_dir_all(dir).unwrap();
+                fs::write(&half, b"half").unwrap();
+                if runs == 1 {
+                    Err(Error::internal(forbidden))
+                } else {
+                    Ok(runs)
+                }
+            },
+        );
+        assert_eq!(outcome.unwrap(), 2);
+        assert_eq!(runs, 2);
+
+        // Once more only: a second 403 is the answer given.
+        let again = run_with_403_retry::<()>(
+            youtube,
+            &staging,
+            Some(&server.at),
+            &CancelToken::new(),
+            |_| {
+                runs += 1;
+                Err(Error::internal(forbidden))
+            },
+        );
+        assert!(again.is_err());
+        assert_eq!(runs, 4);
+        assert_eq!(server.asked().len(), 1, "{:?}", server.asked());
+
+        // Not run again for SoundCloud, for a job that was cancelled, or with
+        // no server to ask.
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        for (url, token, given) in [
+            (
+                "https://soundcloud.com/forss/flickermood",
+                CancelToken::new(),
+                Some(server.at.as_str()),
+            ),
+            (youtube, cancelled, Some(server.at.as_str())),
+            (youtube, CancelToken::new(), None),
+        ] {
+            runs = 0;
+            let outcome = run_with_403_retry::<()>(url, &staging, given, &token, |_| {
+                runs += 1;
+                Err(Error::internal(forbidden))
+            });
+            assert!(outcome.is_err());
+            assert_eq!(runs, 1, "{url}");
+        }
+        assert_eq!(server.asked().len(), 1, "{:?}", server.asked());
+
+        // A cancel that comes while the server is asked ends the job there.
+        let slow = stand_in(vec![
+            Reply::status(200).held_for(Duration::from_millis(1500))
+        ]);
+        let token = CancelToken::new();
+        let later = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            later.cancel();
+        });
+        runs = 0;
+        let outcome = run_with_403_retry::<()>(youtube, &staging, Some(&slow.at), &token, |_| {
+            runs += 1;
+            Err(Error::internal(forbidden))
+        });
+        assert_eq!(
+            outcome.unwrap_err().code,
+            crate::error::ErrorCode::Cancelled
+        );
+        assert_eq!(runs, 1);
     }
 
     #[test]

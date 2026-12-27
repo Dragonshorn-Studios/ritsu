@@ -37,6 +37,11 @@ import { useCommonStyles } from '../components/styles';
 import { api, messageOf } from '../lib/api';
 import { LAYOUT_TOKENS, renderLayout, validateLayout } from '../lib/layout';
 import { useRitsu, DEFAULT_SETTINGS } from '../lib/ritsu';
+import {
+  OPERA_SINGLE_PROFILE,
+  needsCookiesFile,
+  normalizeServerUrl,
+} from '../lib/youtubeSettings';
 import type {
   AudioQuality,
   ComponentInfo,
@@ -753,8 +758,8 @@ function YouTubeSection() {
 
   const commitExternalUrl = async (): Promise<boolean> => {
     const saved = settings.youtubePoToken ?? DEFAULT_SETTINGS.youtubePoToken;
-    const trimmed = urlDraft.trim().replace(/\/+$/, '');
-    if (!trimmed || trimmed === saved.externalUrl) {
+    const trimmed = normalizeServerUrl(urlDraft);
+    if (trimmed === null || trimmed === saved.externalUrl) {
       return true;
     }
     try {
@@ -851,7 +856,7 @@ function YouTubeSection() {
               const mode = data.value as CookieMode;
               // File mode is saved only with a file: none chosen yet, one is
               // asked for first, and cancelling leaves the mode as it was.
-              if (mode === 'file' && !yt.filePath) {
+              if (needsCookiesFile(mode, yt.filePath)) {
                 void pickCookiesFile();
                 return;
               }
@@ -885,7 +890,14 @@ function YouTubeSection() {
                     const browser = data.value as CookieBrowser;
                     const first = diag?.profiles.find((p) => p.browser === browser)?.id ?? null;
                     void change({
-                      youtubeCookies: { ...yt, browser, profile: first },
+                      youtubeCookies: {
+                        ...yt,
+                        browser,
+                        profile: first,
+                        // A container is Firefox's alone: another browser would
+                        // take the name for part of the profile.
+                        container: browser === 'firefox' ? yt.container : null,
+                      },
                     });
                   }}
                 >
@@ -915,6 +927,9 @@ function YouTubeSection() {
                   </Select>
                 )}
               </div>
+              {yt.browser === 'opera' && (
+                <Caption1 className={common.muted}>{OPERA_SINGLE_PROFILE}</Caption1>
+              )}
               {(yt.browser ?? 'firefox') !== 'firefox' && (
                 <Caption1 className={common.muted}>
                   Chrome 127+ and recent Edge use Windows App-Bound Encryption — if reading fails,

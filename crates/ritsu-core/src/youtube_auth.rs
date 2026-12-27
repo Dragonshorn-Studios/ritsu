@@ -471,8 +471,18 @@ pub fn format_cookies_from_browser(
     container: Option<&str>,
 ) -> String {
     let mut spec = browser.yt_dlp_name().to_string();
-    let profile = profile.map(str::trim).filter(|s| !s.is_empty());
-    let container = container.map(str::trim).filter(|s| !s.is_empty());
+    // Opera is read without one: yt-dlp has it among its browsers without
+    // profiles, and names a profile kept for it an error in its log.
+    let profile = profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|_| browser != CookieBrowser::Opera);
+    // Containers are Firefox's alone: a name kept from a Firefox choice is
+    // left out for any other browser, which would take it for a profile clause.
+    let container = container
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|_| browser == CookieBrowser::Firefox);
     match (profile, container) {
         (Some(p), Some(c)) => {
             spec.push(':');
@@ -770,6 +780,32 @@ Path=Profiles/xyz789.music
         assert_eq!(check.youtube_cookies, 2);
         // The mark alone makes no line of a comment a cookie.
         assert!(!inspect_cookies_text("#HttpOnly_\n").ok);
+    }
+
+    #[test]
+    fn a_container_is_named_for_firefox_alone() {
+        assert_eq!(
+            format_cookies_from_browser(CookieBrowser::Firefox, Some("abc"), Some(" Personal ")),
+            "firefox:abc::Personal"
+        );
+        // And Opera is named without a profile, whatever was kept for one.
+        assert_eq!(
+            format_cookies_from_browser(CookieBrowser::Opera, Some("Default"), Some("Personal")),
+            "opera"
+        );
+        // The others keep their profile and lose the container.
+        for browser in [
+            CookieBrowser::Chrome,
+            CookieBrowser::Edge,
+            CookieBrowser::Brave,
+            CookieBrowser::Vivaldi,
+            CookieBrowser::Chromium,
+        ] {
+            assert_eq!(
+                format_cookies_from_browser(browser, Some("Default"), Some("Personal")),
+                format!("{}:Default", browser.yt_dlp_name()),
+            );
+        }
     }
 
     #[test]

@@ -520,6 +520,19 @@ pub fn is_youtube_403(message: &str) -> bool {
     lower.contains("http error 403") || lower.contains("403: forbidden")
 }
 
+/// Whether a download that ended with `message` is run once more after the
+/// server was asked to re-roll its integrity token: only for a 403 from
+/// YouTube (so never for a link to SoundCloud, `soundcloud`), with a server in
+/// use, for a job nobody has cancelled.
+pub fn retry_after_403(
+    soundcloud: bool,
+    message: &str,
+    cancelled: bool,
+    server_in_use: bool,
+) -> bool {
+    server_in_use && !cancelled && !soundcloud && is_youtube_403(message)
+}
+
 impl PoTokenManager {
     /// `wanted` says whether settings ask for the built-in server; kept true
     /// or false by [`Self::set_wanted`] as settings change.
@@ -543,8 +556,9 @@ impl PoTokenManager {
         *lock(&self.forced_port) = Some(port);
     }
 
-    /// Says whether settings ask for the built-in server. A start asked for
-    /// with settings from before it was switched off is refused.
+    /// Says whether settings ask for the built-in server. A job's own start
+    /// ([`Self::ensure_running`]) is refused while they do not; one asked for
+    /// by hand ([`Self::start_now`]) is not.
     pub fn set_wanted(&self, wanted: bool) {
         lock(&self.state).wanted = wanted;
     }
@@ -868,12 +882,16 @@ impl PoTokenManager {
     ///
     /// A start that failed is not tried again for [`RETRY_AFTER`], and the
     /// same error is answered meanwhile, so a server that cannot start does
-    /// not hold up every YouTube command in turn.
+    /// not hold up every YouTube command in turn. While settings do not ask
+    /// for the server, none is started for a job, whatever settings the
+    /// caller is holding.
     pub fn ensure_running(&self) -> Result<String> {
         self.start(false)
     }
 
-    /// The same, asked for by hand: a failed start is tried again at once.
+    /// The same, asked for by hand (the setup wizard's Start and Test, on
+    /// settings that may not be saved yet): a failed start is tried again at
+    /// once, and saved settings refusing the server does not refuse this.
     pub fn start_now(&self) -> Result<String> {
         self.start(true)
     }
@@ -901,11 +919,6 @@ impl PoTokenManager {
                     "Ritsu is closing, so the built-in PO Token server is not started again.",
                 ));
             }
-            if !state.wanted {
-                return Err(Error::unavailable(
-                    "The built-in PO Token server is switched off in Settings.",
-                ));
-            }
         }
         {
             let mut guard = lock(&self.managed);
@@ -921,6 +934,15 @@ impl PoTokenManager {
         }
         {
             let state = lock(&self.state);
+            // Both refusals are for a start asked for on its own. One asked
+            // for by hand (the wizard's Start and Test work on settings not
+            // saved yet) goes past them, and a server that runs was handed
+            // out above whatever saved settings say of it.
+            if !retry && !state.wanted {
+                return Err(Error::unavailable(
+                    "The built-in PO Token server is switched off in Settings.",
+                ));
+            }
             if let Some((until, reason)) = &state.failed {
                 if !retry && Instant::now() < *until {
                     return Err(Error::unavailable(reason.clone()));
@@ -1128,14 +1150,82 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unreachable_or_invalid_ping_urls_cleanly() {
+    fn a_server_that_is_not_one_is_said_to_be_just_that() {
+        use crate::stand_in::{stand_in, Reply};
+
         let bad = ping_url("ftp://127.0.0.1:4416");
         assert!(!bad.reachable);
         assert!(bad.error.unwrap().contains("http://"));
 
-        let unused = pick_loopback_port().unwrap();
-        // Binding without responding could time out; instead pick an unused port after binding.
-        let _ = unused;
+        // Something answers, but not as bgutil does: a login page, a refusal.
+        let page = stand_in(vec![Reply::ok("<html>Sign in</html>")]);
+        let ping = ping_url(&page.at);
+        assert!(!ping.reachable);
+        let error = ping.error.unwrap();
+        assert!(error.contains("invalid JSON"), "{error}");
+
+        let refusing = stand_in(vec![Reply::status(503)]);
+        let ping = ping_url(&refusing.at);
+        assert!(!ping.reachable);
+        let error = ping.error.unwrap();
+        assert!(error.contains("503"), "{error}");
+    }
+
+    #[test]
+    fn only_a_403_from_youtube_with_a_server_in_use_is_run_again() {
+        let forbidden = "ERROR: unable to download video data: HTTP Error 403: Forbidden";
+        assert!(retry_after_403(false, forbidden, false, true));
+        assert!(
+            !retry_after_403(true, forbidden, false, true),
+            "never for SoundCloud"
+        );
+        assert!(
+            !retry_after_403(false, forbidden, true, true),
+            "not for a job that was cancelled"
+        );
+        assert!(
+            !retry_after_403(false, forbidden, false, false),
+            "with no server there is nobody to ask"
+        );
+        assert!(!retry_after_403(
+            false,
+            "Sign in to confirm you're not a bot",
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn the_server_is_asked_to_re_roll_its_token_on_its_own_path() {
+        use crate::stand_in::{stand_in, Reply};
+
+        let server = stand_in(vec![Reply::status(200)]);
+        invalidate_integrity_token(&server.at);
+        assert_eq!(server.asked(), vec!["POST /invalidate_it HTTP/1.1"]);
+    }
+
+    #[test]
+    fn a_start_asked_for_by_hand_is_not_refused_by_settings() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        };
+        paths.ensure_dirs().unwrap();
+        // Not installed, which is what a start says while nothing refuses it.
+        let manager = PoTokenManager::new(paths, false);
+        let refused = manager.ensure_running().unwrap_err();
+        assert!(
+            refused.message.contains("switched off"),
+            "{}",
+            refused.message
+        );
+        let by_hand = manager.start_now().unwrap_err();
+        assert!(
+            by_hand.message.contains("not installed"),
+            "{}",
+            by_hand.message
+        );
     }
 
     #[test]
@@ -1306,14 +1396,14 @@ mod tests {
         let manager = PoTokenManager::new(paths, true);
         // The user switches the built-in server off; a job still holds the settings from before.
         manager.set_wanted(false);
-        let error = manager.start_now().unwrap_err();
+        let error = manager.ensure_running().unwrap_err();
         assert!(error.message.contains("switched off"), "{}", error.message);
         assert!(
             !starts.exists(),
             "the server was started for a job all the same"
         );
-        // Switched back on, it is started again.
-        manager.set_wanted(true);
+        // Asked for by hand (the wizard, on settings not saved yet), it is
+        // started all the same.
         manager.start_now().unwrap_err();
         assert!(starts.exists());
     }
