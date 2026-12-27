@@ -24,7 +24,7 @@ export interface WhatsNewRelease {
 export const RELEASES: readonly WhatsNewRelease[] = [
   {
     version: '0.1.15',
-    date: null,
+    date: '2026-12-27',
     summary: 'Better tools for reliable YouTube downloads, a guided setup wizard, and in-app release notes.',
     items: [
       {
