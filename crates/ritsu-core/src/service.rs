@@ -351,7 +351,10 @@ impl Service {
         let settings = Arc::new(ConfigStore::load(&paths)?);
         let db = Arc::new(Db::open(&paths.db_file())?);
         let engine = Arc::new(EngineManager::new(paths.clone()));
-        let pot = Arc::new(PoTokenManager::new(paths.clone()));
+        let pot = Arc::new(PoTokenManager::new(
+            paths.clone(),
+            settings.get().youtube_po_token.mode == PoTokenMode::ManagedNode,
+        ));
         let youtube_gate = Arc::new(RequestGate::default());
         let runtimes = Arc::new(JsRuntimeCache::default());
         let (events, _) = broadcast::channel(512);
@@ -1512,6 +1515,10 @@ impl Service {
     pub fn save_settings(&self, next: Settings) -> Result<Settings> {
         let previous = self.settings.get();
         let saved = self.settings.update(next)?;
+        // Known to the server itself, so that no job holding the settings from
+        // before can start it again once it has been switched off.
+        self.pot
+            .set_wanted(saved.youtube_po_token.mode == PoTokenMode::ManagedNode);
         if previous.youtube_po_token.mode == PoTokenMode::ManagedNode
             && saved.youtube_po_token.mode != PoTokenMode::ManagedNode
         {
@@ -1565,10 +1572,10 @@ impl Service {
 
     // -- YouTube access & PO Token -------------------------------------------
 
-    /// Stops background work and managed child processes cleanly before the
-    /// process ends.
+    /// Stops the managed server before the process ends. A download in
+    /// flight is left as it is: one interrupted is put back in the queue at
+    /// the next start, where one cancelled must be asked for again.
     pub fn shutdown(&self) {
-        self.queue.cancel_current();
         // Not only stopped but kept from starting again: the updater ends
         // this process without an exit event, and no job may bring the
         // server back in the meantime.
@@ -3308,6 +3315,373 @@ mod tests {
         let after = service.whats_new_status();
         assert_eq!(after.current_version, "0.1.15");
         assert_eq!(after.last_seen_version.as_deref(), Some("0.1.15"));
+    }
+
+    /// The same as [`ready`], with its worker running: for a test that needs
+    /// the queue to move.
+    fn working() -> Arc<Service> {
+        let dir = TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        };
+        std::mem::forget(dir);
+        let service = Service::build(paths, true).unwrap();
+        service
+            .save_settings(Settings {
+                library_dir: Some("C:/Music".into()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let engine = service.paths().engine_dir();
+        fs::create_dir_all(engine.join("ffmpeg")).unwrap();
+        fs::write(engine.join("yt-dlp.exe"), b"").unwrap();
+        fs::write(engine.join("ffmpeg").join("ffmpeg.exe"), b"").unwrap();
+        service
+    }
+
+    /// Waits until `what` holds, or fails saying what was waited for.
+    fn soon(what: impl Fn() -> bool, waited_for: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !what() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {waited_for}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+
+    /// The seconds left that the worker has told of job `id`, among the events not read yet.
+    fn countdown_ticks(events: &mut broadcast::Receiver<(String, String)>, id: i64) -> Vec<u32> {
+        let mut seen = Vec::new();
+        while let Ok((topic, payload)) = events.try_recv() {
+            if topic != JOBS_UPDATED {
+                continue;
+            }
+            let Ok(job) = serde_json::from_str::<Job>(&payload) else {
+                continue;
+            };
+            if job.id == id {
+                if let Some(secs) = job.wait_sec {
+                    seen.push(secs);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_job_pausing_in_slow_mode_counts_down_and_a_cancel_ends_it_at_once() {
+        let service = working();
+        service
+            .save_settings(Settings {
+                youtube_slow_mode: true,
+                ..service.settings.get()
+            })
+            .unwrap();
+        let mut events = service.subscribe();
+        // As after a YouTube job that has just ended: the next one pauses.
+        service.queue.as_if_a_youtube_job_just_finished();
+        let first = service
+            .enqueue(
+                &[item("https://www.youtube.com/watch?v=aaaaaaaaaa1")],
+                JobSource::App,
+            )
+            .unwrap()[0]
+            .id;
+
+        soon(
+            || service.job(first).unwrap().wait_sec.is_some(),
+            "the job to pause before YouTube",
+        );
+        // It is still queued while it waits, and says how long for.
+        assert_eq!(service.job(first).unwrap().status, JobStatus::Queued);
+        assert_eq!(
+            service.queue.wait_sec_for(first),
+            service.job(first).unwrap().wait_sec
+        );
+        // A job that is not pausing is told no wait, whoever asks.
+        assert_eq!(service.queue.wait_sec_for(first + 1000), None);
+
+        // It is told once a second, going down, within the pause's bounds.
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while seen.len() < 3 && std::time::Instant::now() < deadline {
+            seen.extend(countdown_ticks(&mut events, first));
+            if seen.len() < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(
+            seen.len() >= 3,
+            "the pause was not told once a second: {seen:?}"
+        );
+        assert!(
+            seen.windows(2).all(|pair| pair[0] > pair[1]),
+            "the countdown does not go down: {seen:?}"
+        );
+        assert!((1..=25).contains(&seen[0]), "{seen:?}");
+
+        // Closing Ritsu leaves the pausing download as it is: it is put back in
+        // the queue at the next start, which a cancelled one would not be.
+        service.shutdown();
+        let job = service.job(first).unwrap();
+        assert_eq!(
+            job.status,
+            JobStatus::Queued,
+            "closing cancelled the download"
+        );
+        assert!(job.wait_sec.is_some(), "the pause was no longer told");
+        let told = seen.len();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while seen.len() <= told && std::time::Instant::now() < deadline {
+            seen.extend(countdown_ticks(&mut events, first));
+            if seen.len() <= told {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(
+            seen.len() > told,
+            "the countdown stopped when Ritsu began closing: {seen:?}"
+        );
+
+        // A cancel ends the pause at once, and the job ends cancelled, not failed.
+        let began = std::time::Instant::now();
+        service.cancel(first).unwrap();
+        soon(
+            || {
+                let job = service.job(first).unwrap();
+                job.status == JobStatus::Cancelled && job.wait_sec.is_none()
+            },
+            "the cancelled job to be recorded as cancelled",
+        );
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(3),
+            "the cancel sat out the pause: {:?}",
+            began.elapsed()
+        );
+        let job = service.job(first).unwrap();
+        assert!(job.error.is_none(), "{:?}", job.error);
+        // Nothing of the pause outlives it: with no other job to overwrite it.
+        assert_eq!(service.queue.wait_sec_for(first), None);
+        assert_eq!(countdown_ticks(&mut events, first).last(), None);
+    }
+
+    #[test]
+    fn a_job_cancelled_while_it_paused_does_not_hold_the_next_one_back_for_a_new_cooldown() {
+        let service = working();
+        service
+            .save_settings(Settings {
+                youtube_slow_mode: true,
+                ..service.settings.get()
+            })
+            .unwrap();
+        let mut events = service.subscribe();
+        service.queue.as_if_a_youtube_job_just_finished();
+        let jobs = service
+            .enqueue(
+                &[
+                    item("https://www.youtube.com/watch?v=aaaaaaaaaa1"),
+                    item("https://www.youtube.com/watch?v=bbbbbbbbbb2"),
+                ],
+                JobSource::App,
+            )
+            .unwrap();
+        let (first, second) = (jobs[0].id, jobs[1].id);
+
+        // The first pauses, and is cancelled a few seconds in, before it reaches YouTube.
+        soon(
+            || service.job(first).unwrap().wait_sec.is_some(),
+            "the first job to pause before YouTube",
+        );
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while seen.len() < 3 && std::time::Instant::now() < deadline {
+            seen.extend(countdown_ticks(&mut events, first));
+            if seen.len() < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(
+            seen.len() >= 3,
+            "the pause was not told once a second: {seen:?}"
+        );
+        service.cancel(first).unwrap();
+        soon(
+            || service.job(first).unwrap().status == JobStatus::Cancelled,
+            "the first job to end cancelled",
+        );
+
+        // The second pauses for what is left of the cooldown counted from the
+        // request before the first: those seconds are gone already. Counted
+        // anew from the cancelled job, it would be told the whole pause.
+        let mut told = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while told.is_empty() && std::time::Instant::now() < deadline {
+            told = countdown_ticks(&mut events, second);
+            if told.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let first_told = told[0];
+        let whole = crate::pacer::streak_target(1).as_secs();
+        assert!(
+            u64::from(first_told) + 2 <= whole,
+            "the cooldown began anew at the cancelled job: told {first_told}s of a whole {whole}s"
+        );
+        service.cancel(second).unwrap();
+    }
+    #[test]
+    fn switching_the_built_in_server_off_stops_the_one_running() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if crate::youtube_auth::detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = crate::pot::hold_default_port();
+        let service = service();
+        crate::pot::install_fake_server(service.paths(), crate::pot::ANSWERING_SERVER);
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        let ping = service.pot_start().unwrap();
+        assert!(ping.reachable, "{ping:?}");
+        assert!(service.pot_status().managed_running);
+
+        // Switched off, it is stopped; and no job still holding the settings
+        // from before can bring it back.
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::Off;
+        service.save_settings(settings).unwrap();
+        assert!(!service.pot_status().managed_running);
+        let refused = service.pot.ensure_running().unwrap_err();
+        assert!(
+            refused.message.contains("switched off"),
+            "{}",
+            refused.message
+        );
+        assert!(!service.pot_status().managed_running);
+    }
+
+    #[test]
+    fn closing_keeps_the_server_from_starting_until_an_update_is_called_off() {
+        let service = service();
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        // Nothing is installed, which is what a start says while Ritsu is not closing.
+        let idle = service.pot.start_now().unwrap_err().message;
+        assert!(idle.contains("not installed"), "{idle}");
+
+        service.shutdown();
+        let closing = service.pot.start_now().unwrap_err().message;
+        assert!(closing.contains("closing"), "{closing}");
+
+        // The update did not take over after all: the server may start again.
+        service.update_aborted();
+        assert_eq!(service.pot.start_now().unwrap_err().message, idle);
+    }
+
+    #[test]
+    fn a_download_goes_on_without_a_built_in_server_that_cannot_start() {
+        let service = ready();
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        let settings = service.settings.get();
+
+        // Nothing is installed: the download is not failed for that.
+        let gate = RequestGate::default();
+        let runtimes = JsRuntimeCache::default();
+        let ytdlp = resolve_ytdlp_for(
+            &service.engine,
+            &service.pot,
+            &gate,
+            &runtimes,
+            service.paths(),
+            &settings,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(ytdlp.youtube.po_token_url.is_none());
+        assert!(ytdlp.youtube.plugins_dir.is_none());
+        // The reason is kept for the wizard and Settings.
+        assert!(service
+            .pot_status()
+            .last_error
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not installed")));
+    }
+
+    #[test]
+    fn a_setup_test_is_gated_by_what_it_finds() {
+        use crate::config::YouTubeCookies;
+        use crate::stand_in::{stand_in, Reply};
+
+        let service = ready();
+        let check = |result: &YouTubeTestResult, id: &str| -> YouTubeCheckItem {
+            result
+                .checks
+                .iter()
+                .find(|check| check.id == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("no check named {id}"))
+        };
+        let mut candidate = service.settings.get();
+
+        // A cookies file that is not there: said, and the live test is not started.
+        candidate.youtube_cookies = YouTubeCookies {
+            mode: CookieMode::File,
+            browser: None,
+            profile: None,
+            container: None,
+            file_path: Some("C:/nowhere/cookies.txt".into()),
+        };
+        let result = service.youtube_test_setup(candidate.clone(), None).unwrap();
+        assert!(!result.ok);
+        assert!(!check(&result, "cookies").ok);
+        assert!(check(&result, "youtube")
+            .detail
+            .contains("Fix the failed check above"));
+
+        // A server that answers, but no plugin for yt-dlp to reach it through.
+        let server = stand_in(vec![Reply::ok(r#"{"version":"2.0.2","server_uptime":1}"#)]);
+        candidate.youtube_cookies.mode = CookieMode::Off;
+        candidate.youtube_po_token.mode = PoTokenMode::External;
+        candidate.youtube_po_token.external_url = server.at.clone();
+        let result = service.youtube_test_setup(candidate.clone(), None).unwrap();
+        assert!(!result.ok);
+        assert!(check(&result, "pot").ok, "{:?}", check(&result, "pot"));
+        assert!(!check(&result, "pot-plugin").ok);
+        let live = check(&result, "youtube");
+        assert!(live.detail.contains("Fix the failed check above"));
+        // Nothing but its ping was asked of the server.
+        assert_eq!(server.asked().len(), 1, "{:?}", server.asked());
+        assert!(
+            server.asked()[0].starts_with("GET /ping "),
+            "{}",
+            server.asked()[0]
+        );
+
+        // With nothing in the way the live test is started (and here fails on its own account).
+        candidate.youtube_po_token.mode = PoTokenMode::Off;
+        let result = service.youtube_test_setup(candidate.clone(), None).unwrap();
+        let live = check(&result, "youtube");
+        assert!(
+            !live.detail.contains("Fix the failed check above"),
+            "{}",
+            live.detail
+        );
+
+        // A link that is no YouTube link is refused before anything is run.
+        assert!(service
+            .youtube_test_setup(candidate.clone(), Some("--config-location=x"))
+            .is_err());
+        assert!(service
+            .youtube_test_setup(candidate, Some("https://soundcloud.com/forss/flickermood"))
+            .is_err());
     }
 
     #[test]

@@ -41,10 +41,11 @@ import {
 } from './updateState';
 import {
   RELEASES,
-  autoWhatsNewReleases,
   manualWhatsNewReleases,
+  whatsNewOnStartup,
   type WhatsNewRelease,
 } from './whatsnew';
+import { potNotice } from './potProgress';
 
 export type { UpdateState };
 
@@ -276,18 +277,16 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
         await api.setThemeMode(initial.settings.themeMode);
         // Decide whether to show "What's new" after this launch.
         if (whatsNew) {
-          const freshInstall = !initial.settings.libraryDir;
-          const missed = autoWhatsNewReleases(RELEASES, {
-            currentVersion: whatsNew.currentVersion,
-            lastSeenVersion: whatsNew.lastSeenVersion,
-            isDev: initial.app.dev,
-            freshInstall,
-          });
-          if (missed.length > 0) {
-            setWhatsNewReleases(missed);
-            setWhatsNewPreviousVersion(whatsNew.lastSeenVersion);
+          const decision = whatsNewOnStartup(
+            RELEASES,
+            whatsNew,
+            { isDev: initial.app.dev, freshInstall: !initial.settings.libraryDir },
+          );
+          if (decision.open) {
+            setWhatsNewReleases(decision.releases);
+            setWhatsNewPreviousVersion(decision.previousVersion);
             setWhatsNewOpen(true);
-          } else if (freshInstall && !initial.app.dev) {
+          } else if (decision.markSeen) {
             // Brand-new install: record current version silently so future updates show What's New.
             void api.whatsNewMarkSeen().catch(() => {});
           }
@@ -346,14 +345,10 @@ export function RitsuProvider({ children }: { children: ReactNode }) {
       }),
       listen<PotProgress>('pot://progress', (event) => {
         setPotProgress(event.payload);
-        const { phase, target, message } = event.payload;
-        const label = target === 'server' ? 'PO Token server' : 'PO Token yt-dlp plugin';
-        if (phase === 'done') {
-          notify(`${label} is installed`, 'success');
-        } else if (phase === 'failed') {
-          notify(message ?? `Could not install ${label}.`, 'error');
-        }
-        if (phase === 'done' || phase === 'failed') {
+        // Only how an install ended is told here; its going is shown where it was started.
+        const notice = potNotice(event.payload);
+        if (notice) {
+          notify(notice.text, notice.intent);
           void refreshSnapshot();
         }
       }),

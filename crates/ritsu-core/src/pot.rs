@@ -107,6 +107,9 @@ struct State {
     /// Set when Ritsu is on its way out: the server is stopped, and no job
     /// may start it again before the process ends.
     retired: bool,
+    /// Whether settings ask for the built-in server at all. A job holding
+    /// settings from before it was switched off must not start it again.
+    wanted: bool,
 }
 
 /// A lock whose holder may have panicked is still taken: what it guards is a
@@ -191,6 +194,9 @@ pub struct PoTokenManager {
     /// The running server. Only ever held briefly.
     managed: Mutex<Option<ManagedServer>>,
     state: Mutex<State>,
+    /// For tests: the port the next start uses, whatever is free.
+    #[cfg(test)]
+    forced_port: Mutex<Option<u16>>,
 }
 
 impl Drop for PoTokenManager {
@@ -515,13 +521,32 @@ pub fn is_youtube_403(message: &str) -> bool {
 }
 
 impl PoTokenManager {
-    pub fn new(paths: AppPaths) -> Self {
+    /// `wanted` says whether settings ask for the built-in server; kept true
+    /// or false by [`Self::set_wanted`] as settings change.
+    pub fn new(paths: AppPaths, wanted: bool) -> Self {
         Self {
             paths,
             lifecycle: Mutex::new(()),
             managed: Mutex::new(None),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                wanted,
+                ..State::default()
+            }),
+            #[cfg(test)]
+            forced_port: Mutex::new(None),
         }
+    }
+
+    /// For tests: makes the next start use `port`, taken or free.
+    #[cfg(test)]
+    pub(crate) fn force_port(&self, port: u16) {
+        *lock(&self.forced_port) = Some(port);
+    }
+
+    /// Says whether settings ask for the built-in server. A start asked for
+    /// with settings from before it was switched off is refused.
+    pub fn set_wanted(&self, wanted: bool) {
+        lock(&self.state).wanted = wanted;
     }
 
     pub fn plugin_path(&self) -> PathBuf {
@@ -860,15 +885,27 @@ impl PoTokenManager {
 
     /// Takes that back: Ritsu is going on after all.
     pub fn revive(&self) {
-        lock(&self.state).retired = false;
+        let mut state = lock(&self.state);
+        state.retired = false;
+        // A start given up because Ritsu seemed to be closing is no failure
+        // to hold the next one back for.
+        state.failed = None;
     }
 
     fn start(&self, retry: bool) -> Result<String> {
         let _lifecycle = self.lifecycle_for_start()?;
-        if lock(&self.state).retired {
-            return Err(Error::unavailable(
-                "Ritsu is closing, so the built-in PO Token server is not started again.",
-            ));
+        {
+            let state = lock(&self.state);
+            if state.retired {
+                return Err(Error::unavailable(
+                    "Ritsu is closing, so the built-in PO Token server is not started again.",
+                ));
+            }
+            if !state.wanted {
+                return Err(Error::unavailable(
+                    "The built-in PO Token server is switched off in Settings.",
+                ));
+            }
         }
         {
             let mut guard = lock(&self.managed);
@@ -931,6 +968,12 @@ impl PoTokenManager {
             )));
         }
         let node_exe = PathBuf::from(&node.path);
+        #[cfg(test)]
+        let port = match *lock(&self.forced_port) {
+            Some(port) => port,
+            None => pick_loopback_port()?,
+        };
+        #[cfg(not(test))]
         let port = pick_loopback_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
 
@@ -966,7 +1009,21 @@ impl PoTokenManager {
         }
 
         let deadline = Instant::now() + Duration::from_secs(20);
+        // The port is picked before the server binds it, and another server
+        // may hold it and answer first while ours is still starting and about
+        // to fail on it. An answer is only believed once ours has had the
+        // time to fail: until then it is asked again.
+        let settled = Instant::now() + Duration::from_millis(600);
         let outcome = loop {
+            if lock(&self.state).retired {
+                // Ritsu is closing while the server is still waking: given
+                // up now, so that closing does not sit out the deadline.
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(Error::unavailable(
+                    "Ritsu is closing, so the built-in PO Token server is not started again.",
+                ));
+            }
             if child.try_wait().ok().flatten().is_some() {
                 // The last lines may still be on their way from the drain thread.
                 thread::sleep(Duration::from_millis(200));
@@ -981,7 +1038,7 @@ impl PoTokenManager {
                 })));
             }
             let ping = ping_url(&base_url);
-            if ping.reachable {
+            if ping.reachable && Instant::now() >= settled {
                 log::info!(
                     "managed bgutil PO Token server ready at {base_url} (version {:?})",
                     ping.version
@@ -1027,6 +1084,32 @@ impl PoTokenManager {
     }
 }
 
+/// For tests: an installed-looking server under `paths` whose program is
+/// `script`, so that whatever a test needs the server to do needs no real one.
+#[cfg(test)]
+pub(crate) fn install_fake_server(paths: &AppPaths, script: &str) {
+    let server = paths.bgutil_dir().join("server");
+    fs::create_dir_all(server.join("build")).expect("the server's folders");
+    fs::write(server.join(".version"), format!("{BGUTIL_VERSION}\n")).expect("the version mark");
+    fs::write(server.join("build").join("main.js"), script).expect("the server's program");
+}
+
+/// For tests: a server that answers `/ping` as bgutil does and nothing more.
+/// It takes its port as the real server's program does.
+/// For tests: keeps the default port busy for as long as the caller holds
+/// the answer, so that a server a test starts gets a port of its own.
+#[cfg(test)]
+pub(crate) fn hold_default_port() -> Option<TcpListener> {
+    TcpListener::bind(("127.0.0.1", DEFAULT_PORT)).ok()
+}
+
+#[cfg(test)]
+pub(crate) const ANSWERING_SERVER: &str = "const port = Number(process.argv[3]);\n\
+    require('http').createServer((req, res) => {\n\
+      res.setHeader('content-type', 'application/json');\n\
+      res.end(JSON.stringify({ version: '2.0.2', server_uptime: 1 }));\n\
+    }).listen(port, '127.0.0.1');\n";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,10 +1151,13 @@ mod tests {
     #[test]
     fn a_download_cannot_start_the_server_while_it_is_being_installed() {
         let dir = tempfile::TempDir::new().unwrap();
-        let manager = PoTokenManager::new(AppPaths {
-            roaming: dir.path().join("roaming"),
-            local: dir.path().join("local"),
-        });
+        let manager = PoTokenManager::new(
+            AppPaths {
+                roaming: dir.path().join("roaming"),
+                local: dir.path().join("local"),
+            },
+            true,
+        );
         // What an install holds and marks for as long as it runs.
         {
             let _install = lock(&manager.lifecycle);
@@ -1093,6 +1179,8 @@ mod tests {
         if detect_node().is_none() {
             return;
         }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = hold_default_port();
         let dir = tempfile::TempDir::new().unwrap();
         let paths = AppPaths {
             roaming: dir.path().join("roaming"),
@@ -1101,18 +1189,14 @@ mod tests {
         paths.ensure_dirs().unwrap();
         // An installed server whose program notes each start and exits at once.
         let starts = dir.path().join("starts");
-        let server = paths.bgutil_dir().join("server");
-        fs::create_dir_all(server.join("build")).unwrap();
-        fs::write(server.join(".version"), format!("{BGUTIL_VERSION}\n")).unwrap();
-        fs::write(
-            server.join("build").join("main.js"),
-            format!(
+        install_fake_server(
+            &paths,
+            &format!(
                 "require('fs').appendFileSync({}, 'x'); process.exit(3);\n",
                 serde_json::to_string(&starts.to_string_lossy()).unwrap()
             ),
-        )
-        .unwrap();
-        let manager = PoTokenManager::new(paths);
+        );
+        let manager = PoTokenManager::new(paths, true);
 
         let first = manager.ensure_running().unwrap_err();
         assert!(first.message.contains("exit code 3"), "{}", first.message);
@@ -1150,6 +1234,174 @@ mod tests {
         )
         .unwrap();
         assert_eq!(said.trim(), "fake npm ci --no-audit --no-fund");
+    }
+
+    #[test]
+    fn an_archive_that_fails_its_checksum_is_discarded() {
+        use crate::stand_in::{stand_in, Reply};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let dest = dir.path().join("bgutil.zip");
+        let part = dir.path().join("bgutil.download");
+        let bytes = b"not the archive".to_vec();
+        let matching: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let service = stand_in(vec![Reply::ok(bytes.clone())]);
+        let error = download_verified(
+            &format!("{}/archive", service.at),
+            &dest,
+            &"0".repeat(64),
+            &|_, _| {},
+        )
+        .unwrap_err();
+        assert!(error.message.contains("checksum"), "{}", error.message);
+        assert!(
+            !dest.exists(),
+            "an archive that failed its checksum was kept"
+        );
+        assert!(
+            !part.exists(),
+            "the part file was left where it could pass for the archive"
+        );
+
+        // The same bytes under the hash they do have are installed.
+        let service = stand_in(vec![Reply::ok(bytes.clone())]);
+        download_verified(
+            &format!("{}/archive", service.at),
+            &dest,
+            &matching,
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), bytes);
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn a_server_switched_off_in_settings_is_not_started_by_a_job_with_older_settings() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = hold_default_port();
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        };
+        paths.ensure_dirs().unwrap();
+        // A start would leave a mark.
+        let starts = dir.path().join("starts");
+        install_fake_server(
+            &paths,
+            &format!(
+                "require('fs').appendFileSync({}, 'x'); process.exit(3);\n",
+                serde_json::to_string(&starts.to_string_lossy()).unwrap()
+            ),
+        );
+        let manager = PoTokenManager::new(paths, true);
+        // The user switches the built-in server off; a job still holds the settings from before.
+        manager.set_wanted(false);
+        let error = manager.start_now().unwrap_err();
+        assert!(error.message.contains("switched off"), "{}", error.message);
+        assert!(
+            !starts.exists(),
+            "the server was started for a job all the same"
+        );
+        // Switched back on, it is started again.
+        manager.set_wanted(true);
+        manager.start_now().unwrap_err();
+        assert!(starts.exists());
+    }
+
+    #[test]
+    fn an_answer_from_the_port_is_not_believed_before_the_own_server_could_have_failed() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = hold_default_port();
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = |name: &str| AppPaths {
+            roaming: dir.path().join(name).join("roaming"),
+            local: dir.path().join(name).join("local"),
+        };
+        let starts = dir.path().join("starts");
+
+        // One server runs, on whatever port it gets.
+        install_fake_server(&paths("one"), ANSWERING_SERVER);
+        let one = PoTokenManager::new(paths("one"), true);
+        let running = one.start_now().unwrap();
+        let its_port: u16 = running.rsplit(':').next().unwrap().parse().unwrap();
+
+        // Another is started on that very port: its own program ends at once
+        // (as the real one does on a port already taken), while the first
+        // keeps answering there. The answer must not be taken for the second's.
+        install_fake_server(
+            &paths("two"),
+            &format!(
+                "require('fs').appendFileSync({}, 'x'); process.exit(3);\n",
+                serde_json::to_string(&starts.to_string_lossy()).unwrap()
+            ),
+        );
+        let two = PoTokenManager::new(paths("two"), true);
+        two.force_port(its_port);
+        let refused = two.start_now().unwrap_err();
+        assert!(
+            refused.message.contains("exit code 3"),
+            "{}",
+            refused.message
+        );
+        assert!(starts.exists(), "the second server's own program never ran");
+        assert!(!two.status().managed_running);
+        // The first is none the worse.
+        assert!(one.status().managed_running);
+        assert!(ping_url(&running).reachable);
+        one.shutdown();
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_server_that_never_answers() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = hold_default_port();
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        };
+        paths.ensure_dirs().unwrap();
+        install_fake_server(&paths, "setInterval(() => {}, 1000);\n");
+        let manager = Arc::new(PoTokenManager::new(paths, true));
+
+        // A job starts the server, which never answers.
+        let starter = Arc::clone(&manager);
+        let starting = thread::spawn(move || starter.start_now());
+        thread::sleep(Duration::from_millis(700));
+
+        // Ritsu closes meanwhile: it does not sit out the server's twenty seconds.
+        let began = Instant::now();
+        manager.retire();
+        manager.shutdown();
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "closing waited {:?} for a server that was never going to answer",
+            began.elapsed()
+        );
+        let error = starting.join().unwrap().unwrap_err();
+        assert!(error.message.contains("closing"), "{}", error.message);
+        // And that is not held against the next start.
+        manager.revive();
+        let state = lock(&manager.state);
+        assert!(state.failed.is_none(), "{:?}", state.failed);
     }
 
     #[test]
@@ -1242,13 +1494,14 @@ mod tests {
     #[test]
     #[ignore = "downloads bgutil 2.0.2 from GitHub, runs npm ci + tsc, starts local Node server and queries YouTube"]
     fn live_managed_bgutil_install_start_mint_and_shutdown() {
+        let _held = hold_default_port();
         let dir = tempfile::TempDir::new().unwrap();
         let paths = AppPaths {
             roaming: dir.path().join("roaming"),
             local: dir.path().join("local"),
         };
         paths.ensure_dirs().unwrap();
-        let manager = PoTokenManager::new(paths.clone());
+        let manager = PoTokenManager::new(paths.clone(), true);
 
         manager
             .install_server(&|progress| {

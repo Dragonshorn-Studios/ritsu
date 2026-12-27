@@ -531,6 +531,10 @@ pub fn inspect_cookies_text(text: &str) -> CookiesFileCheck {
         if line.is_empty() {
             continue;
         }
+        // A cookie no script may read is written by curl and the browser
+        // extensions with this mark in front of its domain. It is a cookie
+        // line all the same (yt-dlp reads it), not a comment.
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
         if line.starts_with("# Netscape HTTP Cookie File") || line.starts_with("# HTTP Cookie File")
         {
             has_header = true;
@@ -751,6 +755,21 @@ Path=Profiles/xyz789.music
         let both = inspect_cookies_text(&real);
         assert!(both.ok);
         assert_eq!(both.youtube_cookies, 2);
+    }
+
+    #[test]
+    fn an_http_only_cookie_is_a_cookie_line_not_a_comment() {
+        // What "Get cookies.txt LOCALLY" writes for a cookie no script may read.
+        let export = "\
+# Netscape HTTP Cookie File
+#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tx
+#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1893456000\t__Secure-1PSID\ty
+";
+        let check = inspect_cookies_text(export);
+        assert!(check.ok, "{}", check.message);
+        assert_eq!(check.youtube_cookies, 2);
+        // The mark alone makes no line of a comment a cookie.
+        assert!(!inspect_cookies_text("#HttpOnly_\n").ok);
     }
 
     #[test]

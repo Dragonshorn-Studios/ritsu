@@ -58,6 +58,14 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// For tests: the whole pause a fresh streak gives the job that is `call`-th
+/// to ask, the first being 0. The jitter is a fixed sequence, so a test can
+/// know it.
+#[cfg(test)]
+pub(crate) fn streak_target(call: u64) -> Duration {
+    next_queue_delay(Some(Duration::ZERO), splitmix64(call)).unwrap_or(Duration::ZERO)
+}
+
 /// Tracks when the last YouTube queue job finished and produces jittered delays.
 #[derive(Debug, Default)]
 pub struct StreakTracker {

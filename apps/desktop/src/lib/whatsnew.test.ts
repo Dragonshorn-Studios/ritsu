@@ -6,6 +6,7 @@ import {
   compareSemver,
   manualWhatsNewReleases,
   parseSemver,
+  whatsNewOnStartup,
 } from './whatsnew';
 
 describe('whatsnew release notes and semver rules', () => {
@@ -100,5 +101,47 @@ describe('whatsnew release notes and semver rules', () => {
 
     const dev = manualWhatsNewReleases(RELEASES, '0.1.14', true);
     expect(dev[0]?.version).toBe('0.1.15');
+  });
+
+  it('at a launch: an update opens what was missed, naming the version come from', () => {
+    expect(
+      whatsNewOnStartup(RELEASES, { currentVersion: '0.1.15', lastSeenVersion: '0.1.12' }, { isDev: false, freshInstall: false }),
+    ).toEqual({
+      open: true,
+      releases: RELEASES.slice(0, 3),
+      previousVersion: '0.1.12',
+      markSeen: false,
+    });
+  });
+
+  it('at a launch: up to date opens nothing and records nothing', () => {
+    expect(
+      whatsNewOnStartup(RELEASES, { currentVersion: '0.1.14', lastSeenVersion: '0.1.14' }, { isDev: false, freshInstall: false }),
+    ).toEqual({ open: false, releases: [], previousVersion: null, markSeen: false });
+  });
+
+  it('at a launch: a brand-new install is recorded as seen, quietly', () => {
+    expect(
+      whatsNewOnStartup(RELEASES, { currentVersion: '0.1.15', lastSeenVersion: null }, { isDev: false, freshInstall: true }),
+    ).toEqual({ open: false, releases: [], previousVersion: null, markSeen: true });
+  });
+
+  it('at a launch: a version from before anything was recorded shows the current one alone', () => {
+    // The marker file did not exist in the version before: nothing to count back from.
+    const decision = whatsNewOnStartup(
+      RELEASES,
+      { currentVersion: '0.1.15', lastSeenVersion: null },
+      { isDev: false, freshInstall: false },
+    );
+    expect(decision).toEqual({ open: true, releases: RELEASES.slice(0, 1), previousVersion: null, markSeen: false });
+  });
+
+  it('at a launch: a development build opens nothing and records nothing, whatever else is true', () => {
+    expect(
+      whatsNewOnStartup(RELEASES, { currentVersion: '0.1.15', lastSeenVersion: '0.1.12' }, { isDev: true, freshInstall: false }),
+    ).toEqual({ open: false, releases: [], previousVersion: null, markSeen: false });
+    expect(
+      whatsNewOnStartup(RELEASES, { currentVersion: '0.1.15', lastSeenVersion: null }, { isDev: true, freshInstall: true }),
+    ).toEqual({ open: false, releases: [], previousVersion: null, markSeen: false });
   });
 });

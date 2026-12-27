@@ -44,15 +44,21 @@ struct RuntimeSlot(Mutex<Option<(Option<JsRuntimeInfo>, Instant)>>);
 
 impl RuntimeSlot {
     fn get(&self, detect: impl FnOnce() -> Option<JsRuntimeInfo>) -> Option<JsRuntimeInfo> {
-        let mut guard = self.0.lock().expect("runtime cache lock");
-        let now = Instant::now();
-        if let Some((found, checked)) = guard.as_ref() {
-            if found.is_some() || now.saturating_duration_since(*checked) < MISS_KEPT_FOR {
-                return found.clone();
+        {
+            // Held only to read the slot: asking a runtime its version can
+            // take seconds, and the wizard need not wait behind a job for it.
+            let guard = self.0.lock().expect("runtime cache lock");
+            if let Some((found, checked)) = guard.as_ref() {
+                if found.is_some()
+                    || Instant::now().saturating_duration_since(*checked) < MISS_KEPT_FOR
+                {
+                    return found.clone();
+                }
             }
         }
+        // Two asks at once may both look; they are told the same.
         let found = detect();
-        *guard = Some((found.clone(), now));
+        *self.0.lock().expect("runtime cache lock") = Some((found.clone(), Instant::now()));
         found
     }
 
@@ -458,7 +464,9 @@ impl Worker {
         } else {
             self.run_job(&mut job, &cancel)
         };
-        if is_yt {
+        // One cancelled while it still paused never reached YouTube: the
+        // cooldown stays counted from the request before it.
+        if is_yt && !cancelled_in_wait {
             self.streak.record_finished(Instant::now());
         }
 
@@ -623,6 +631,13 @@ impl Queue {
         let _ = self.wakeups.send(());
     }
 
+    /// For tests: what the worker does once a YouTube job has ended, which
+    /// makes the next YouTube job pause in slow mode.
+    #[cfg(test)]
+    pub(crate) fn as_if_a_youtube_job_just_finished(&self) {
+        self.worker.streak.record_finished(Instant::now());
+    }
+
     /// Asks the worker to abort a job that is running or waiting in slow mode.
     /// Returns `false` when the job is not the one being worked on.
     pub fn cancel_running(&self, id: i64) -> bool {
@@ -632,15 +647,6 @@ impl Queue {
                 true
             }
             None => false,
-        }
-    }
-
-    /// Cancels whichever job is currently running (used during app shutdown).
-    pub fn cancel_current(&self) {
-        if let Ok(running) = self.worker.running.lock() {
-            for token in running.values() {
-                token.cancel();
-            }
         }
     }
 

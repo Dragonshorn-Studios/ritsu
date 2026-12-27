@@ -165,6 +165,37 @@ export function autoWhatsNewReleases(
   });
 }
 
+/** What the first moments of a launch do about "What's new". */
+export interface WhatsNewDecision {
+  /** Whether the dialog opens by itself. */
+  open: boolean;
+  releases: WhatsNewRelease[];
+  /** The version the user had before, when it opens by itself after an update. */
+  previousVersion: string | null;
+  /** Whether the current version is recorded as seen with nothing shown: a brand-new install. */
+  markSeen: boolean;
+}
+
+/**
+ * Decides, as a launch begins, whether "What's new" opens by itself: with
+ * every release missed since the last one seen. A brand-new install is
+ * recorded as up to date quietly. A development build opens nothing and
+ * records nothing.
+ */
+export function whatsNewOnStartup(
+  releases: readonly WhatsNewRelease[],
+  status: { currentVersion: string; lastSeenVersion: string | null },
+  options: { isDev: boolean; freshInstall: boolean },
+): WhatsNewDecision {
+  const missed = autoWhatsNewReleases(releases, { ...status, ...options });
+  return {
+    open: missed.length > 0,
+    releases: missed,
+    previousVersion: missed.length > 0 ? status.lastSeenVersion : null,
+    markSeen: missed.length === 0 && options.freshInstall && !options.isDev,
+  };
+}
+
 /**
  * Releases to show when the user opens "What's new" manually from Settings → About.
  * Shows up to `limit` recent releases at or below `currentVersion` (plus the
