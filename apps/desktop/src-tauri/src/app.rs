@@ -255,4 +255,23 @@ mod tests {
         // What is not JSON and not nothing is no event to pass on.
         assert!(event_payload("{").is_err());
     }
+
+    #[test]
+    fn the_built_in_server_is_started_with_the_app() {
+        // The setup needs a window and the browser's bridge, so it cannot be
+        // run here: its text is read instead. Saved settings that ask for the
+        // built-in PO Token server have it started there, or the first lookup
+        // waits for it as it used to.
+        let source = include_str!("app.rs");
+        let setup = source
+            .split("fn setup(app: &mut tauri::App")
+            .nth(1)
+            .expect("the setup, as it is declared");
+        let body = setup.split_once('{').expect("the setup's body").1;
+        let end = body.find("\n}\n").expect("the setup's end");
+        assert!(
+            body[..end].contains("service.start_po_token_server();"),
+            "the setup no longer starts the built-in PO Token server"
+        );
+    }
 }

@@ -3843,6 +3843,52 @@ mod tests {
     }
 
     #[test]
+    fn a_save_that_switches_the_server_off_does_not_wait_for_one_still_waking() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if crate::youtube_auth::detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = crate::pot::hold_default_port();
+        let service = service();
+        // A server that takes a while to answer the first time it is started,
+        // as one still loading its modules does.
+        let starts = service.paths().bgutil_dir().join("starts");
+        crate::pot::install_fake_server(service.paths(), &crate::pot::waking_server(&starts));
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        crate::pot::wait_for_first_start(&starts);
+
+        // Switched off while it is still waking: the save does not sit out
+        // the start, to stop at once what it would have brought up.
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::Off;
+        let began = std::time::Instant::now();
+        service.save_settings(settings).unwrap();
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(5),
+            "the save waited {:?} for a server still waking",
+            began.elapsed()
+        );
+        assert!(!service.pot_status().managed_running);
+
+        // Turned on again: it comes up from that save, held back by nothing.
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !service.pot_status().managed_running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            service.pot_status().managed_running,
+            "the server did not come up from the save"
+        );
+        service.pot.shutdown();
+    }
+
+    #[test]
     fn the_wizard_starts_and_tests_a_server_that_saved_settings_do_not_ask_for() {
         // Needs the real node.exe; where there is none there is nothing to start.
         if crate::youtube_auth::detect_node().is_none() {
