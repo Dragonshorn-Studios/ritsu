@@ -112,13 +112,25 @@ pub fn run() {
         });
 }
 
+/// What a core event carries, as the window takes it: its JSON, or nothing
+/// for a topic that says only that something changed, as jobs being added
+/// or removed does. The window has to hear that one too, or its lists go on
+/// showing what no longer exists.
+fn event_payload(payload: &str) -> serde_json::Result<serde_json::Value> {
+    if payload.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(payload)
+}
+
 fn setup(app: &mut tauri::App, service: Arc<Service>) -> Result<(), Box<dyn std::error::Error>> {
     service.set_version(app.package_info().version.to_string());
 
-    // Core events reach the window as parsed JSON objects.
+    // Core events reach the window as parsed JSON objects, or as nothing
+    // where a topic only says that something changed.
     let emitter = app.handle().clone();
     service.set_adapter(Arc::new(move |topic, payload| {
-        match serde_json::from_str::<serde_json::Value>(payload) {
+        match event_payload(payload) {
             Ok(value) => {
                 let _ = emitter.emit(topic, value);
             }
@@ -170,6 +182,13 @@ fn setup(app: &mut tauri::App, service: Arc<Service>) -> Result<(), Box<dyn std:
         }
     }
 
+    // Saved settings that ask for the built-in PO Token server have it started
+    // now, with the app, so that the first lookup does not wait for it. Here
+    // and not when the service is built: a second launch of Ritsu comes this
+    // far only as the one instance there is, and a server it started would
+    // outlive it.
+    service.start_po_token_server();
+
     Ok(())
 }
 
@@ -218,5 +237,41 @@ fn notify(app: &tauri::AppHandle, job: &ritsu_core::model::Job) {
         // Toasts need an installed app with a Start Menu entry; in `tauri
         // dev` they are simply unavailable.
         log::debug!("no toast shown: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::event_payload;
+    use serde_json::json;
+
+    #[test]
+    fn an_event_that_says_only_that_something_changed_is_told_to_the_window() {
+        // As "jobs were added or removed" does: the window fetches its lists afresh.
+        assert_eq!(event_payload("").unwrap(), json!(null));
+        // What a job says of itself comes as it was.
+        let job = event_payload(r#"{"id":7,"status":"done"}"#).unwrap();
+        assert_eq!(job, json!({ "id": 7, "status": "done" }));
+        // What is not JSON and not nothing is no event to pass on.
+        assert!(event_payload("{").is_err());
+    }
+
+    #[test]
+    fn the_built_in_server_is_started_with_the_app() {
+        // The setup needs a window and the browser's bridge, so it cannot be
+        // run here: its text is read instead. Saved settings that ask for the
+        // built-in PO Token server have it started there, or the first lookup
+        // waits for it as it used to.
+        let source = include_str!("app.rs");
+        let setup = source
+            .split("fn setup(app: &mut tauri::App")
+            .nth(1)
+            .expect("the setup, as it is declared");
+        let body = setup.split_once('{').expect("the setup's body").1;
+        let end = body.find("\n}\n").expect("the setup's end");
+        assert!(
+            body[..end].contains("service.start_po_token_server();"),
+            "the setup no longer starts the built-in PO Token server"
+        );
     }
 }

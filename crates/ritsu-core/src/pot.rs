@@ -47,6 +47,34 @@ const DEFAULT_PORT: u16 = 4416;
 /// How long a start that failed is not tried again, so a server that cannot
 /// start does not hold up every YouTube command in turn.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// How long a start waits for the server to answer its `/ping`. Node comes
+/// up in two seconds on an idle machine, and several times that while the
+/// machine is busy or an antivirus reads its files first.
+const START_WAIT: Duration = Duration::from_secs(60);
+
+const SWITCHED_OFF: &str = "The built-in PO Token server is switched off in Settings.";
+const BEING_INSTALLED: &str =
+    "The built-in PO Token server is being installed. Try again once that is finished.";
+const CLOSING: &str = "Ritsu is closing, so the built-in PO Token server is not started again.";
+const STOPPED_WHILE_WAKING: &str =
+    "The built-in PO Token server was stopped while it was still starting.";
+
+/// How a start ended when no server came of it.
+enum NotStarted {
+    /// Given up: Ritsu is closing, or the server was stopped while it was
+    /// still waking. None of it is the server's doing, so the next start is
+    /// not held back for it.
+    GivenUp(&'static str),
+    /// The server did not come up. The same start is not tried again before
+    /// [`RETRY_AFTER`].
+    Failed(Error),
+}
+
+impl From<Error> for NotStarted {
+    fn from(error: Error) -> Self {
+        NotStarted::Failed(error)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +138,11 @@ struct State {
     /// Whether settings ask for the built-in server at all. A job holding
     /// settings from before it was switched off must not start it again.
     wanted: bool,
+    /// Raised by a stop or an install that finds a start holding the
+    /// lifecycle, and lowered by it once that start has let go: the start
+    /// gives up at its next ask of the server, so that neither waits out the
+    /// time a start gives the server.
+    stop_asked: bool,
 }
 
 /// A lock whose holder may have panicked is still taken: what it guards is a
@@ -197,6 +230,10 @@ pub struct PoTokenManager {
     /// For tests: the port the next start uses, whatever is free.
     #[cfg(test)]
     forced_port: Mutex<Option<u16>>,
+    /// For tests: how long the next start waits for the server, whatever the
+    /// usual time is.
+    #[cfg(test)]
+    wait_for_start: Mutex<Option<Duration>>,
 }
 
 impl Drop for PoTokenManager {
@@ -290,16 +327,53 @@ fn download_to(url: &str, part: &Path, on_chunk: &dyn Fn(u64, Option<u64>)) -> R
 }
 
 /// Picks a free loopback port on `127.0.0.1`, preferring `4416` if available.
+///
+/// Tests are given ports of their own instead, each number taken once: a
+/// port is picked before the server binds it, and the operating system hands
+/// one just released out again, so two tests' servers could be told one port.
 pub fn pick_loopback_port() -> Result<u16> {
-    if let Ok(listener) = TcpListener::bind(("127.0.0.1", DEFAULT_PORT)) {
-        return Ok(listener.local_addr()?.port());
+    #[cfg(not(test))]
+    {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", DEFAULT_PORT)) {
+            return Ok(listener.local_addr()?.port());
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        Ok(listener.local_addr()?.port())
     }
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(listener.local_addr()?.port())
+    #[cfg(test)]
+    test_port()
 }
 
-/// Parses a `bgutil` `/ping` response JSON payload into `(version, uptime_sec)`.
-pub fn parse_ping_json(body: &str) -> Result<(Option<String>, Option<u64>)> {
+/// For tests: how many ports of this process's own range have been handed
+/// out. Each is another's number never again, whether the server on it is
+/// still up or not.
+#[cfg(test)]
+static TEST_PORTS_TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// For tests: the next port of this process's own range, 400 numbers within
+/// `20000` to `29999` by the process's id, that nothing else holds. The
+/// range is the process's so that two test programs, run one after the
+/// other, share no number in use.
+#[cfg(test)]
+fn test_port() -> Result<u16> {
+    use std::sync::atomic::Ordering;
+    let first = 20_000 + (std::process::id() % 25) * 400;
+    for _ in 0..400 {
+        let taken = TEST_PORTS_TAKEN.fetch_add(1, Ordering::Relaxed);
+        let port = (first + taken) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(Error::internal(format!(
+        "No port of this test's own range, {first} to {}, is free.",
+        first + 399
+    )))
+}
+
+/// Parses a `bgutil` `/ping` response JSON payload into `(version, uptime)`,
+/// the uptime in seconds to the fraction.
+pub fn parse_ping_json(body: &str) -> Result<(Option<String>, Option<f64>)> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|_| Error::unavailable("The PO Token server answered with invalid JSON."))?;
     let version = value
@@ -308,78 +382,73 @@ pub fn parse_ping_json(body: &str) -> Result<(Option<String>, Option<u64>)> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let uptime_sec = value
+    let uptime = value
         .get("server_uptime")
         .and_then(|v| v.as_f64())
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .map(|n| n.round() as u64);
-    Ok((version, uptime_sec))
+        .filter(|n| n.is_finite() && *n >= 0.0);
+    Ok((version, uptime))
+}
+
+/// An uptime in whole seconds, as a ping's result says it.
+fn whole_seconds(uptime: Option<f64>) -> Option<u64> {
+    uptime.map(|up| up.round() as u64)
+}
+
+/// A ping's answer, and how long the server has been up to the fraction of a
+/// second: what tells our own server from another holding the same port.
+struct PingDetail {
+    result: PoPingResult,
+    uptime: Option<f64>,
 }
 
 /// Pings a `bgutil` HTTP server at `base_url` (`GET <base_url>/ping`).
 pub fn ping_url(base_url: &str) -> PoPingResult {
+    ping_detail(base_url).result
+}
+
+/// [`ping_url`], with the server's uptime exact.
+fn ping_detail(base_url: &str) -> PingDetail {
+    // Not reachable, and nothing is known of a server: the answer to every way of not getting one.
+    let mute = |error: String| PingDetail {
+        uptime: None,
+        result: PoPingResult {
+            reachable: false,
+            version: None,
+            uptime_sec: None,
+            error: Some(error),
+        },
+    };
     let base = match validate_pot_url(base_url) {
         Ok(url) => url,
-        Err(error) => {
-            return PoPingResult {
-                reachable: false,
-                version: None,
-                uptime_sec: None,
-                error: Some(error.message),
-            };
-        }
+        Err(error) => return mute(error.message),
     };
     let ping_url = format!("{base}/ping");
     let client = match http_client(Duration::from_secs(5), true) {
         Ok(client) => client,
-        Err(error) => {
-            return PoPingResult {
-                reachable: false,
-                version: None,
-                uptime_sec: None,
-                error: Some(error.message),
-            };
-        }
+        Err(error) => return mute(error.message),
     };
     match client.get(&ping_url).send() {
         Ok(response) => {
             if !response.status().is_success() {
-                return PoPingResult {
-                    reachable: false,
-                    version: None,
-                    uptime_sec: None,
-                    error: Some(format!("Server answered HTTP {}.", response.status())),
-                };
+                return mute(format!("Server answered HTTP {}.", response.status()));
             }
             match response.text() {
                 Ok(text) => match parse_ping_json(&text) {
-                    Ok((version, uptime_sec)) => PoPingResult {
-                        reachable: true,
-                        version,
-                        uptime_sec,
-                        error: None,
+                    Ok((version, uptime)) => PingDetail {
+                        uptime,
+                        result: PoPingResult {
+                            reachable: true,
+                            version,
+                            uptime_sec: whole_seconds(uptime),
+                            error: None,
+                        },
                     },
-                    Err(error) => PoPingResult {
-                        reachable: false,
-                        version: None,
-                        uptime_sec: None,
-                        error: Some(error.message),
-                    },
+                    Err(error) => mute(error.message),
                 },
-                Err(error) => PoPingResult {
-                    reachable: false,
-                    version: None,
-                    uptime_sec: None,
-                    error: Some(format!("Could not read server reply: {error}")),
-                },
+                Err(error) => mute(format!("Could not read server reply: {error}")),
             }
         }
-        Err(error) => PoPingResult {
-            reachable: false,
-            version: None,
-            uptime_sec: None,
-            error: Some(format!("Could not reach {base}: {error}")),
-        },
+        Err(error) => mute(format!("Could not reach {base}: {error}")),
     }
 }
 
@@ -547,13 +616,30 @@ impl PoTokenManager {
             }),
             #[cfg(test)]
             forced_port: Mutex::new(None),
+            #[cfg(test)]
+            wait_for_start: Mutex::new(None),
         }
+    }
+
+    /// How long a start waits for the server to answer.
+    fn start_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = *lock(&self.wait_for_start) {
+            return wait;
+        }
+        START_WAIT
     }
 
     /// For tests: makes the next start use `port`, taken or free.
     #[cfg(test)]
     pub(crate) fn force_port(&self, port: u16) {
         *lock(&self.forced_port) = Some(port);
+    }
+
+    /// For tests: makes the next start give up on the server after `wait`.
+    #[cfg(test)]
+    pub(crate) fn set_start_wait(&self, wait: Duration) {
+        *lock(&self.wait_for_start) = Some(wait);
     }
 
     /// Says whether settings ask for the built-in server. A job's own start
@@ -692,11 +778,28 @@ impl PoTokenManager {
         match self.lifecycle.try_lock() {
             Ok(guard) => Ok(guard),
             Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) if lock(&self.state).busy => Err(Error::unavailable(
-                "The built-in PO Token server is being installed. Try again once that is finished.",
-            )),
+            Err(TryLockError::WouldBlock) if lock(&self.state).busy => {
+                Err(Error::unavailable(BEING_INSTALLED))
+            }
             // Another start or a stop is under way; it ends by itself.
             Err(TryLockError::WouldBlock) => Ok(lock(&self.lifecycle)),
+        }
+    }
+
+    /// Takes the lifecycle from whatever holds it. A start that does is asked
+    /// to give up, and does so at its next ask of the server: a stop or an
+    /// install does not wait out the time a start gives the server, and the
+    /// server it was waking is not brought up to be stopped at once.
+    fn lifecycle_from_a_start(&self) -> MutexGuard<'_, ()> {
+        match self.lifecycle.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                lock(&self.state).stop_asked = true;
+                let guard = lock(&self.lifecycle);
+                lock(&self.state).stop_asked = false;
+                guard
+            }
         }
     }
 
@@ -728,8 +831,9 @@ impl PoTokenManager {
         let node_exe = PathBuf::from(&node.path);
 
         // Held to the end of the install: no download may start the server
-        // while its folder is being taken apart.
-        let _lifecycle = lock(&self.lifecycle);
+        // while its folder is being taken apart. A start found under way is
+        // asked to give up, not waited out.
+        let _lifecycle = self.lifecycle_from_a_start();
         // Stop any running managed server before replacing its folder.
         if let Some(mut server) = lock(&self.managed).take() {
             server.stop();
@@ -915,9 +1019,7 @@ impl PoTokenManager {
         {
             let state = lock(&self.state);
             if state.retired {
-                return Err(Error::unavailable(
-                    "Ritsu is closing, so the built-in PO Token server is not started again.",
-                ));
+                return Err(Error::unavailable(CLOSING));
             }
         }
         {
@@ -939,9 +1041,7 @@ impl PoTokenManager {
             // saved yet) goes past them, and a server that runs was handed
             // out above whatever saved settings say of it.
             if !retry && !state.wanted {
-                return Err(Error::unavailable(
-                    "The built-in PO Token server is switched off in Settings.",
-                ));
+                return Err(Error::unavailable(SWITCHED_OFF));
             }
             if let Some((until, reason)) = &state.failed {
                 if !retry && Instant::now() < *until {
@@ -956,7 +1056,8 @@ impl PoTokenManager {
                 state.last_error = None;
                 Ok(base_url)
             }
-            Err(error) => {
+            Err(NotStarted::GivenUp(message)) => Err(Error::unavailable(message)),
+            Err(NotStarted::Failed(error)) => {
                 let mut state = lock(&self.state);
                 state.failed = Some((Instant::now() + RETRY_AFTER, error.message.clone()));
                 state.last_error = Some(error.message.clone());
@@ -965,9 +1066,9 @@ impl PoTokenManager {
         }
     }
 
-    /// Starts the server process and waits for its first answer to `/ping`.
-    fn launch(&self) -> Result<String> {
-        let server_dir = self.server_dir();
+    /// What a start needs: the server installed, a Node that can run it,
+    /// and a port for it. What is missing says so, as a start that failed.
+    fn ready_to_launch(&self) -> Result<(PathBuf, u16)> {
         if !self.server_installed() {
             return Err(Error::engine_missing(
                 "The built-in PO Token server is not installed yet. Open Settings → YouTube (or the YouTube setup wizard) to install it.",
@@ -997,8 +1098,16 @@ impl PoTokenManager {
         };
         #[cfg(not(test))]
         let port = pick_loopback_port()?;
-        let base_url = format!("http://127.0.0.1:{port}");
+        Ok((node_exe, port))
+    }
 
+    /// Starts the server process and waits for its first answer to `/ping`.
+    fn launch(&self) -> Result<String, NotStarted> {
+        let (node_exe, port) = self.ready_to_launch()?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let server_dir = self.server_dir();
+
+        let begun = Instant::now();
         let mut cmd = build_server_command(&node_exe, &server_dir, port);
         cmd.stdout(Stdio::null());
         let mut child = cmd
@@ -1030,21 +1139,38 @@ impl PoTokenManager {
             });
         }
 
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let wait = self.start_wait();
+        let deadline = Instant::now() + wait;
         // The port is picked before the server binds it, and another server
         // may hold it and answer first while ours is still starting and about
-        // to fail on it. An answer is only believed once ours has had the
-        // time to fail: until then it is asked again.
+        // to fail on it. An answer is believed only from a server that has
+        // been up no longer than our own child has existed, and never before
+        // ours has had a moment to fail on its own.
         let settled = Instant::now() + Duration::from_millis(600);
         let outcome = loop {
-            if lock(&self.state).retired {
-                // Ritsu is closing while the server is still waking: given
-                // up now, so that closing does not sit out the deadline.
+            let give_up = {
+                let state = lock(&self.state);
+                if state.retired {
+                    Some(CLOSING)
+                } else if state.stop_asked {
+                    // Stopped, or being installed, while the server is still
+                    // waking: given up now, so that neither sits out the start.
+                    Some(if state.busy {
+                        BEING_INSTALLED
+                    } else if !state.wanted {
+                        SWITCHED_OFF
+                    } else {
+                        STOPPED_WHILE_WAKING
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = give_up {
+                // The server woken for it is not left to come up unwatched.
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(Error::unavailable(
-                    "Ritsu is closing, so the built-in PO Token server is not started again.",
-                ));
+                break Err(NotStarted::GivenUp(reason));
             }
             if child.try_wait().ok().flatten().is_some() {
                 // The last lines may still be on their way from the drain thread.
@@ -1057,13 +1183,17 @@ impl PoTokenManager {
                 .exit_note();
                 break Err(Error::unavailable(note.unwrap_or_else(|| {
                     "The built-in PO Token server stopped during startup.".to_string()
-                })));
+                }))
+                .into());
             }
-            let ping = ping_url(&base_url);
-            if ping.reachable && Instant::now() >= settled {
+            let ping = ping_detail(&base_url);
+            let own = ping
+                .uptime
+                .is_some_and(|up| up <= begun.elapsed().as_secs_f64() + 0.05);
+            if ping.result.reachable && own && Instant::now() >= settled {
                 log::info!(
                     "managed bgutil PO Token server ready at {base_url} (version {:?})",
-                    ping.version
+                    ping.result.version
                 );
                 break Ok(ManagedServer {
                     child,
@@ -1074,22 +1204,22 @@ impl PoTokenManager {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(Error::unavailable(
-                    "The PO Token server did not answer /ping within 20 seconds.",
-                ));
+                break Err(Error::unavailable(format!(
+                    "The PO Token server did not answer /ping within {} seconds.",
+                    wait.as_secs()
+                ))
+                .into());
             }
             thread::sleep(Duration::from_millis(150));
         };
-        match outcome {
-            Ok(server) => {
-                *lock(&self.managed) = Some(server);
-                Ok(base_url)
-            }
-            Err(error) => Err(error),
-        }
+        let server = outcome?;
+        *lock(&self.managed) = Some(server);
+        Ok(base_url)
     }
 
-    /// Stops the managed Node server if one is running.
+    /// Stops the managed Node server if one is running. A start that is
+    /// under way is asked to give up first, so that this does not wait out
+    /// the time it gives the server.
     pub fn shutdown(&self) {
         let _lifecycle = match self.lifecycle.try_lock() {
             Ok(guard) => guard,
@@ -1097,8 +1227,9 @@ impl PoTokenManager {
             // An install stopped the server before it began and starts none,
             // and at exit Ritsu must not wait for its npm to finish.
             Err(TryLockError::WouldBlock) if lock(&self.state).busy => return,
-            // A start is under way; wait for it, then stop what it started.
-            Err(TryLockError::WouldBlock) => lock(&self.lifecycle),
+            // A start is under way: asked to give up, then whatever it
+            // started is stopped.
+            Err(TryLockError::WouldBlock) => self.lifecycle_from_a_start(),
         };
         if let Some(mut server) = lock(&self.managed).take() {
             server.stop();
@@ -1127,20 +1258,79 @@ pub(crate) fn hold_default_port() -> Option<TcpListener> {
 
 #[cfg(test)]
 pub(crate) const ANSWERING_SERVER: &str = "const port = Number(process.argv[3]);\n\
+    const began = Date.now();\n\
     require('http').createServer((req, res) => {\n\
       res.setHeader('content-type', 'application/json');\n\
-      res.end(JSON.stringify({ version: '2.0.2', server_uptime: 1 }));\n\
+      res.end(JSON.stringify({ version: '2.0.2', server_uptime: (Date.now() - began) / 1000 }));\n\
     }).listen(port, '127.0.0.1');\n";
+
+/// For tests: how long [`waking_server`] takes to answer the first time.
+#[cfg(test)]
+pub(crate) const WAKES_AFTER: Duration = Duration::from_secs(8);
+
+/// For tests: a server that, the first time it is started, answers `/ping`
+/// only once [`WAKES_AFTER`] has gone by, as one still loading its modules
+/// does; from then on at once. It notes each start in the file `starts`, so
+/// that a test knows when one is under way, and ends by itself after a
+/// while, so that one a test fails to stop does not stay. It takes its port
+/// as the real server's program does.
+#[cfg(test)]
+pub(crate) fn waking_server(starts: &Path) -> String {
+    format!(
+        "const fs = require('fs');\n\
+         const n = (fs.existsSync({mark}) ? Number(fs.readFileSync({mark}, 'utf8')) : 0) + 1;\n\
+         fs.writeFileSync({mark}, String(n));\n\
+         const port = Number(process.argv[3]);\n\
+         const began = Date.now();\n\
+         const serve = () => require('http').createServer((req, res) => {{\n\
+           res.setHeader('content-type', 'application/json');\n\
+           res.end(JSON.stringify({{ version: '2.0.2', server_uptime: (Date.now() - began) / 1000 }}));\n\
+         }}).listen(port, '127.0.0.1');\n\
+         if (n === 1) setTimeout(serve, {after});\n\
+         else serve();\n\
+         setTimeout(() => process.exit(0), {lives});\n",
+        mark = serde_json::to_string(&starts.to_string_lossy()).unwrap(),
+        after = WAKES_AFTER.as_millis(),
+        lives = (WAKES_AFTER + Duration::from_secs(20)).as_millis(),
+    )
+}
+
+/// For tests: waits until a server has begun to start, as `starts` notes.
+#[cfg(test)]
+pub(crate) fn wait_for_first_start(starts: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !starts.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(starts.exists(), "the server was never started");
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn tests_are_told_ports_of_their_own_once_each() {
+        // Never the default port, which a Ritsu on this machine may hold, and never one another's.
+        let first = test_port().unwrap();
+        let again = test_port().unwrap();
+        let third = test_port().unwrap();
+        assert_ne!(first, DEFAULT_PORT);
+        for port in [first, again, third] {
+            assert!((20_000..30_000).contains(&port), "{port}");
+        }
+        assert_ne!(first, again);
+        assert_ne!(again, third);
+    }
+
+    #[test]
     fn parses_bgutil_ping_response() {
         let (ver, up) = parse_ping_json(r#"{"server_uptime": 42.7, "version": "2.0.2"}"#).unwrap();
         assert_eq!(ver.as_deref(), Some("2.0.2"));
-        assert_eq!(up, Some(43));
+        assert_eq!(up, Some(42.7));
+        // To the window it is whole seconds.
+        assert_eq!(whole_seconds(up), Some(43));
+        assert_eq!(whole_seconds(Some(0.2)), Some(0));
 
         let (ver, up) = parse_ping_json(r#"{"version": ""}"#).unwrap();
         assert_eq!(ver, None);
@@ -1261,6 +1451,53 @@ mod tests {
             assert!(manager.status().busy);
         }
         assert_eq!(*lock(&manager.lifecycle), ());
+    }
+
+    #[test]
+    fn a_start_is_given_up_once_the_server_has_had_its_time_to_answer() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = hold_default_port();
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        };
+        paths.ensure_dirs().unwrap();
+        // An installed server that stays up and answers nothing, as one still
+        // loading its modules does for a while.
+        install_fake_server(&paths, "setInterval(() => {}, 1000);\n");
+        let manager = PoTokenManager::new(paths, true);
+        let wait = Duration::from_secs(2);
+        manager.set_start_wait(wait);
+
+        let begun = Instant::now();
+        let gave_up = manager.ensure_running().unwrap_err();
+        let took = begun.elapsed();
+        assert!(
+            gave_up
+                .message
+                .ends_with("did not answer /ping within 2 seconds."),
+            "{}",
+            gave_up.message
+        );
+        // Neither before its time nor long after.
+        assert!(took >= wait, "{took:?}");
+        assert!(took < wait + Duration::from_secs(10), "{took:?}");
+        // Nothing of it is kept as running, and the reason is the one shown.
+        assert!(!manager.status().managed_running);
+        assert_eq!(
+            manager.status().last_error.as_deref(),
+            Some(gave_up.message.as_str())
+        );
+        // Within the back-off that answer comes back without another start.
+        assert_eq!(
+            manager.ensure_running().unwrap_err().message,
+            gave_up.message
+        );
     }
 
     #[test]
@@ -1429,13 +1666,15 @@ mod tests {
         let running = one.start_now().unwrap();
         let its_port: u16 = running.rsplit(':').next().unwrap().parse().unwrap();
 
-        // Another is started on that very port: its own program ends at once
-        // (as the real one does on a port already taken), while the first
-        // keeps answering there. The answer must not be taken for the second's.
+        // Another is started on that very port: its own program ends as soon
+        // as it has loaded, as the real one does on a port already taken,
+        // while the first keeps answering there, up for longer than the second
+        // can have been. The answer must not be taken for the second's, however
+        // long the second takes to fail.
         install_fake_server(
             &paths("two"),
             &format!(
-                "require('fs').appendFileSync({}, 'x'); process.exit(3);\n",
+                "require('fs').appendFileSync({}, 'x'); setTimeout(() => process.exit(3), 1500);\n",
                 serde_json::to_string(&starts.to_string_lossy()).unwrap()
             ),
         );
@@ -1477,7 +1716,8 @@ mod tests {
         let starting = thread::spawn(move || starter.start_now());
         thread::sleep(Duration::from_millis(700));
 
-        // Ritsu closes meanwhile: it does not sit out the server's twenty seconds.
+        // Ritsu closes meanwhile: it does not sit out the start for a server
+        // that was never going to answer.
         let began = Instant::now();
         manager.retire();
         manager.shutdown();
@@ -1492,6 +1732,107 @@ mod tests {
         manager.revive();
         let state = lock(&manager.state);
         assert!(state.failed.is_none(), "{:?}", state.failed);
+    }
+
+    /// A manager whose server answers slowly the first time it is started,
+    /// the file that says when it has begun to, and the port it is told.
+    fn manager_with_a_slow_first_start() -> (tempfile::TempDir, Arc<PoTokenManager>, PathBuf, u16) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+        };
+        paths.ensure_dirs().unwrap();
+        let starts = dir.path().join("starts");
+        install_fake_server(&paths, &waking_server(&starts));
+        let port = test_port().unwrap();
+        let manager = PoTokenManager::new(paths, true);
+        manager.force_port(port);
+        (dir, Arc::new(manager), starts, port)
+    }
+
+    #[test]
+    fn a_start_gives_the_server_a_minute_by_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = PoTokenManager::new(
+            AppPaths {
+                roaming: dir.path().join("roaming"),
+                local: dir.path().join("local"),
+            },
+            true,
+        );
+        assert_eq!(manager.start_wait(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_a_server_that_is_still_waking() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if detect_node().is_none() {
+            return;
+        }
+        let (_dir, manager, starts, port) = manager_with_a_slow_first_start();
+
+        // Started as Ritsu starts it, the server is still waking…
+        let starter = Arc::clone(&manager);
+        let starting = thread::spawn(move || starter.ensure_running());
+        wait_for_first_start(&starts);
+        let woke = Instant::now();
+
+        // …when the user switches it off: that does not sit out the start,
+        // to stop at once what it would have brought up.
+        manager.set_wanted(false);
+        let began = Instant::now();
+        manager.shutdown();
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the stop waited {:?} for a server still waking",
+            began.elapsed()
+        );
+        let error = starting.join().unwrap().unwrap_err();
+        assert!(error.message.contains("switched off"), "{}", error.message);
+
+        // The server it was waking is gone, not left to come up unwatched.
+        let left = WAKES_AFTER.saturating_sub(woke.elapsed()) + Duration::from_millis(700);
+        thread::sleep(left);
+        assert!(
+            !ping_url(&format!("http://127.0.0.1:{port}")).reachable,
+            "the server came up after all"
+        );
+        assert!(!manager.status().managed_running);
+        // And nothing of it is held against the next start.
+        assert!(lock(&manager.state).failed.is_none());
+    }
+
+    #[test]
+    fn an_install_does_not_wait_for_a_server_that_is_still_waking() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if detect_node().is_none() {
+            return;
+        }
+        let (_dir, manager, starts, _port) = manager_with_a_slow_first_start();
+
+        let starter = Arc::clone(&manager);
+        let starting = thread::spawn(move || starter.ensure_running());
+        wait_for_first_start(&starts);
+
+        // An install begins meanwhile, as the wizard's does: it takes what a
+        // start holds, and the start gives that up at its next ask.
+        lock(&manager.state).busy = true;
+        let began = Instant::now();
+        drop(manager.lifecycle_from_a_start());
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the install waited {:?} for a server still waking",
+            began.elapsed()
+        );
+        lock(&manager.state).busy = false;
+        let error = starting.join().unwrap().unwrap_err();
+        assert!(
+            error.message.contains("being installed"),
+            "{}",
+            error.message
+        );
+        assert!(!manager.status().managed_running);
     }
 
     #[test]
