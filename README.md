@@ -337,10 +337,11 @@ live extraction test at the end, or change any option directly in Settings:
   Encryption, so `cookies.txt` is the reliable option there.
 - **PO Token generator** integrates `Brainicism/bgutil-ytdlp-pot-provider`:
   Ritsu can download and manage the local Node.js server (bound to `127.0.0.1`,
-  stopped when Ritsu exits) and the matching yt-dlp plugin, or connect to an
-  external `bgutil` server such as Docker or another machine on your LAN. When
-  Deno 2.3+ or Node.js 22+ is installed on your `PATH`, Ritsu also passes it to
-  `yt-dlp` automatically on YouTube.
+  started when Ritsu does and whenever the setting is turned on, so that no
+  lookup waits for it; stopped when Ritsu exits) and the matching yt-dlp
+  plugin, or connect to an external `bgutil` server such as Docker or another
+  machine on your LAN. When Deno 2.3+ or Node.js 22+ is installed on your
+  `PATH`, Ritsu also passes it to `yt-dlp` automatically on YouTube.
 
 ### Updates
 

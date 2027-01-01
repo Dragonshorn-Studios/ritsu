@@ -1537,8 +1537,11 @@ impl Service {
         self.pot.set_wanted(wanted);
         // A server runs on only while saved settings ask for it. One started
         // by hand from the setup wizard, on a draft of its own, goes with the
-        // save that does not keep it.
-        if !wanted {
+        // save that does not keep it; one asked for from now on is started at
+        // once, so that no lookup has to wait for it.
+        if wanted {
+            self.start_po_token_server();
+        } else {
             self.pot.shutdown();
         }
         self.emit(
@@ -1588,6 +1591,32 @@ impl Service {
     }
 
     // -- YouTube access & PO Token -------------------------------------------
+
+    /// Starts the built-in PO Token server in the background, for saved
+    /// settings that ask for it: when the app is set up, and whenever the
+    /// setting is turned on. A lookup that found no server would start it
+    /// itself, and wait for it; one that finds it running goes on at once. A
+    /// start that fails is kept for Settings to show, and is not tried again
+    /// before the usual back-off.
+    pub fn start_po_token_server(&self) {
+        if self.settings.get().youtube_po_token.mode != PoTokenMode::ManagedNode {
+            return;
+        }
+        let pot = Arc::clone(&self.pot);
+        let started = thread::Builder::new()
+            .name("ritsu-pot-start".to_string())
+            .spawn(move || {
+                if let Err(error) = pot.ensure_running() {
+                    log::warn!(
+                        "The built-in PO Token server was not started: {}",
+                        error.message
+                    );
+                }
+            });
+        if let Err(error) = started {
+            log::error!("the PO Token server could not be started with Ritsu: {error}");
+        }
+    }
 
     /// Stops the managed server before the process ends. A download in
     /// flight is left as it is: one interrupted is put back in the queue at
@@ -3714,6 +3743,82 @@ mod tests {
             refused.message
         );
         assert!(!service.pot_status().managed_running);
+    }
+
+    #[test]
+    fn settings_that_ask_for_the_server_have_it_started_before_any_lookup() {
+        // Needs the real node.exe; where there is none there is nothing to start.
+        if crate::youtube_auth::detect_node().is_none() {
+            return;
+        }
+        // So that the server has a port of its own, and is not taken for another test's.
+        let _held = crate::pot::hold_default_port();
+        let service = service();
+        crate::pot::install_fake_server(service.paths(), crate::pot::ANSWERING_SERVER);
+        let running = |service: &Service| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !service.pot_status().managed_running && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            service.pot_status().managed_running
+        };
+
+        // Saved settings say Off: what Ritsu does at its start starts nothing.
+        service.start_po_token_server();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!service.pot_status().managed_running);
+
+        // The setting is turned on: the server comes up from the save, with
+        // no lookup to start it.
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.save_settings(settings).unwrap();
+        assert!(
+            running(&service),
+            "the server did not come up from the save"
+        );
+
+        // A lookup from then on finds it, and starts nothing.
+        let found = service.pot.ensure_running().unwrap();
+        assert!(found.starts_with("http://127.0.0.1:"), "{found}");
+        assert!(running(&service));
+
+        // Saved Off again: it goes, as before.
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::Off;
+        service.save_settings(settings).unwrap();
+        assert!(!service.pot_status().managed_running);
+
+        // Ritsu started with saved settings that ask for the server: it is up
+        // from the start, with no save and no lookup in between.
+        let mut settings = service.settings.get();
+        settings.youtube_po_token.mode = PoTokenMode::ManagedNode;
+        service.settings.update(settings).unwrap();
+        let opened = Service::idle(service.paths().clone()).unwrap();
+        opened.start_po_token_server();
+        assert!(
+            running(&opened),
+            "the server did not come up from the start Ritsu asks for"
+        );
+        opened.pot.shutdown();
+    }
+
+    #[test]
+    fn a_change_in_what_jobs_exist_is_announced_with_nothing_to_carry() {
+        // The window fetches its lists afresh when it hears this, and the
+        // bridge that carries it to the window sends on what is empty.
+        let service = ready();
+        let mut events = service.subscribe();
+        service
+            .enqueue(&[item("https://youtu.be/changed0000")], JobSource::App)
+            .unwrap();
+        let mut announced = Vec::new();
+        while let Ok((topic, payload)) = events.try_recv() {
+            if topic == JOBS_CHANGED {
+                announced.push(payload);
+            }
+        }
+        assert_eq!(announced, [""]);
     }
 
     #[test]
