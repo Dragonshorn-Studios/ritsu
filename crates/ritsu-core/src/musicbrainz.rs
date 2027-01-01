@@ -849,11 +849,11 @@ fn read_releases(
         .collect()
 }
 
-/// Every edition MusicBrainz holds of one release group, as a search by the
+/// The editions MusicBrainz holds of one release group, as a search by the
 /// group's id answers it: the official ones where there are any, an album
 /// before an EP before a single, the dated before the undated and the earliest
-/// of those first, each title, credit and number of tracks once. All of them
-/// are listed, as the group was named: each edition is one the user may mean.
+/// of those first, each title, credit and number of tracks once. None is cut
+/// for number, as the group was named.
 pub fn group_releases(search: &Value) -> Vec<AlbumMatch> {
     offered(read_releases(search, None, None), usize::MAX)
 }
@@ -1230,8 +1230,14 @@ impl Lookup {
         let title = cut(title.trim(), FIELD_CHARS);
         let alone = album_query(&title, None)
             .ok_or_else(|| Error::invalid_request("Name the album to look up."))?;
+        // Of several artists the first is asked for; one that is none, as a
+        // name of separators only is, would ask for the title alone, which is
+        // asked for below when nothing is found by the artist.
         let artist = artist.map(collapse_ws);
-        let named = artist.as_deref().filter(|name| !name.is_empty());
+        let named = artist
+            .as_deref()
+            .map(first_value)
+            .filter(|name| !name.is_empty());
         let mut found = Vec::new();
         if let Some(artist) = named {
             let query = album_query(&title, Some(artist)).expect("a title with words has a query");
@@ -1252,8 +1258,8 @@ impl Lookup {
         Ok(found)
     }
 
-    /// Every edition MusicBrainz holds of the release group `release_group_id`
-    /// names, listed as [`Lookup::albums`] lists releases, all of them.
+    /// The editions MusicBrainz holds of the release group `release_group_id`
+    /// names, listed as [`Lookup::albums`] lists releases, none cut for number.
     pub fn release_group(&self, release_group_id: &str) -> Result<Vec<AlbumMatch>> {
         if !is_id(release_group_id) {
             return Err(Error::invalid_request(
@@ -2788,6 +2794,19 @@ mod tests {
             .albums("Mirror Mirror", Some(8), Some("  "))
             .unwrap();
         assert!(found.is_empty());
+        assert_eq!(
+            musicbrainz.asked(),
+            ["GET /ws/2/release?query=release%3A%28mirror+AND+mirror%29&limit=25&fmt=json HTTP/1.1"]
+        );
+
+        // An artist that is nothing but separators names no one: the title
+        // alone is asked for, once, and not a second time for being empty.
+        let musicbrainz = stand_in(vec![Reply::ok(
+            json!({ "count": 0, "releases": [] }).to_string(),
+        )]);
+        lookup_toward(&musicbrainz, &nowhere())
+            .albums("Mirror Mirror", Some(8), Some(" ; "))
+            .unwrap();
         assert_eq!(
             musicbrainz.asked(),
             ["GET /ws/2/release?query=release%3A%28mirror+AND+mirror%29&limit=25&fmt=json HTTP/1.1"]

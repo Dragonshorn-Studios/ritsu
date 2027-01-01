@@ -48,8 +48,8 @@ const useStyles = makeStyles({
     backgroundColor: 'var(--layer)',
     alignSelf: 'stretch',
   },
-  // A release's track list, which can be long: it scrolls, the likely track offered first.
-  tracks: { maxHeight: '260px', overflowY: 'auto' },
+  // A list that can be long, a group's editions or a release's tracks, scrolls; the way out under it stays.
+  scroll: { maxHeight: '260px', overflowY: 'auto' },
   candidate: { justifyContent: 'flex-start', height: 'auto', ...shorthands.padding('6px', '10px') },
   candidateBody: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', minWidth: '0' },
   candidateLine: {
@@ -158,6 +158,12 @@ export function LookupFields({ track, durationSec, onMatch, onReleaseTrack, disa
     }
   };
 
+  const dismiss = () => {
+    // No answer to what was asked for is applied to whatever is shown in its place.
+    ask.current += 1;
+    dispatch({ type: 'dismissed' });
+  };
+
   const take = (index: number) => {
     if (release) {
       onReleaseTrack(release, index);
@@ -240,7 +246,7 @@ export function LookupFields({ track, durationSec, onMatch, onReleaseTrack, disa
             appearance="subtle"
             size="small"
             icon={<Dismiss20Regular />}
-            onClick={() => dispatch({ type: 'dismissed' })}
+            onClick={dismiss}
           >
             Dismiss
           </Button>
@@ -248,29 +254,31 @@ export function LookupFields({ track, durationSec, onMatch, onReleaseTrack, disa
       )}
       {editions && (
         // A release group was named: one of its editions is chosen for its tracks.
-        <div className={styles.candidates} role="list" aria-label="Editions on MusicBrainz">
+        <div className={styles.candidates}>
           <Caption1 className={styles.heading}>Editions of the release group. Choose one for its tracks.</Caption1>
-          {editions.map((match) => (
-            <div role="listitem" key={match.releaseId}>
-              <Button appearance="subtle" className={styles.candidate} disabled={disabled || opening} onClick={() => void chooseEdition(match)}>
-                <span className={styles.candidateBody}>{editionLine(match, describeRelease(match))}</span>
-              </Button>
-            </div>
-          ))}
-          <Button appearance="subtle" size="small" icon={<Dismiss20Regular />} onClick={() => dispatch({ type: 'dismissed' })}>
+          <div className={styles.scroll} role="list" aria-label="Editions on MusicBrainz">
+            {editions.map((match) => (
+              <div role="listitem" key={match.releaseId}>
+                <Button appearance="subtle" className={styles.candidate} disabled={disabled || opening} onClick={() => void chooseEdition(match)}>
+                  <span className={styles.candidateBody}>{editionLine(match, describeRelease(match))}</span>
+                </Button>
+              </div>
+            ))}
+          </div>
+          <Button appearance="subtle" size="small" icon={<Dismiss20Regular />} onClick={dismiss}>
             Dismiss
           </Button>
         </div>
       )}
       {release && (
         // A release was named: its tracks, each to fill the form from itself.
-        <div className={styles.candidates} role="list" aria-label="Tracks on the release">
+        <div className={styles.candidates}>
           <Caption1 className={styles.heading}>
             Tracks on {release.title}
             {release.year === null ? '' : ` (${release.year})`}
             {release.albumArtists ? ` · ${release.albumArtists}` : ''}. Choose the one this video is.
           </Caption1>
-          <div className={styles.tracks}>
+          <div className={styles.scroll} role="list" aria-label="Tracks on the release">
             {offered.map((index) => {
               const on = release.tracks[index]!;
               const line = [on.artists, on.lengthSec === null ? '' : formatDuration(on.lengthSec)].filter(Boolean).join('  ·  ');
@@ -279,7 +287,7 @@ export function LookupFields({ track, durationSec, onMatch, onReleaseTrack, disa
                   <Button
                     appearance="subtle"
                     className={styles.candidate}
-                    disabled={disabled}
+                    disabled={disabled || opening}
                     title={index === likely ? 'This is probably the track the video is, by its title and length' : undefined}
                     onClick={() => take(index)}
                   >
@@ -297,7 +305,7 @@ export function LookupFields({ track, durationSec, onMatch, onReleaseTrack, disa
               );
             })}
           </div>
-          <Button appearance="subtle" size="small" icon={<Dismiss20Regular />} onClick={() => dispatch({ type: 'dismissed' })}>
+          <Button appearance="subtle" size="small" icon={<Dismiss20Regular />} onClick={dismiss}>
             Dismiss
           </Button>
         </div>

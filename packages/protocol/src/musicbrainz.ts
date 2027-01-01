@@ -16,7 +16,7 @@ const NEAR = 5;
 export type MusicBrainzTarget =
   /** A release, as the link to its page names it; a link to its track list names it too. */
   | { kind: 'release'; id: string }
-  /** A release group: every edition of the album. */
+  /** A release group: its editions, one of which is chosen. */
   | { kind: 'group'; id: string }
   /** An id and nothing more: it is tried as a release, then as a release group. */
   | { kind: 'id'; id: string }
@@ -161,9 +161,10 @@ export async function askMusicBrainz(text: string, ask: MusicBrainzAsk): Promise
  * The tags of a track as one track of a release gives them, the one at
  * `index` among the release's: the title and the artists are the track's, as
  * the release spells them; the album, its artists, the year and the genre are
- * the release's, where it says them; the track is numbered as the release
- * numbers it. What the release does not say stays as the form had it. The
- * track at no place on the release changes nothing.
+ * the release's, where it says them; the track is numbered by its place
+ * among the release's tracks, as a review numbers it. What the release
+ * does not say stays as the form had it. The track at no place on the
+ * release changes nothing.
  */
 export function appliedFromRelease(track: TrackMeta, release: AlbumRelease, index: number): TrackMeta {
   const on = release.tracks[index];
