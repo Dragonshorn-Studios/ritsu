@@ -23,6 +23,43 @@ export interface WhatsNewRelease {
 
 export const RELEASES: readonly WhatsNewRelease[] = [
   {
+    version: '0.1.16',
+    date: '2027-01-01',
+    summary: 'Albums found on MusicBrainz by artist or by link, and a first YouTube link that no longer waits.',
+    items: [
+      {
+        kind: 'new',
+        title: 'Name a release on MusicBrainz by its link',
+        detail:
+          'Paste the link to a release, a release group or just an id when the search misses: the playlist review fills its tracks from it, and the add form lists them for the one this video is.',
+      },
+      {
+        kind: 'improved',
+        title: 'Album lookups ask by the artist',
+        detail:
+          'Where the review names an album artist, MusicBrainz is asked for the album by that artist first, so a common album title finds the right release.',
+      },
+      {
+        kind: 'fixed',
+        title: 'The first YouTube link no longer waits for the PO Token server',
+        detail:
+          'The built-in server starts with Ritsu and whenever the setting is turned on, and a slow start is given a minute instead of twenty seconds.',
+      },
+      {
+        kind: 'fixed',
+        title: 'A Firefox profile without cookies is no longer the default',
+        detail:
+          'A profile that was never opened is not picked for YouTube cookies any more, and Test setup says so when the chosen one holds none.',
+      },
+      {
+        kind: 'fixed',
+        title: 'Dismissing a lookup frees the form',
+        detail:
+          'A list dismissed on MusicBrainz while its answer is still on its way no longer leaves the form busy, and long lists of editions scroll.',
+      },
+    ],
+  },
+  {
     version: '0.1.15',
     date: '2026-12-27',
     summary: 'Better tools for reliable YouTube downloads, a guided setup wizard, and in-app release notes.',

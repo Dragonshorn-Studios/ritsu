@@ -26,18 +26,18 @@ describe('WhatsNewDialog', () => {
   it('renders a single version heading and highlights', () => {
     const single = RELEASES.slice(0, 1);
     const html = render(true, single);
-    expect(html).toContain('What&#x27;s new in Ritsu 0.1.15');
+    expect(html).toContain('What&#x27;s new in Ritsu 0.1.16');
     expect(html).toContain('Latest');
-    expect(html).toContain('YouTube setup wizard');
+    expect(html).toContain('Name a release on MusicBrainz by its link');
     expect(html).toContain('Got it');
   });
 
   it('renders a cumulative catch-up heading naming the previous version', () => {
-    const html = render(true, RELEASES.slice(0, 3), '0.1.12');
-    expect(html).toContain('What&#x27;s new since Ritsu 0.1.12');
+    const html = render(true, RELEASES.slice(0, 3), '0.1.13');
+    expect(html).toContain('What&#x27;s new since Ritsu 0.1.13');
+    expect(html).toContain('Ritsu 0.1.16');
     expect(html).toContain('Ritsu 0.1.15');
     expect(html).toContain('Ritsu 0.1.14');
-    expect(html).toContain('Ritsu 0.1.13');
     expect(html).toContain('Skip tracks not matched by MusicBrainz');
   });
 });

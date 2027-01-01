@@ -100,18 +100,14 @@ describe('whatsnew release notes and semver rules', () => {
     expect(installed.map((r) => r.version)).toEqual(['0.1.14', '0.1.13', '0.1.12']);
 
     const dev = manualWhatsNewReleases(RELEASES, '0.1.14', true);
-    expect(dev[0]?.version).toBe('0.1.15');
+    expect(dev[0]?.version).toBe('0.1.16');
   });
 
   it('at a launch: an update opens what was missed, naming the version come from', () => {
-    expect(
-      whatsNewOnStartup(RELEASES, { currentVersion: '0.1.15', lastSeenVersion: '0.1.12' }, { isDev: false, freshInstall: false }),
-    ).toEqual({
-      open: true,
-      releases: RELEASES.slice(0, 3),
-      previousVersion: '0.1.12',
-      markSeen: false,
-    });
+    const decision = whatsNewOnStartup(RELEASES, { currentVersion: '0.1.15', lastSeenVersion: '0.1.12' }, { isDev: false, freshInstall: false });
+    // Only what lies between the two versions: an entry newer than the installed 0.1.15 is not shown.
+    expect(decision.releases.map((entry) => entry.version)).toEqual(['0.1.15', '0.1.14', '0.1.13']);
+    expect(decision).toMatchObject({ open: true, previousVersion: '0.1.12', markSeen: false });
   });
 
   it('at a launch: up to date opens nothing and records nothing', () => {
@@ -133,7 +129,12 @@ describe('whatsnew release notes and semver rules', () => {
       { currentVersion: '0.1.15', lastSeenVersion: null },
       { isDev: false, freshInstall: false },
     );
-    expect(decision).toEqual({ open: true, releases: RELEASES.slice(0, 1), previousVersion: null, markSeen: false });
+    expect(decision).toEqual({
+      open: true,
+      releases: RELEASES.filter((entry) => entry.version === '0.1.15'),
+      previousVersion: null,
+      markSeen: false,
+    });
   });
 
   it('at a launch: a development build opens nothing and records nothing, whatever else is true', () => {
