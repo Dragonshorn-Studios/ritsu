@@ -128,10 +128,10 @@ export type LookupAction =
 
 /**
  * The state of a lookup field after a step of it. Moving on from an ask, by
- * changing the title or the artist or by choosing a match, is what ends the
- * waiting for it: the form is not held for an answer it will not use, however
- * long that takes to come. An answer the form no longer waits for changes
- * nothing, its failure included.
+ * changing the title or the artist, by choosing a match or by dismissing
+ * what was found, is what ends the waiting for it: the form is not held for
+ * an answer it will not use, however long that takes to come. An answer the
+ * form no longer waits for changes nothing, its failure included.
  * A release given by hand takes the place of what was found for the title,
  * and goes the way the matches do once a track of it is taken.
  */
@@ -191,6 +191,8 @@ export function lookupReducer(state: LookupState, action: LookupAction): LookupS
       // The list goes, as the form now holds the match.
       return { ...state, choosing: null, matches: null, release: null };
     case 'dismissed':
-      return { ...state, looking: false, opening: false, matches: null, editions: null, release: null };
+      // A match whose album is being asked for is one more list: nothing is
+      // waited for, or the form would be left busy with nothing to dismiss.
+      return { ...state, looking: false, opening: false, choosing: null, matches: null, editions: null, release: null };
   }
 }

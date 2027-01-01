@@ -239,13 +239,15 @@ describe('what a form waits for', () => {
     // The same of a search asked over a list.
     expect(lookupReducer({ ...UNASKED, matches: [match], looking: true }, { type: 'dismissed' })).toEqual(UNASKED);
     expect(lookupReducer({ ...UNASKED, release, opening: true }, { type: 'dismissed' })).toEqual(UNASKED);
-  });
-
-  it('forgets the matches when they are dismissed, and nothing else', () => {
+    // And of a match whose album is being asked for: the answer, when it
+    // comes, is nobody's, so nothing may be left waiting for it.
     const chose = lookupReducer(
       { ...UNASKED, matches: [match] },
       { type: 'chose', recordingId: match.recordingId },
     );
-    expect(lookupReducer(chose, { type: 'dismissed' })).toEqual({ ...chose, matches: null });
+    const dismissed = lookupReducer(chose, { type: 'dismissed' });
+    expect(dismissed).toEqual(UNASKED);
+    expect(lookupReducer(dismissed, { type: 'taken', current: false })).toBe(dismissed);
+    expect(lookupReducer(dismissed, { type: 'failed', current: false, of: 'album', failure: busy })).toBe(dismissed);
   });
 });
