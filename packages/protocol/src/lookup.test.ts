@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { ReleaseDetails, TrackMatch, TrackMeta } from './index';
+import type { AlbumMatch, AlbumRelease, ReleaseDetails, TrackMatch, TrackMeta } from './index';
 import {
   applied,
   describeMatch,
@@ -44,6 +44,26 @@ const details: ReleaseDetails = {
   genres: ['Nu metal', 'Rock'],
   cover: null,
   coverUrl: null,
+};
+
+/** A release as the link to its page names it, with its tracks; and the edition of it a release group lists. */
+const release: AlbumRelease = {
+  title: 'Collision Course',
+  year: 2004,
+  albumArtists: 'Jay-Z; Linkin Park',
+  genres: ['Nu metal'],
+  cover: null,
+  coverUrl: null,
+  tracks: [{ title: 'Numb / Encore', artists: 'Jay-Z; Linkin Park', lengthSec: 205 }],
+};
+const album: AlbumMatch = {
+  releaseId: match.releaseId,
+  releaseGroupId: match.releaseGroupId,
+  title: 'Collision Course',
+  artists: 'Jay-Z; Linkin Park',
+  year: 2004,
+  releaseType: 'ep',
+  trackCount: 7,
 };
 
 describe('a match fills the tags from itself and its album', () => {
@@ -169,6 +189,47 @@ describe('what a form waits for', () => {
     });
     // Taken: the list goes, as the form now holds the match.
     expect(lookupReducer(chose, { type: 'taken', current: true })).toEqual(UNASKED);
+  });
+
+  it('takes what a link or an id names in place of what was found for the title, and offers a group\'s editions or a release\'s tracks', () => {
+    const listed = lookupReducer(UNASKED, { type: 'found', current: true, matches: [match] });
+    // A match's album was being asked for: the link's ask takes its place.
+    const choosing = lookupReducer(listed, { type: 'chose', recordingId: match.recordingId });
+    const asking = lookupReducer(choosing, { type: 'linkAsked' });
+    expect(asking).toEqual({ ...UNASKED, opening: true });
+    // A release group's editions, to choose a release among.
+    const grouped = lookupReducer(asking, { type: 'editions', current: true, editions: [album] });
+    expect(grouped).toEqual({ ...UNASKED, editions: [album] });
+    // One is chosen: asked for while the others stay, then its tracks in their place.
+    const again = lookupReducer(grouped, { type: 'linkAsked' });
+    expect(again).toEqual({ ...UNASKED, editions: [album], opening: true });
+    const opened = lookupReducer(again, { type: 'opened', current: true, release });
+    expect(opened).toEqual({ ...UNASKED, release });
+    expect(lookupReducer(asking, { type: 'opened', current: false, release })).toBe(asking);
+    expect(lookupReducer(asking, { type: 'editions', current: false, editions: [album] })).toBe(asking);
+    // A track taken: the release's tracks go, as the form now holds the track.
+    expect(lookupReducer(opened, { type: 'taken', current: true })).toEqual(UNASKED);
+    expect(lookupReducer(opened, { type: 'taken', current: false })).toBe(opened);
+    // A search for the title goes with what a link brought, as choosing a match does.
+    expect(lookupReducer(opened, { type: 'asked' })).toEqual({ ...UNASKED, looking: true });
+    expect(lookupReducer(grouped, { type: 'chose', recordingId: match.recordingId })).toEqual({
+      ...UNASKED,
+      choosing: match.recordingId,
+    });
+  });
+
+  it('says why what a link named could not be had, and keeps the editions for another to be chosen', () => {
+    const asking = lookupReducer(UNASKED, { type: 'linkAsked' });
+    expect(lookupReducer(asking, { type: 'failed', current: true, of: 'link', failure: busy })).toEqual({ ...UNASKED, failure: busy });
+    // An edition chosen could not be had: the others stay.
+    const grouped = { ...UNASKED, editions: [album] };
+    expect(lookupReducer(lookupReducer(grouped, { type: 'linkAsked' }), { type: 'failed', current: true, of: 'link', failure: busy })).toEqual({
+      ...grouped,
+      failure: busy,
+    });
+    expect(lookupReducer(asking, { type: 'failed', current: false, of: 'link', failure: busy })).toBe(asking);
+    // Dismissed: every list goes.
+    expect(lookupReducer({ ...grouped, matches: [match], release }, { type: 'dismissed' })).toEqual(UNASKED);
   });
 
   it('forgets the matches when they are dismissed, and nothing else', () => {

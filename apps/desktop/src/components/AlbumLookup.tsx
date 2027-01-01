@@ -3,7 +3,10 @@
  * playlist's review: what it holds for the album's name is offered, and the
  * release chosen fills the review from itself, each track's title, artists
  * and place on it, the album, who it is by, when it came out, its genre and
- * its cover. The app asks MusicBrainz; the window asks the app.
+ * its cover. The album's artist is asked for with its name where the review
+ * names one; and where the search does not find the release, the link to its
+ * page on MusicBrainz, or its id, names it by hand. The app asks MusicBrainz;
+ * the window asks the app.
  */
 import { useEffect, useReducer, useRef } from 'react';
 import { Dismiss20Regular, Search20Regular } from '@fluentui/react-icons';
@@ -21,10 +24,12 @@ import {
   ALBUM_UNASKED,
   albumLookupReducer,
   albumName,
+  askMusicBrainz,
   describePlaced,
   describeRelease,
   describeSkipUnmatched,
   describeSkipUnmatchedHint,
+  OTHER_ARTISTS,
   releasePlaced,
   unmatchedCount,
   type AlbumMatch,
@@ -34,6 +39,7 @@ import {
 } from '@ritsu/protocol';
 
 import { api, messageOf } from '../lib/api';
+import { MusicBrainzLink } from './MusicBrainzLink';
 
 const useStyles = makeStyles({
   // The button, then what it brought: the releases, what the one chosen placed, or why nothing came.
@@ -61,11 +67,16 @@ const useStyles = makeStyles({
     maxWidth: '100%',
   },
   failure: { color: tokens.colorStatusDangerForeground1 },
+  // The way to a release the search does not find, under the button.
+  link: { alignSelf: 'stretch' },
+  hint: { color: 'var(--text-secondary)' },
 });
 
 interface AlbumLookupProps {
   /** The album as the review names it: the lookup goes by its name. */
   album: string;
+  /** Who the review says the album is by: asked for with the name where one is named, as many albums share a name. */
+  artist: string;
   /** The list's entries: how many tracks can be had is said with the name, and the releases nearest that number are offered first. */
   entries: readonly PlaylistEntry[];
   /** What the release chosen placed, kept by the review so it survives unmounting (such as "Just this video" and back). */
@@ -81,6 +92,7 @@ interface AlbumLookupProps {
 
 export function AlbumLookup({
   album,
+  artist,
   entries,
   placed,
   onAlbum,
@@ -97,11 +109,11 @@ export function AlbumLookup({
   // one is for an album's name that is no longer on screen.
   const ask = useRef(0);
 
-  // What was found was found for an album's name; another one starts over.
+  // What was found was found for an album's name and artist; another one starts over.
   useEffect(() => {
     ask.current += 1;
     dispatch({ type: 'edited' });
-  }, [album]);
+  }, [album, artist]);
 
   // Gone from the screen, the review waits for no answer: one that comes is not applied to whatever is shown in its place.
   useEffect(() => () => {
@@ -112,7 +124,7 @@ export function AlbumLookup({
     const mine = ++ask.current;
     dispatch({ type: 'asked' });
     try {
-      const found = await api.lookupAlbum(albumName(album), albumCount(entries));
+      const found = await api.lookupAlbum(albumName(album), albumCount(entries), artist.trim() || undefined);
       dispatch({ type: 'found', current: mine === ask.current, matches: found });
     } catch (error) {
       dispatch({ type: 'failed', current: mine === ask.current, of: 'search', failure: messageOf(error) });
@@ -137,6 +149,34 @@ export function AlbumLookup({
     }
   };
 
+  /** A release was named by the link to its page or by its id: it fills the review as one chosen does; a release group has its editions offered. */
+  const useLink = async (text: string) => {
+    const mine = ++ask.current;
+    dispatch({ type: 'linkAsked' });
+    try {
+      const answer = await askMusicBrainz(text, {
+        release: (releaseId) => api.lookupAlbumRelease(releaseId),
+        group: api.lookupReleaseGroup,
+      });
+      if (mine !== ask.current) {
+        return;
+      }
+      if ('failure' in answer) {
+        dispatch({ type: 'failed', current: true, of: 'link', failure: answer.failure });
+      } else {
+        const found = answer.found;
+        if ('editions' in found) {
+          dispatch({ type: 'found', current: true, matches: found.editions });
+        } else {
+          const filled = onAlbum(found.release);
+          dispatch(releasePlaced(filled.on, filled.of));
+        }
+      }
+    } catch (error) {
+      dispatch({ type: 'failed', current: mine === ask.current, of: 'link', failure: messageOf(error) });
+    }
+  };
+
   const dismiss = () => {
     // A release whose tracks are on their way is waited for no longer.
     ask.current += 1;
@@ -155,6 +195,9 @@ export function AlbumLookup({
       >
         Look up the album on MusicBrainz…
       </Button>
+      <div className={styles.link}>
+        <MusicBrainzLink asking={looking} disabled={disabled || choosing !== null} onUse={(text) => void useLink(text)} />
+      </div>
       {matches && matches.length > 0 && (
         <div className={styles.candidates} role="list" aria-label="Releases on MusicBrainz">
           {matches.map((match) => {
@@ -186,6 +229,8 @@ export function AlbumLookup({
         </div>
       )}
       {shownPlaced && <Caption1>{describePlaced(shownPlaced.on, shownPlaced.of, skipUnmatched)}</Caption1>}
+      {/* The words are many albums' where no artist is named, and the artist or the link tells them apart. */}
+      {matches && matches.length > 0 && !artist.trim() && <Caption1 className={styles.hint}>{OTHER_ARTISTS}</Caption1>}
       {shownPlaced && unmatched > 0 && (
         <Checkbox
           checked={skipUnmatched}

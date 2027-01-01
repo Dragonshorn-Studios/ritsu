@@ -540,6 +540,40 @@ describe('albumLookupReducer', () => {
     expect(albumLookupReducer({ ...placed, failure: 'x' }, { type: 'edited' })).toEqual(placed);
   });
 
+  it('waits for a release given by the link to its page or by its id, as for one chosen', () => {
+    const listed = { ...ALBUM_UNASKED, matches: [one] };
+    const asking = albumLookupReducer(listed, { type: 'linkAsked' });
+    expect(asking).toEqual({ ...ALBUM_UNASKED, matches: [one], looking: true });
+    // A release group's editions come as a search's answers do, in place of them.
+    const disc: AlbumMatch = { ...one, releaseId: 'b0fe63b8-32ba-444a-a6d3-e75470a0cc49', trackCount: 8 };
+    expect(albumLookupReducer(asking, { type: 'found', current: true, matches: [disc, one] })).toEqual({
+      ...ALBUM_UNASKED,
+      matches: [disc, one],
+    });
+    // A release's tracks have placed: what it placed is said, and nothing is waited for.
+    const placed = albumLookupReducer(asking, { type: 'placed', current: true, on: 154, of: 174 });
+    expect(placed).toEqual({ ...ALBUM_UNASKED, placed: { on: 154, of: 174 } });
+    expect(albumLookupReducer(asking, { type: 'placed', current: false, on: 154, of: 174 })).toBe(asking);
+    // A release chosen before is waited for no longer.
+    const choosing = albumLookupReducer(listed, { type: 'chose', releaseId: one.releaseId });
+    expect(albumLookupReducer(choosing, { type: 'linkAsked' })).toEqual({ ...listed, looking: true });
+  });
+
+  it('says why what a link named could not be had, and keeps what was found for another to be chosen', () => {
+    const asking = albumLookupReducer({ ...ALBUM_UNASKED, failure: 'past' }, { type: 'linkAsked' });
+    expect(asking.failure).toBeNull();
+    const failed = albumLookupReducer(asking, { type: 'failed', current: true, of: 'link', failure: 'not a link' });
+    expect(failed).toEqual({ ...ALBUM_UNASKED, failure: 'not a link' });
+    // The releases found before stay, as they do after the one chosen could not be had.
+    const listed = albumLookupReducer({ ...ALBUM_UNASKED, matches: [one] }, { type: 'linkAsked' });
+    expect(albumLookupReducer(listed, { type: 'failed', current: true, of: 'link', failure: 'not a link' })).toEqual({
+      ...ALBUM_UNASKED,
+      matches: [one],
+      failure: 'not a link',
+    });
+    expect(albumLookupReducer(asking, { type: 'failed', current: false, of: 'link', failure: 'not a link' })).toBe(asking);
+  });
+
   it('waits for no release once the releases are asked for again or dismissed', () => {
     const choosing = albumLookupReducer({ ...ALBUM_UNASKED, matches: [one] }, { type: 'chose', releaseId: one.releaseId });
     expect(albumLookupReducer(choosing, { type: 'asked' })).toEqual({ ...ALBUM_UNASKED, matches: [one], looking: true });

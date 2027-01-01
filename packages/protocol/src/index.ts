@@ -504,5 +504,6 @@ export * from './batch';
 export * from './cover';
 export * from './format';
 export * from './lookup';
+export * from './musicbrainz';
 export * from './playlist';
 export * from './sites';

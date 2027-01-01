@@ -102,7 +102,13 @@ thumbnail** (on SoundCloud, **Track artwork**) to go back. The track's length
 tells one recording of a song from another: a live video finds the live
 album. A channel's name is often not whom the song was released by. The video
 "Alohaii - Here We Go (feat. kyOresu)" is released as *Here We Go* by
-`Lone Alpha; kyOresu`, on *Virtual Paradise*.
+`Lone Alpha; kyOresu`, on *Virtual Paradise*. Where the search does not
+find the song, **Pick from a release…** takes the address of a release's page
+on MusicBrainz instead — or the release's id — and lists the release's
+tracks; the one picked fills the tags from itself and the release, the same
+way and with the cover. The track the video probably is, by its title and its
+length, is listed first. The address of a release group's page lists its
+editions, one of which is chosen for its tracks.
 
 A link can name a track *and* the list it sits in. YouTube puts a `list` on
 most links to videos opened from a playlist, an album or an "up next" mix:
@@ -127,9 +133,17 @@ to match.
 
 **Look up the album on MusicBrainz…** fills the whole review at once, for an
 album whose videos are named by number rather than by track. It goes by the
-album's name as the review has it and by how many of its tracks can be had,
-and offers the releases the open music database has for them, the likeliest
-six. Pick one, and each track of the list that the release holds takes the
+album's name as the review has it, by whom **Album artist** says it is
+by, and by how many of its tracks can be had, and offers the releases the
+open music database has for them, the likeliest six. The artist matters
+where the review names one: 2,872 releases are called *Mirror Mirror*, and
+only by Hakos Baelz's name among them are hers the ones offered; where
+nothing by that artist is found, the name alone is asked, as a soundtrack's
+artist is not who uploaded its videos. Where the release is still not among
+them, the box under the button takes the address of its page on MusicBrainz,
+or the release's id, and **Use it** fills the review from that release; the
+address of a release group's page has its editions offered to choose from.
+Pick a release, and each track of the list that the release holds takes the
 release's title, artists and place on the release, while the album, its
 artist, the year and the genre become the release's, and the tracks are no
 longer numbered in order. A video's title names its track — a list's titles
@@ -359,7 +373,9 @@ their fields here too, and **Look up on MusicBrainz** offers the recordings
 MusicBrainz holds for the title and the artist; the one picked fills the tags
 from itself and its album, cover included, as
 [in the app](#adding-a-download). A playlist's review has **Look up the album
-on MusicBrainz** too, which fills the list's tracks from the release picked. On any link to a YouTube video or playlist,
+on MusicBrainz** too, which fills the list's tracks from the release picked.
+The popup goes by the album's name alone; naming a release by its artist or
+by the link to its page is in the app. On any link to a YouTube video or playlist,
 a SoundCloud track or a set, the context menu has "Download audio with Ritsu":
 a track is sent as it is, and a playlist or set is read and sent as its
 tracks under the list's name, with the tags a review would suggest.
@@ -469,8 +485,10 @@ cargo run -p ritsu-core --example cli -- engine-setup    # fetch yt-dlp and ffmp
 cargo run -p ritsu-core --example cli -- probe <url>     # what yt-dlp reports about a link
 cargo run -p ritsu-core --example cli -- find-original <title>   # whom YouTube says a song was originally by
 cargo run -p ritsu-core --example cli -- lookup <title> [--artist <name>] [--duration <sec>]   # what MusicBrainz holds for a track, the best matches first
-cargo run -p ritsu-core --example cli -- lookup-album <title> [--count <n>]   # the releases MusicBrainz holds for an album, the likeliest first; given a count, nearest to it first
-cargo run -p ritsu-core --example cli -- lookup-release <release id> <release group id>        # an album's artists, genres and cover
+cargo run -p ritsu-core --example cli -- lookup-album <title> [--artist <name>] [--count <n>]   # the releases MusicBrainz holds for an album, the likeliest first; asked by the artist too where one is named; given a count, nearest to it first
+cargo run -p ritsu-core --example cli -- lookup-release <release id> [<release group id>]        # an album's artists, genres and cover; a release named alone is asked for its group
+cargo run -p ritsu-core --example cli -- lookup-release-tracks <release id> [<release group id>]   # a release's tracks, and what the album says of itself
+cargo run -p ritsu-core --example cli -- lookup-release-group <release group id>   # every edition MusicBrainz holds of a release group, the likeliest first
 node scripts/nmh-smoke.mjs                               # pretend to be the browser, against the running app
 ```
 

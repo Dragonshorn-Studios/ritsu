@@ -22,6 +22,7 @@ import {
   ReOrderDotsVertical20Regular,
 } from '@fluentui/react-icons';
 import {
+  appliedFromRelease,
   ARTISTS_HINT,
   batchFor,
   countOf,
@@ -399,6 +400,12 @@ function VideoForm({
     setAlbumCover(albumCoverOf(details));
   };
 
+  /** A track was chosen from a release's track list: the track is filled from it and the release, which brings its cover. */
+  const takeFromRelease = (release: AlbumRelease, index: number) => {
+    setMeta((current) => appliedFromRelease(current ?? meta, release, index));
+    setAlbumCover(albumCoverOf(release));
+  };
+
   return (
     <DialogBody>
       <DialogTitle>Download MP3</DialogTitle>
@@ -476,11 +483,12 @@ function VideoForm({
             </Button>
           </div>
         )}
-        {/* What MusicBrainz holds for the track; a match fills the tags below from itself. */}
+        {/* What MusicBrainz holds for the track; a match fills the tags below from itself, as does a track picked from its release. */}
         <LookupFields
           track={meta}
           durationSec={video.durationSec}
           onMatch={takeMatch}
+          onReleaseTrack={takeFromRelease}
           disabled={held}
         />
         <TrackForm value={meta} onChange={setMeta} disabled={held} />
@@ -664,6 +672,7 @@ export function PlaylistReview({
         {/* What MusicBrainz holds for the album; the release chosen fills the list from its tracks. */}
         <AlbumLookup
           album={batch.album}
+          artist={batch.albumArtist}
           entries={tracks}
           placed={release?.placed ?? null}
           onAlbum={takeAlbum}

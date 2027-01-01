@@ -72,10 +72,12 @@ export const api = {
   /** What the album of a match says about itself: its artists, its genres and its cover. */
   lookupRelease: (releaseId: string, releaseGroupId?: string) =>
     invoke<ReleaseDetails>('lookup_release', { releaseId, releaseGroupId }),
-  /** The releases MusicBrainz holds that may be the album a list of so many tracks is, the likeliest first. */
-  lookupAlbum: (title: string, trackCount: number) =>
-    invoke<AlbumMatch[]>('lookup_album', { title, trackCount }),
-  /** A release's tracks, and what the album says about itself. */
+  /** The releases MusicBrainz holds that may be the album a list of so many tracks is, the likeliest first. Where the album's artist is named, they are asked for by it too. */
+  lookupAlbum: (title: string, trackCount: number, artist?: string) =>
+    invoke<AlbumMatch[]>('lookup_album', { title, trackCount, artist }),
+  /** Every edition MusicBrainz holds of one release group, the likeliest first. */
+  lookupReleaseGroup: (releaseGroupId: string) => invoke<AlbumMatch[]>('lookup_release_group', { releaseGroupId }),
+  /** A release's tracks, and what the album says about itself. A release named without its group is asked for it. */
   lookupAlbumRelease: (releaseId: string, releaseGroupId?: string) =>
     invoke<AlbumRelease>('lookup_album_release', { releaseId, releaseGroupId }),
   enqueue: (items: EnqueueItem[]) => invoke<Job[]>('enqueue', { items }),

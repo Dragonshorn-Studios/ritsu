@@ -194,6 +194,18 @@ describe('the add dialog', () => {
     expect(pressable(openedWith(album))['Look up the album on MusicBrainz…']).toBe(true);
   });
 
+  it('offers the way to a release the search does not find: by its link in the video form once asked for, and always under the album lookup', () => {
+    const form = openedWith(video);
+    expect(pressable(form)['Pick from a release…']).toBe(true);
+    // The link is asked for once the way to it is chosen, and not before.
+    expect(form).not.toContain('Or paste the release');
+    // Under the album lookup, where a name many albums share is not found by its words alone.
+    const review = openedWith(album);
+    expect(review).toContain('Or paste the release');
+    expect(pressable(review)['Use it']).toBe(false);
+    expect(review).not.toContain('Pick from a release');
+  });
+
   it('offers no album lookup until the list names an album', () => {
     // A playlist that is no album starts without one; typed, it can be looked up.
     expect(pressable(openedWith(playlist))['Look up the album on MusicBrainz…']).toBe(false);
@@ -271,6 +283,7 @@ describe('the add dialog', () => {
     expect(pressable(waiting)).toEqual({
       'Download the whole set…': false,
       'Look up on MusicBrainz…': false,
+      'Pick from a release…': false,
       'Find…': false,
       Cancel: true,
       Download: false,
@@ -283,6 +296,7 @@ describe('the add dialog', () => {
     expect(pressable(idle)).toEqual({
       'Download the whole set…': true,
       'Look up on MusicBrainz…': true,
+      'Pick from a release…': true,
       'Find…': false,
       Cancel: true,
       Download: true,
@@ -383,6 +397,7 @@ describe('the add dialog', () => {
       renderToStaticMarkup(
         createElement(AlbumLookup, {
           album: 'Whenever You Need Somebody',
+          artist: '',
           entries,
           placed: { on: entries.filter((entry) => entry.matched).length, of: entries.length },
           onAlbum: () => ({ on: 1, of: entries.length }),
@@ -395,10 +410,12 @@ describe('the add dialog', () => {
     const partial = renderLookup([matched, unmatched], true, false);
     expect(partial).toContain('1 of 2 tracks is filled from the release; the other will not be downloaded.');
     expect(partial).toContain('Skip the 1 track not matched by MusicBrainz');
-    expect(heldInputs(partial)).toEqual([false]);
+    // The album's own box, and under the button the way to a release the search does not find.
+    expect(partial).toContain('Or paste the release');
+    expect(heldInputs(partial)).toEqual([false, false]);
 
     const busy = renderLookup([matched, unmatched], true, true);
-    expect(heldInputs(busy)).toEqual([true]);
+    expect(heldInputs(busy)).toEqual([true, true]);
 
     const allMatched = renderLookup([matched], true, false);
     expect(allMatched).toContain('Its one track is filled from the release.');

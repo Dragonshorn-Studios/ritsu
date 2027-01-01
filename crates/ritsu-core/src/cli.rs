@@ -22,7 +22,7 @@ use crate::paths::AppPaths;
 use crate::util::validate_http_url;
 use crate::ytdlp::CancelToken;
 
-const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | find-original <title> | lookup <title> [--artist <name>] [--duration <sec>] | lookup-album <title> [--count <n>] | lookup-release <release id> <release group id> | download <url> --library <folder>>";
+const USAGE: &str = "usage: ritsu --cli <engine-setup | engine-status | probe <url> | find-original <title> | lookup <title> [--artist <name>] [--duration <sec>] | lookup-album <title> [--artist <name>] [--count <n>] | lookup-release <release id> [<release group id>] | lookup-release-tracks <release id> [<release group id>] | lookup-release-group <release group id> | download <url> --library <folder>>";
 
 /// Runs a command and returns a process exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -45,9 +45,17 @@ pub fn run(args: &[String]) -> i32 {
             Some(title) => lookup_album(title, &args[2..]),
             None => Err(Error::invalid_request(USAGE)),
         },
-        Some("lookup-release") => match (args.get(1), args.get(2)) {
-            (Some(release), Some(group)) => lookup_release(release, group),
-            _ => Err(Error::invalid_request(USAGE)),
+        Some("lookup-release") => match args.get(1) {
+            Some(release) => lookup_release(release, args.get(2).map(String::as_str)),
+            None => Err(Error::invalid_request(USAGE)),
+        },
+        Some("lookup-release-group") => match args.get(1) {
+            Some(group) => lookup_release_group(group),
+            None => Err(Error::invalid_request(USAGE)),
+        },
+        Some("lookup-release-tracks") => match args.get(1) {
+            Some(release) => lookup_release_tracks(release, args.get(2).map(String::as_str)),
+            None => Err(Error::invalid_request(USAGE)),
         },
         Some("download") => match args.get(1) {
             Some(url) => download(url, &args[2..]),
@@ -142,13 +150,15 @@ fn lookup(title: &str, rest: &[String]) -> Result<String> {
 
 /// The releases MusicBrainz holds that may be the album a list of so many
 /// tracks is, the likeliest first. Without `--count`, how many tracks a
-/// release has is no mark for or against it.
+/// release has is no mark for or against it. With `--artist`, the album is
+/// asked for by whom it is by first.
 fn lookup_album(title: &str, rest: &[String]) -> Result<String> {
-    let count = match rest
-        .iter()
-        .position(|arg| arg == "--count")
-        .and_then(|at| rest.get(at + 1))
-    {
+    let option = |name: &str| {
+        rest.iter()
+            .position(|arg| arg == name)
+            .and_then(|at| rest.get(at + 1))
+    };
+    let count = match option("--count") {
         Some(count) => Some(
             count
                 .trim()
@@ -157,15 +167,46 @@ fn lookup_album(title: &str, rest: &[String]) -> Result<String> {
         ),
         None => None,
     };
-    let found = musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.albums(title, count)?;
+    let artist = option("--artist").cloned();
+    let found = musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.albums(
+        title,
+        count,
+        artist.as_deref(),
+    )?;
     Ok(serde_json::to_string_pretty(&found)?)
 }
 
+/// Every edition MusicBrainz holds of one release group, the likeliest first.
+fn lookup_release_group(release_group_id: &str) -> Result<String> {
+    let found =
+        musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.release_group(release_group_id)?;
+    Ok(serde_json::to_string_pretty(&found)?)
+}
+
+/// A release's tracks, and what the album says about itself, without the
+/// cover itself. A release group is named where it is known; named alone,
+/// the release is asked for it.
+fn lookup_release_tracks(release_id: &str, group_id: Option<&str>) -> Result<String> {
+    let release =
+        musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.album(release_id, group_id)?;
+    Ok(serde_json::to_string_pretty(&json!({
+        "title": release.title,
+        "year": release.year,
+        "tracks": release.tracks,
+        "albumArtists": release.details.album_artists,
+        "genres": release.details.genres,
+        "coverBytes": release.details.cover.as_deref().map(|cover| cover.len() * 3 / 4),
+        "coverUrl": release.details.cover_url,
+    }))?)
+}
+
 /// What the album of a match says about itself. The cover itself is not
-/// printed, only how large it is and where the whole one is.
-fn lookup_release(release_id: &str, group_id: &str) -> Result<String> {
+/// printed, only how large it is and where the whole one is. A release group
+/// is named where it is known: without one, the album's artists and genres
+/// are not asked for.
+fn lookup_release(release_id: &str, group_id: Option<&str>) -> Result<String> {
     let details =
-        musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.release(release_id, Some(group_id))?;
+        musicbrainz::Lookup::new(env!("CARGO_PKG_VERSION"))?.release(release_id, group_id)?;
     Ok(serde_json::to_string_pretty(&json!({
         "albumArtists": details.album_artists,
         "genres": details.genres,

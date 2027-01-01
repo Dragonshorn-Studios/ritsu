@@ -102,15 +102,29 @@ pub async fn lookup_release(
 }
 
 /// The releases MusicBrainz holds that may be the album a list of so many
-/// tracks is, the likeliest first.
+/// tracks is, the likeliest first. Where the album's artist is named, it is
+/// asked for with the title first.
 #[tauri::command]
 pub async fn lookup_album(
     title: String,
     track_count: usize,
+    artist: Option<String>,
     service: Core<'_>,
 ) -> Result<Vec<AlbumMatch>> {
     blocking(service.inner(), move |service| {
-        service.lookup_album(&title, track_count)
+        service.lookup_album(&title, track_count, artist.as_deref())
+    })
+    .await
+}
+
+/// Every edition MusicBrainz holds of one release group, the likeliest first.
+#[tauri::command]
+pub async fn lookup_release_group(
+    release_group_id: String,
+    service: Core<'_>,
+) -> Result<Vec<AlbumMatch>> {
+    blocking(service.inner(), move |service| {
+        service.lookup_release_group(&release_group_id)
     })
     .await
 }
