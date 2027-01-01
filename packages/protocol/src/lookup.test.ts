@@ -232,6 +232,15 @@ describe('what a form waits for', () => {
     expect(lookupReducer({ ...grouped, matches: [match], release }, { type: 'dismissed' })).toEqual(UNASKED);
   });
 
+  it('dismisses every list, and waits for nothing more', () => {
+    // A release given by hand is being asked for: dismissing the editions ends the wait for it.
+    const asking = lookupReducer({ ...UNASKED, editions: [album] }, { type: 'linkAsked' });
+    expect(lookupReducer(asking, { type: 'dismissed' })).toEqual(UNASKED);
+    // The same of a search asked over a list.
+    expect(lookupReducer({ ...UNASKED, matches: [match], looking: true }, { type: 'dismissed' })).toEqual(UNASKED);
+    expect(lookupReducer({ ...UNASKED, release, opening: true }, { type: 'dismissed' })).toEqual(UNASKED);
+  });
+
   it('forgets the matches when they are dismissed, and nothing else', () => {
     const chose = lookupReducer(
       { ...UNASKED, matches: [match] },

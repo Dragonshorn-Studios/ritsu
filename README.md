@@ -486,9 +486,9 @@ cargo run -p ritsu-core --example cli -- probe <url>     # what yt-dlp reports a
 cargo run -p ritsu-core --example cli -- find-original <title>   # whom YouTube says a song was originally by
 cargo run -p ritsu-core --example cli -- lookup <title> [--artist <name>] [--duration <sec>]   # what MusicBrainz holds for a track, the best matches first
 cargo run -p ritsu-core --example cli -- lookup-album <title> [--artist <name>] [--count <n>]   # the releases MusicBrainz holds for an album, the likeliest first; asked by the artist too where one is named; given a count, nearest to it first
-cargo run -p ritsu-core --example cli -- lookup-release <release id> [<release group id>]        # an album's artists, genres and cover; a release named alone is asked for its group
-cargo run -p ritsu-core --example cli -- lookup-release-tracks <release id> [<release group id>]   # a release's tracks, and what the album says of itself
-cargo run -p ritsu-core --example cli -- lookup-release-group <release group id>   # every edition MusicBrainz holds of a release group, the likeliest first
+cargo run -p ritsu-core --example cli -- lookup-release <release id> [<release group id>]        # an album's artists, genres and cover; named without its group, it says neither artists nor genres
+cargo run -p ritsu-core --example cli -- lookup-release-tracks <release id> [<release group id>]   # a release's tracks, and what the album says of itself; a release named alone is asked for its group
+cargo run -p ritsu-core --example cli -- lookup-release-group <release group id>   # the editions MusicBrainz holds of a release group, the likeliest first, each listed once
 node scripts/nmh-smoke.mjs                               # pretend to be the browser, against the running app
 ```
 

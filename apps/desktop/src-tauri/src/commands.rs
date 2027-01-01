@@ -117,7 +117,8 @@ pub async fn lookup_album(
     .await
 }
 
-/// Every edition MusicBrainz holds of one release group, the likeliest first.
+/// The editions MusicBrainz holds of one release group, the likeliest
+/// first, none cut for number.
 #[tauri::command]
 pub async fn lookup_release_group(
     release_group_id: String,

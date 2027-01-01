@@ -604,8 +604,8 @@ impl Service {
         )
     }
 
-    /// Every edition MusicBrainz holds of one release group, the likeliest
-    /// first.
+    /// The editions MusicBrainz holds of one release group, the likeliest
+    /// first, none cut for number.
     pub fn lookup_release_group(&self, release_group_id: &str) -> Result<Vec<AlbumMatch>> {
         Lookup::new(&self.version.lock().expect("lock"))?.release_group(release_group_id)
     }

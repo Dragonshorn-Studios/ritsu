@@ -67,6 +67,8 @@ const useStyles = makeStyles({
     maxWidth: '100%',
   },
   failure: { color: tokens.colorStatusDangerForeground1 },
+  // The releases listed, which can be many when a group was named: the list scrolls, the way out under it stays.
+  scroll: { maxHeight: '260px', overflowY: 'auto' },
   // The way to a release the search does not find, under the button.
   link: { alignSelf: 'stretch' },
   hint: { color: 'var(--text-secondary)' },
@@ -199,7 +201,8 @@ export function AlbumLookup({
         <MusicBrainzLink asking={looking} disabled={disabled || choosing !== null} onUse={(text) => void useLink(text)} />
       </div>
       {matches && matches.length > 0 && (
-        <div className={styles.candidates} role="list" aria-label="Releases on MusicBrainz">
+        <div className={styles.candidates}>
+          <div className={styles.scroll} role="list" aria-label="Releases on MusicBrainz">
           {matches.map((match) => {
             const line = describeRelease(match);
             return (
@@ -223,6 +226,7 @@ export function AlbumLookup({
               </div>
             );
           })}
+          </div>
           <Button appearance="subtle" size="small" icon={<Dismiss20Regular />} onClick={dismiss}>
             Dismiss
           </Button>

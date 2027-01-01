@@ -419,7 +419,7 @@ export type AlbumLookupAction =
   | { type: 'chose'; releaseId: string }
   /** Its tracks have placed; the form takes them while the ask is current. */
   | { type: 'placed'; current: boolean; on: number; of: number }
-  /** The releases are dismissed; the form goes on without them, and a release whose tracks were asked for is waited for no longer. */
+  /** The releases are dismissed; the form goes on without them, and neither a release whose tracks were asked for nor a lookup asked for again is waited for. */
   | { type: 'dismissed' };
 
 /**
@@ -473,6 +473,7 @@ export function albumLookupReducer(state: AlbumLookupState, action: AlbumLookupA
       }
       return { ...state, looking: false, choosing: null, matches: null, failure: null, placed: { on: action.on, of: action.of } };
     case 'dismissed':
-      return { ...state, matches: null, choosing: null, failure: null };
+      // Nothing is waited for once the list is gone, a lookup asked for again included.
+      return { ...state, looking: false, matches: null, choosing: null, failure: null };
   }
 }

@@ -574,6 +574,14 @@ describe('albumLookupReducer', () => {
     expect(albumLookupReducer(asking, { type: 'failed', current: false, of: 'link', failure: 'not a link' })).toBe(asking);
   });
 
+  it('waits for nothing more once the releases are dismissed, while a lookup or a release given by hand is asked for', () => {
+    // Dismissing the list ends the wait for an answer that would have replaced it.
+    const asked = albumLookupReducer({ ...ALBUM_UNASKED, matches: [one] }, { type: 'asked' });
+    expect(albumLookupReducer(asked, { type: 'dismissed' })).toEqual(ALBUM_UNASKED);
+    const byLink = albumLookupReducer({ ...ALBUM_UNASKED, matches: [one] }, { type: 'linkAsked' });
+    expect(albumLookupReducer(byLink, { type: 'dismissed' })).toEqual(ALBUM_UNASKED);
+  });
+
   it('waits for no release once the releases are asked for again or dismissed', () => {
     const choosing = albumLookupReducer({ ...ALBUM_UNASKED, matches: [one] }, { type: 'chose', releaseId: one.releaseId });
     expect(albumLookupReducer(choosing, { type: 'asked' })).toEqual({ ...ALBUM_UNASKED, matches: [one], looking: true });
