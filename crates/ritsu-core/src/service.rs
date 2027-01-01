@@ -589,9 +589,25 @@ impl Service {
     }
 
     /// The releases MusicBrainz holds that may be the album a list of so many
-    /// tracks is, the likeliest first.
-    pub fn lookup_album(&self, title: &str, track_count: usize) -> Result<Vec<AlbumMatch>> {
-        Lookup::new(&self.version.lock().expect("lock"))?.albums(title, list_count(track_count))
+    /// tracks is, the likeliest first. Where the album's artist is named, it
+    /// is asked for with the title first.
+    pub fn lookup_album(
+        &self,
+        title: &str,
+        track_count: usize,
+        artist: Option<&str>,
+    ) -> Result<Vec<AlbumMatch>> {
+        Lookup::new(&self.version.lock().expect("lock"))?.albums(
+            title,
+            list_count(track_count),
+            artist,
+        )
+    }
+
+    /// Every edition MusicBrainz holds of one release group, the likeliest
+    /// first.
+    pub fn lookup_release_group(&self, release_group_id: &str) -> Result<Vec<AlbumMatch>> {
+        Lookup::new(&self.version.lock().expect("lock"))?.release_group(release_group_id)
     }
 
     /// A release's tracks, and what the album says about itself.
@@ -2212,7 +2228,8 @@ impl Service {
             NativeRequest::LookupAlbum {
                 title, track_count, ..
             } => Ok(serde_json::to_value(
-                self.lookup_album(&title, track_count)?,
+                // No artist is named over native messaging: the title alone, as before.
+                self.lookup_album(&title, track_count, None)?,
             )?),
             NativeRequest::LookupAlbumRelease {
                 release_id,

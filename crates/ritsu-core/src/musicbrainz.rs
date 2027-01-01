@@ -35,6 +35,8 @@ const SEARCH_LIMIT: u8 = 40;
 const WIDE_LIMIT: u8 = 100;
 /// How many releases a search for an album is asked for at most.
 const ALBUM_LIMIT: u8 = 25;
+/// How many editions of one release group one ask is answered with.
+const GROUP_LIMIT: u8 = 100;
 /// How many releases a form lists as the album a list may be.
 pub const TOP_ALBUMS: usize = 6;
 /// The most tracks a release is read as holding, as the protocol says of one.
@@ -741,76 +743,84 @@ struct AlbumRank {
     id: String,
 }
 
-/// The releases in a search's answer that may be the album a list of
-/// `track_count` tracks is, the likeliest first: one titled as the list is,
-/// however that is written; an official one; an album, then an EP, then a
-/// single; the one with nearest to the list's own number of tracks, where the
-/// list says one; and the earliest of those. MusicBrainz holds the same album
-/// again for each format, country and year it came out in, so a release is
-/// listed once for each title, credit and number of tracks. One with no
-/// release group is passed over, as nothing more can be asked about it; so is
-/// every one but the official where there are any.
-pub fn album_matches(search: &Value, title: &str, track_count: Option<u32>) -> Vec<AlbumMatch> {
-    let wanted = loose(title);
-    let mut found: Vec<(AlbumRank, AlbumMatch)> = Vec::new();
-    for release in search
-        .get("releases")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let group = release.get("release-group").unwrap_or(&Value::Null);
-        let (id, group_id) = (text(release, "id"), text(group, "id"));
-        if id.is_empty() || group_id.is_empty() {
-            continue;
-        }
-        let release_title = plain(text(release, "title"));
-        let credited = credited(release.get("artist-credit").unwrap_or(&Value::Null));
-        let artists = join_values(&credited);
-        // No form holds what this release says, so none is offered it.
-        if !(held(&release_title) && held(&artists)) {
-            continue;
-        }
-        let release_type = release_type_of(group);
-        let date = text(release, "date");
-        let count = track_count_of(release);
-        let key = AlbumRank {
-            titled_otherwise: u8::from(loose(&release_title) != wanted),
-            standing: match text(release, "status") {
-                "Official" => 0,
-                "Promotion" => 1,
-                _ => 2,
-            },
-            kind: kind_of(release_type),
-            from_list_count: match (count, track_count) {
-                (Some(count), Some(list_count)) => count.abs_diff(list_count),
-                (Some(_), None) => 0,
-                (None, _) => u32::MAX,
-            },
-            undated: u8::from(date.is_empty()),
-            date: date.to_string(),
-            id: id.to_string(),
-        };
-        found.push((
-            key,
-            AlbumMatch {
-                release_id: id.to_string(),
-                release_group_id: group_id.to_string(),
-                title: release_title,
-                artists,
-                year: year_of(date),
-                release_type,
-                track_count: count,
-            },
-        ));
+/// The release group a release's own answer says it is an edition of, where
+/// it says one.
+fn group_of(release: &Value) -> Option<String> {
+    let id = text(release.get("release-group").unwrap_or(&Value::Null), "id");
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// One release of a search's answer that a form could be offered, with what
+/// puts it before another: `None` for one no form could hold, or that says
+/// no release group, as nothing more could be asked about it. `title`, where
+/// one is named, is what the list calls the album, and `track_count` how many
+/// tracks the list has.
+fn release_in(
+    release: &Value,
+    title: Option<&str>,
+    track_count: Option<u32>,
+) -> Option<(AlbumRank, AlbumMatch)> {
+    let group = release.get("release-group").unwrap_or(&Value::Null);
+    let (id, group_id) = (text(release, "id"), text(group, "id"));
+    if id.is_empty() || group_id.is_empty() {
+        return None;
     }
+    let release_title = plain(text(release, "title"));
+    let credited = credited(release.get("artist-credit").unwrap_or(&Value::Null));
+    let artists = join_values(&credited);
+    // No form holds what this release says, so none is offered it.
+    if !(held(&release_title) && held(&artists)) {
+        return None;
+    }
+    let release_type = release_type_of(group);
+    let date = text(release, "date");
+    let count = track_count_of(release);
+    let key = AlbumRank {
+        titled_otherwise: u8::from(
+            title.is_some_and(|title| loose(&release_title) != loose(title)),
+        ),
+        standing: match text(release, "status") {
+            "Official" => 0,
+            "Promotion" => 1,
+            _ => 2,
+        },
+        kind: kind_of(release_type),
+        from_list_count: match (count, track_count) {
+            (Some(count), Some(list_count)) => count.abs_diff(list_count),
+            (Some(_), None) => 0,
+            (None, _) => u32::MAX,
+        },
+        undated: u8::from(date.is_empty()),
+        date: date.to_string(),
+        id: id.to_string(),
+    };
+    Some((
+        key,
+        AlbumMatch {
+            release_id: id.to_string(),
+            release_group_id: group_id.to_string(),
+            title: release_title,
+            artists,
+            year: year_of(date),
+            release_type,
+            track_count: count,
+        },
+    ))
+}
+
+/// The releases a search's answer holds that a form could be offered, in the
+/// order their rank puts them: none but the official where there are any, each
+/// title, credit and number of tracks once, and no more than `most`. The same
+/// album is held again for each format, country and year it came out in.
+fn offered(found: Vec<(AlbumRank, AlbumMatch)>, most: usize) -> Vec<AlbumMatch> {
+    let mut found = found;
     found.sort_by(|a, b| a.0.cmp(&b.0));
     if found.iter().any(|(key, _)| key.standing == 0) {
         found.retain(|(key, _)| key.standing == 0);
     }
     let mut kept: Vec<AlbumMatch> = Vec::new();
     for (_, r#match) in found {
-        if kept.len() == TOP_ALBUMS {
+        if kept.len() == most {
             break;
         }
         let known = kept.iter().any(|other| {
@@ -823,6 +833,42 @@ pub fn album_matches(search: &Value, title: &str, track_count: Option<u32>) -> V
         }
     }
     kept
+}
+
+fn read_releases(
+    search: &Value,
+    title: Option<&str>,
+    track_count: Option<u32>,
+) -> Vec<(AlbumRank, AlbumMatch)> {
+    search
+        .get("releases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|release| release_in(release, title, track_count))
+        .collect()
+}
+
+/// Every edition MusicBrainz holds of one release group, as a search by the
+/// group's id answers it: the official ones where there are any, an album
+/// before an EP before a single, the dated before the undated and the earliest
+/// of those first, each title, credit and number of tracks once. All of them
+/// are listed, as the group was named: each edition is one the user may mean.
+pub fn group_releases(search: &Value) -> Vec<AlbumMatch> {
+    offered(read_releases(search, None, None), usize::MAX)
+}
+
+/// The releases in a search's answer that may be the album a list of
+/// `track_count` tracks is, the likeliest first: one titled as the list is,
+/// however that is written; an official one; an album, then an EP, then a
+/// single; the one with nearest to the list's own number of tracks, where the
+/// list says one; and the earliest of those. MusicBrainz holds the same album
+/// again for each format, country and year it came out in, so a release is
+/// listed once for each title, credit and number of tracks. One with no
+/// release group is passed over, as nothing more can be asked about it; so is
+/// every one but the official where there are any.
+pub fn album_matches(search: &Value, title: &str, track_count: Option<u32>) -> Vec<AlbumMatch> {
+    offered(read_releases(search, Some(title), track_count), TOP_ALBUMS)
 }
 
 /// The tracks of a release as its own answer lists them: those on the discs
@@ -967,11 +1013,21 @@ pub fn search_query(title: &str, artist: Option<&str>) -> Option<String> {
         return None;
     }
     let mut query = format!("recording:({})", words.join(" OR "));
-    if let Some(name) = artist.map(first_value).filter(|name| !name.is_empty()) {
-        let name = name.replace('\\', "\\\\").replace('"', "\\\"");
-        query.push_str(&format!(" AND artistname:\"{name}\""));
-    }
+    query.push_str(&artist_clause(artist));
     Some(query)
+}
+
+/// ` AND artistname:"..."`: the first of the artists named, so that a
+/// collaboration is found by whichever of its names comes first. Nothing
+/// when none is named.
+fn artist_clause(artist: Option<&str>) -> String {
+    match artist.map(first_value).filter(|name| !name.is_empty()) {
+        Some(name) => format!(
+            " AND artistname:\"{}\"",
+            name.replace('\\', "\\\\").replace('"', "\\\"")
+        ),
+        None => String::new(),
+    }
 }
 
 /// What the search server is asked for a track on its own, once nothing by
@@ -991,11 +1047,21 @@ fn title_query(title: &str, duration_sec: Option<u64>) -> Option<String> {
 
 /// What the search server is asked for an album: the words of its title, each
 /// of them, since the same album is titled with and without the colon and
-/// the brackets. Only the title is named: the list's artist is not, as a
-/// soundtrack's is not who the list's videos are uploaded under.
-pub fn album_query(title: &str) -> Option<String> {
+/// the brackets; and, where the album's artist is named, the artist too, as
+/// a title many albums share is told apart by whom it is by.
+pub fn album_query(title: &str, artist: Option<&str>) -> Option<String> {
     let words = words(title);
-    (!words.is_empty()).then(|| format!("release:({})", words.join(" AND ")))
+    if words.is_empty() {
+        return None;
+    }
+    let mut query = format!("release:({})", words.join(" AND "));
+    query.push_str(&artist_clause(artist));
+    Some(query)
+}
+
+/// What the search server is asked for every edition of one release group.
+fn group_query(release_group_id: &str) -> String {
+    format!("rgid:{release_group_id}")
 }
 
 /// Keeps to one request a second, whichever threads ask.
@@ -1151,15 +1217,34 @@ impl Lookup {
     /// The releases MusicBrainz holds that may be the album a list of
     /// `track_count` tracks is, the likeliest first. The title is asked for
     /// as a form holds it; where the list says no number, the releases are
-    /// not ranked by theirs.
-    pub fn albums(&self, title: &str, track_count: Option<u32>) -> Result<Vec<AlbumMatch>> {
+    /// not ranked by theirs. Where `artist` is named it is asked for with the
+    /// title first, as a title many albums share is told apart by whom it is
+    /// by; the title alone is asked for only when nothing by that artist was
+    /// found, as a soundtrack's artist is not who uploaded its videos.
+    pub fn albums(
+        &self,
+        title: &str,
+        track_count: Option<u32>,
+        artist: Option<&str>,
+    ) -> Result<Vec<AlbumMatch>> {
         let title = cut(title.trim(), FIELD_CHARS);
-        let query = album_query(&title)
+        let alone = album_query(&title, None)
             .ok_or_else(|| Error::invalid_request("Name the album to look up."))?;
-        let url = self.search_url("release", &query, ALBUM_LIMIT);
-        let found = album_matches(&self.get(&url)?, &title, track_count);
+        let artist = artist.map(collapse_ws);
+        let named = artist.as_deref().filter(|name| !name.is_empty());
+        let mut found = Vec::new();
+        if let Some(artist) = named {
+            let query = album_query(&title, Some(artist)).expect("a title with words has a query");
+            let url = self.search_url("release", &query, ALBUM_LIMIT);
+            found = album_matches(&self.get(&url)?, &title, track_count);
+        }
+        if found.is_empty() {
+            let url = self.search_url("release", &alone, ALBUM_LIMIT);
+            found = album_matches(&self.get(&url)?, &title, track_count);
+        }
         log::info!(
-            "MusicBrainz was asked for the album \"{title}\", a list of {} tracks: {} release{} offered",
+            "MusicBrainz was asked for the album \"{title}\" by {}, a list of {} tracks: {} release{} offered",
+            named.unwrap_or("no one named"),
             track_count.map_or(String::from("no number of"), |count| count.to_string()),
             found.len(),
             if found.len() == 1 { "" } else { "s" }
@@ -1167,13 +1252,45 @@ impl Lookup {
         Ok(found)
     }
 
+    /// Every edition MusicBrainz holds of the release group `release_group_id`
+    /// names, listed as [`Lookup::albums`] lists releases, all of them.
+    pub fn release_group(&self, release_group_id: &str) -> Result<Vec<AlbumMatch>> {
+        if !is_id(release_group_id) {
+            return Err(Error::invalid_request(
+                "That is not a release group MusicBrainz knows.",
+            ));
+        }
+        let url = self.search_url("release", &group_query(release_group_id), GROUP_LIMIT);
+        let found = group_releases(&self.get(&url)?);
+        log::info!(
+            "MusicBrainz was asked for the editions of release group {release_group_id}: {} found",
+            found.len()
+        );
+        Ok(found)
+    }
+
     /// A release with its tracks, and what the album says about itself: its
-    /// artists, its genres and its cover.
+    /// artists, its genres and its cover. A release named without its group,
+    /// as the link to its page names it, is asked for the group too: what
+    /// the album says of itself is known by the group.
     pub fn album(&self, release_id: &str, release_group_id: Option<&str>) -> Result<AlbumRelease> {
-        let details = self.release(release_id, release_group_id)?;
+        if !is_id(release_id) || release_group_id.is_some_and(|id| !is_id(id)) {
+            return Err(Error::invalid_request(
+                "That is not a release MusicBrainz knows.",
+            ));
+        }
+        // What the album says of itself by the group as it was named.
+        let named = release_group_id
+            .map(|group| self.release(release_id, Some(group)))
+            .transpose()?;
         let url = format!(
-            "{}/release/{release_id}?inc=recordings+artist-credits&fmt=json",
-            self.api
+            "{}/release/{release_id}?inc=recordings+artist-credits{}&fmt=json",
+            self.api,
+            if named.is_some() {
+                ""
+            } else {
+                "+release-groups"
+            }
         );
         let answer = self.get(&Url::parse(&url).expect("an address of MusicBrainz's own"))?;
         let date = text(&answer, "date");
@@ -1185,6 +1302,10 @@ impl Lookup {
                 "MusicBrainz says nothing of that release's tracks.",
             ));
         }
+        let details = match named {
+            Some(details) => details,
+            None => self.release(release_id, group_of(&answer).as_deref())?,
+        };
         Ok(AlbumRelease {
             // No form holds a longer title; the list keeps the album as it was named.
             title: if held(&title) { title } else { String::new() },
@@ -1291,12 +1412,13 @@ fn answer_to(sent: reqwest::Result<reqwest::blocking::Response>, path: &str) -> 
                 "MusicBrainz answered {status} to the request for {path}: {}",
                 excerpt(&explained)
             );
-            let message = if status == reqwest::StatusCode::NOT_FOUND {
-                "MusicBrainz no longer knows that release.".to_string()
+            // An id MusicBrainz knows by nothing is a failure of its own, as
+            // the window goes on from it to ask for something else by that id.
+            Answer::Failed(if status == reqwest::StatusCode::NOT_FOUND {
+                Error::not_found("MusicBrainz no longer knows that release.")
             } else {
-                format!("MusicBrainz answered HTTP {}.", status.as_u16())
-            };
-            Answer::Failed(Error::unavailable(message))
+                Error::unavailable(format!("MusicBrainz answered HTTP {}.", status.as_u16()))
+            })
         }
         Err(error) => failed(
             if error.is_timeout() {
@@ -2393,6 +2515,14 @@ mod tests {
         assert_eq!(blame(), UNREACHABLE);
         assert_eq!(musicbrainz.asked().len(), 5);
 
+        // An id MusicBrainz knows by nothing is told apart from a server that
+        // failed: the window goes on from the one, and not from the other.
+        let codes = stand_in(vec![Reply::status(404), Reply::status(500)]);
+        let lookup = lookup_toward(&codes, &nowhere());
+        let code = || ask(&lookup, &codes).unwrap_err().code;
+        assert_eq!(code(), ErrorCode::NotFound);
+        assert_eq!(code(), ErrorCode::Unavailable);
+
         // One that never starts coming.
         let musicbrainz = stand_in(vec![Reply::ok("{}").held_for(Duration::from_secs(30))]);
         assert_eq!(
@@ -2559,6 +2689,7 @@ mod tests {
             .albums(
                 "Clair Obscur: Expedition 33 (Original Soundtrack)",
                 Some(174),
+                None,
             )
             .unwrap();
         // The words of the title, each of them, whatever punctuation they were written with.
@@ -2591,7 +2722,7 @@ mod tests {
             json!({ "count": 0, "releases": [] }).to_string(),
         )]);
         let found = lookup_toward(&musicbrainz, &nowhere())
-            .albums(&format!(" {} ", "x".repeat(FIELD_CHARS + 5)), Some(1))
+            .albums(&format!(" {} ", "x".repeat(FIELD_CHARS + 5)), Some(1), None)
             .unwrap();
         assert!(found.is_empty());
         let asked = musicbrainz.asked();
@@ -2602,6 +2733,173 @@ mod tests {
                 "x".repeat(FIELD_CHARS)
             )]
         );
+    }
+
+    #[test]
+    fn an_album_is_asked_for_by_its_title_and_artist_and_by_the_title_alone_when_nothing_by_that_artist_is_found(
+    ) {
+        // What MusicBrainz answered on 2027-01-01 for "Mirror Mirror" by
+        // Hakos Baelz: a title 2,872 releases share, two of them hers.
+        let digital = "b0fe63b8-32ba-444a-a6d3-e75470a0cc49";
+        let disc = "e58ae543-72e2-4a50-8cbf-6304f7d08594";
+        let by_artist = json!({ "count": 2, "releases": [
+            release_found(disc, "Mirror Mirror", "Official", "Album", "", 10, &["Hakos Baelz"]),
+            release_found(digital, "Mirror Mirror", "Official", "Album", "2026-11-02", 8, &["Hakos Baelz"]),
+        ]})
+        .to_string();
+        let musicbrainz = stand_in(vec![Reply::ok(by_artist)]);
+        let found = lookup_toward(&musicbrainz, &nowhere())
+            .albums("Mirror Mirror", Some(8), Some(" Hakos  Baelz "))
+            .unwrap();
+        // The artist is named with the title, once, and nothing else is asked for.
+        assert_eq!(
+            musicbrainz.asked(),
+            ["GET /ws/2/release?query=release%3A%28mirror+AND+mirror%29+AND+artistname%3A%22Hakos+Baelz%22&limit=25&fmt=json HTTP/1.1"]
+        );
+        // A list of 8 tracks: the digital release comes first.
+        assert_eq!(ids_of(&found), [digital, disc]);
+
+        // Nothing by that artist: the title alone is asked for, as it was before.
+        let alone = json!({ "count": 2872, "releases": [
+            release_found("tencc", "Mirror Mirror", "Official", "Album", "1995", 15, &["10cc"]),
+        ]})
+        .to_string();
+        let musicbrainz = stand_in(vec![
+            Reply::ok(json!({ "count": 0, "releases": [] }).to_string()),
+            Reply::ok(alone),
+        ]);
+        let found = lookup_toward(&musicbrainz, &nowhere())
+            .albums("Mirror Mirror", Some(15), Some("Sandfall Interactive"))
+            .unwrap();
+        assert_eq!(
+            musicbrainz.asked(),
+            [
+                "GET /ws/2/release?query=release%3A%28mirror+AND+mirror%29+AND+artistname%3A%22Sandfall+Interactive%22&limit=25&fmt=json HTTP/1.1",
+                "GET /ws/2/release?query=release%3A%28mirror+AND+mirror%29&limit=25&fmt=json HTTP/1.1",
+            ]
+        );
+        assert_eq!(ids_of(&found), ["tencc"]);
+
+        // With no artist named, the title alone, once.
+        let musicbrainz = stand_in(vec![Reply::ok(
+            json!({ "count": 0, "releases": [] }).to_string(),
+        )]);
+        let found = lookup_toward(&musicbrainz, &nowhere())
+            .albums("Mirror Mirror", Some(8), Some("  "))
+            .unwrap();
+        assert!(found.is_empty());
+        assert_eq!(
+            musicbrainz.asked(),
+            ["GET /ws/2/release?query=release%3A%28mirror+AND+mirror%29&limit=25&fmt=json HTTP/1.1"]
+        );
+
+        // Of several artists named, the first is asked for; a quote or a
+        // backslash in a name is escaped; a name that is none names no one.
+        assert_eq!(
+            album_query("Mirror Mirror", Some("Lone Alpha; kyOresu")).unwrap(),
+            "release:(mirror AND mirror) AND artistname:\"Lone Alpha\""
+        );
+        assert_eq!(
+            album_query("Mirror Mirror", Some(r#"She "sings"\"#)).unwrap(),
+            r#"release:(mirror AND mirror) AND artistname:"She \"sings\"\\""#
+        );
+        assert_eq!(
+            album_query("Mirror Mirror", Some(" ; ")).unwrap(),
+            "release:(mirror AND mirror)"
+        );
+        assert_eq!(album_query(" … ", Some("Someone")), None);
+    }
+
+    #[test]
+    fn every_edition_of_a_release_group_is_listed_as_the_album_a_list_may_be() {
+        let digital = release_found(
+            "digital",
+            "Mirror Mirror",
+            "Official",
+            "Album",
+            "2026-11-02",
+            8,
+            &["Hakos Baelz"],
+        );
+        let disc = release_found(
+            "disc",
+            "Mirror Mirror",
+            "Official",
+            "Album",
+            "",
+            10,
+            &["Hakos Baelz"],
+        );
+        let again = release_found(
+            "again",
+            "Mirror Mirror",
+            "Official",
+            "Album",
+            "2026-11-03",
+            8,
+            &["Hakos Baelz"],
+        );
+        let bootleg = release_found(
+            "bootleg",
+            "Mirror Mirror",
+            "Bootleg",
+            "Album",
+            "2026",
+            12,
+            &["Someone"],
+        );
+        let search = json!({ "count": 4, "releases": [bootleg, disc, again, digital] });
+
+        // The official ones where there are any; the dated before the undated;
+        // the same edition, by title, credit and number of tracks, once.
+        assert_eq!(ids_of(&group_releases(&search)), ["digital", "disc"]);
+
+        // All of them, where a search for an album lists six.
+        let many: Vec<Value> = (1..=8)
+            .map(|count| {
+                release_found(
+                    &format!("edition {count}"),
+                    "Mirror Mirror",
+                    "Official",
+                    "Album",
+                    "2026-11-02",
+                    count,
+                    &["Hakos Baelz"],
+                )
+            })
+            .collect();
+        assert_eq!(group_releases(&json!({ "releases": many })).len(), 8);
+        assert_eq!(
+            album_matches(&json!({ "releases": many }), "Mirror Mirror", None).len(),
+            TOP_ALBUMS
+        );
+
+        // Asked for by the group's id, and read as a search's answer is.
+        let musicbrainz = stand_in(vec![Reply::ok(search.to_string())]);
+        let found = lookup_toward(&musicbrainz, &nowhere())
+            .release_group("ade89697-f17a-4fef-a0fd-1913e21b2729")
+            .unwrap();
+        assert_eq!(
+            musicbrainz.asked(),
+            ["GET /ws/2/release?query=rgid%3Aade89697-f17a-4fef-a0fd-1913e21b2729&limit=100&fmt=json HTTP/1.1"]
+        );
+        assert_eq!(ids_of(&found), ["digital", "disc"]);
+        assert_eq!(
+            (
+                found[0].artists.as_str(),
+                found[0].year,
+                found[0].track_count
+            ),
+            ("Hakos Baelz", Some(2026), Some(8))
+        );
+
+        // What is not an id is refused before anything is asked.
+        let musicbrainz = stand_in(vec![]);
+        let refused = lookup_toward(&musicbrainz, &nowhere())
+            .release_group("../../release")
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+        assert!(musicbrainz.asked().is_empty());
     }
 
     #[test]
@@ -3033,6 +3331,37 @@ mod tests {
     }
 
     #[test]
+    fn a_release_named_without_its_group_is_asked_for_it() {
+        // As the link to a release's page names it: the release, and no group.
+        let tracks = json!({
+            "title": "Collision Course",
+            "date": "2004-11-30",
+            "release-group": { "id": GROUP, "primary-type": "Album" },
+            "media": [{ "format": "CD", "tracks": [on_disc("Numb / Encore", 255_000, None, false)] }],
+        })
+        .to_string();
+        let musicbrainz = stand_in(vec![Reply::ok(tracks), Reply::ok(group_answer())]);
+        let archive = stand_in(vec![Reply::ok(jpeg())]);
+        let release = lookup_toward(&musicbrainz, &archive)
+            .album(RELEASE, None)
+            .unwrap();
+        // Its tracks, asked so as to say its group; then what the album says
+        // of itself, by that group.
+        assert_eq!(
+            musicbrainz.asked(),
+            [
+                format!(
+                    "GET /ws/2/release/{RELEASE}?inc=recordings+artist-credits+release-groups&fmt=json HTTP/1.1"
+                ),
+                format!("GET /ws/2/release-group/{GROUP}?inc=artists+genres&fmt=json HTTP/1.1"),
+            ]
+        );
+        assert_eq!(release.tracks.len(), 1);
+        assert_eq!(release.details.album_artists, "Linkin Park");
+        assert!(release.details.cover.is_some());
+    }
+
+    #[test]
     fn a_release_is_bounded_by_what_a_form_holds_and_one_without_tracks_is_refused() {
         let long = json!({
             "title": "x".repeat(FIELD_CHARS + 1),
@@ -3070,14 +3399,14 @@ mod tests {
     fn an_album_is_refused_before_musicbrainz_is_asked() {
         let musicbrainz = nowhere();
         let lookup = lookup_toward(&musicbrainz, &nowhere());
-        let unnamed = lookup.albums(" … ", Some(10)).unwrap_err();
+        let unnamed = lookup.albums(" … ", Some(10), Some("Someone")).unwrap_err();
         assert_eq!(unnamed.code, ErrorCode::InvalidRequest);
         assert_eq!(unnamed.message, "Name the album to look up.");
         assert!(lookup.album("not an id", None).is_err());
         assert!(musicbrainz.asked().is_empty());
-        assert_eq!(album_query(" … "), None);
+        assert_eq!(album_query(" … ", None), None);
         assert_eq!(
-            album_query("Numb / Encore"),
+            album_query("Numb / Encore", None),
             Some("release:(numb AND encore)".to_string())
         );
     }

@@ -31,7 +31,7 @@ export function trackName(videoTitle: string): string {
 }
 
 /** [`loose`](loose) of a track's name with the accents taken out as well, as a video's title often leaves them: "Lumiere" is "Lumière". */
-function folded(name: string): string {
+export function folded(name: string): string {
   return loose(name.normalize('NFD').replace(/\p{M}/gu, ''));
 }
 
@@ -409,10 +409,12 @@ export type AlbumLookupAction =
   | { type: 'edited' }
   /** MusicBrainz has been asked for the releases. */
   | { type: 'asked' }
+  /** A release, or a release group, has been given by the link to its page or by its id, and asked for. */
+  | { type: 'linkAsked' }
   /** It has answered, with what it holds or with nothing. */
   | { type: 'found'; current: boolean; matches: AlbumMatch[] }
-  /** MusicBrainz, or the cover archive, could not be had; or the release chosen holds none of the list. */
-  | { type: 'failed'; current: boolean; of: 'search' | 'release'; failure: string }
+  /** MusicBrainz, or the cover archive, could not be had; or the release chosen holds none of the list; or the link given names no release. */
+  | { type: 'failed'; current: boolean; of: 'search' | 'release' | 'link'; failure: string }
   /** A release has been chosen, and its tracks asked for. */
   | { type: 'chose'; releaseId: string }
   /** Its tracks have placed; the form takes them while the ask is current. */
@@ -427,7 +429,8 @@ export type AlbumLookupAction =
  * answer the form no longer waits for changes nothing, its failure included.
  * The releases stay after the one chosen could not be had, or holds none of
  * the list, for another to be chosen; after one has placed they go, as the
- * form now holds it, and what it placed stays said.
+ * form now holds it, and what it placed stays said. A release group given
+ * by hand has its editions offered as a search's answers are.
  */
 export function albumLookupReducer(state: AlbumLookupState, action: AlbumLookupAction): AlbumLookupState {
   switch (action.type) {
@@ -436,6 +439,9 @@ export function albumLookupReducer(state: AlbumLookupState, action: AlbumLookupA
       return { ...ALBUM_UNASKED, placed: state.placed };
     case 'asked':
       // Asked again, whatever release was being asked for before is not waited for.
+      return { ...state, looking: true, choosing: null, failure: null };
+    case 'linkAsked':
+      // Asked for by hand; a release chosen before is waited for no longer.
       return { ...state, looking: true, choosing: null, failure: null };
     case 'found':
       if (!action.current) {
@@ -451,9 +457,13 @@ export function albumLookupReducer(state: AlbumLookupState, action: AlbumLookupA
       if (!action.current) {
         return state;
       }
-      return action.of === 'search'
-        ? { ...state, looking: false, matches: null, failure: action.failure }
-        : { ...state, choosing: null, failure: action.failure };
+      // The releases stay after the one chosen could not be had, and after
+      // what a link named could not, for another to be chosen. A failure ends
+      // every wait, as a release given by hand is waited for by `looking`.
+      if (action.of === 'release') {
+        return { ...state, looking: false, choosing: null, failure: action.failure };
+      }
+      return { ...state, looking: false, matches: action.of === 'search' ? null : state.matches, failure: action.failure };
     }
     case 'chose':
       return { ...state, looking: false, choosing: action.releaseId, failure: null };
@@ -461,7 +471,7 @@ export function albumLookupReducer(state: AlbumLookupState, action: AlbumLookupA
       if (!action.current) {
         return state;
       }
-      return { ...state, choosing: null, matches: null, failure: null, placed: { on: action.on, of: action.of } };
+      return { ...state, looking: false, choosing: null, matches: null, failure: null, placed: { on: action.on, of: action.of } };
     case 'dismissed':
       return { ...state, matches: null, choosing: null, failure: null };
   }
